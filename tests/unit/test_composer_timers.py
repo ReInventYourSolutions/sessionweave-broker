@@ -138,3 +138,80 @@ async def test_extend_and_pause_idempotent_under_lock(tmp_path: Path) -> None:
         assert [x["kind"] for x in changes].count("pause") == 1
         await asyncio.gather(*(actions.resume(mgr, cid, creator, ORIGIN) for _ in range(3)))
         assert c.paused_by is None and len(mgr._timers[cid]) == 1
+
+
+async def _coordinator(deps: object, conn: object) -> str:
+    (order,) = conn.frames("launch")  # type: ignore[attr-defined]
+    joined = await join_order(deps, order)  # type: ignore[arg-type]
+    await settle()
+    token: str = joined["participant_token"]
+    return token
+
+
+async def test_coordinator_pause_never_moves_the_deadline(tmp_path: Path) -> None:
+    from sessionweave import composition_actions as actions
+
+    async with core(tmp_path) as deps:
+        mgr = deps.compositions
+        conn = register(deps, 1, prof("coord", coordinator=True))
+        out = await start(deps, definition(key(1), time_limit_s=1, grace_s=1))
+        cid = out["composition_id"]
+        coord = await _coordinator(deps, conn)
+        c = mgr._live[cid]
+        at = c.time_limit_at_ms
+        await actions.pause(mgr, cid, coord, ORIGIN)
+        assert c.paused_by == "coordinator" and len(mgr._timers[cid]) == 1
+        await asyncio.sleep(1.3)
+        assert c.warned_at_ms is not None  # the warning came on time, paused or not
+        await actions.resume(mgr, cid, coord, ORIGIN)
+        assert c.time_limit_at_ms == at and c.paused_total_ms == 0
+        await asyncio.sleep(1.0)
+        assert (c.state, c.ended_reason) == ("ended", "time_limit")
+
+
+async def test_operator_pause_shifts_the_deadline_and_takes_over(tmp_path: Path) -> None:
+    from sessionweave import composition_actions as actions
+
+    async with core(tmp_path) as deps:
+        mgr = deps.compositions
+        conn = register(deps, 1, prof("coord", coordinator=True))
+        out = await start(deps, definition(key(1), time_limit_s=600, grace_s=30))
+        cid, creator = out["composition_id"], out["creator_token"]
+        coord = await _coordinator(deps, conn)
+        c = mgr._live[cid]
+        at = c.time_limit_at_ms
+        assert at is not None
+        await actions.pause(mgr, cid, coord, ORIGIN)
+        await actions.pause(mgr, cid, creator, ORIGIN)  # the operator takes over
+        assert c.paused_by == "operator" and cid not in mgr._timers
+        await asyncio.sleep(0.5)
+        await actions.resume(mgr, cid, creator, ORIGIN)
+        assert c.time_limit_at_ms is not None and c.time_limit_at_ms - at >= 400
+
+
+async def test_coordinator_update_pause_resume_use_the_order_budget(tmp_path: Path) -> None:
+    import pytest
+
+    from sessionweave import composition_actions as actions
+    from sessionweave.errors import ErrorCode, ToolError
+    from sessionweave.supervisor import NoteRateLimiter
+
+    async with core(tmp_path) as deps:
+        mgr = deps.compositions
+        mgr.order_limiter = NoteRateLimiter(per_minute=3, per_hour=100)
+        conn = register(deps, 1, prof("coord", coordinator=True))
+        out = await start(deps, definition(key(1)))
+        cid, creator = out["composition_id"], out["creator_token"]
+        coord = await _coordinator(deps, conn)
+        await actions.update(mgr, cid, coord, ORIGIN, {"goal": "g2"})
+        await actions.pause(mgr, cid, coord, ORIGIN)
+        await actions.resume(mgr, cid, coord, ORIGIN)
+        for call in (actions.update(mgr, cid, coord, ORIGIN, {"goal": "g3"}),
+                     actions.pause(mgr, cid, coord, ORIGIN)):
+            with pytest.raises(ToolError) as e:
+                await call
+            assert e.value.code is ErrorCode.RATE_LIMITED
+        c = mgr._live[cid]
+        assert c.definition.goal == "g2" and c.paused_by is None
+        await actions.update(mgr, cid, creator, ORIGIN, {"goal": "g4"})  # the operator's
+        assert c.definition.goal == "g4"

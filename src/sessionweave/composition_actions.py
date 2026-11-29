@@ -511,6 +511,14 @@ async def extend(mgr: CompositionManager, cid: str, token: str | None, origin: O
     return await mgr.view(c, "operator")
 
 
+def _coordinator_budget(mgr: CompositionManager, c: Composition, actor: Actor) -> None:
+    """The coordinator's update/pause/resume post orders to the team: they
+    draw on its order budget (the same key as ``order``)."""
+    if actor.is_coordinator and not mgr.order_limiter.try_acquire(
+            f"coordinator:{c.session_id}", ""):
+        raise ToolError(ErrorCode.RATE_LIMITED, "too many orders; retry later")
+
+
 def _purpose(c: Composition) -> dict[str, Any]:
     d = c.definition
     return {"title": d.title, "kind": "composition", "composition_id": c.composition_id,
@@ -533,6 +541,7 @@ async def update(mgr: CompositionManager, cid: str, token: str | None, origin: O
                         " grace); the coordinator may extend the time limit")
     async with mgr.lock(cid):
         mgr.ensure_live(c)
+        _coordinator_budget(mgr, c, actor)
         merged = c.definition.to_json()
         merged.update(changes)
         d = validate_composition(merged, min_time_limit_s=mgr.min_time_limit_s,
@@ -584,18 +593,28 @@ def _pause_targets(mgr: CompositionManager, c: Composition, paused_by: str) -> l
 
 async def pause(mgr: CompositionManager, cid: str, token: str | None,
                 origin: Origin) -> dict[str, Any]:
-    """Halt the team (and, when the operator pauses, the coordinator); the
-    time-limit clock stops. A paused composition is returned unchanged."""
+    """Halt the team (and, when the operator pauses, the coordinator). Only
+    the operator's pause stops the time-limit clock: the coordinator's own
+    pause never moves its deadline (its only time lever is the bounded
+    ``extend``). A paused composition is returned unchanged."""
     c, actor = await mgr.actor(cid, token, origin, allow=frozenset({"coordinator", "operator"}))
     paused_by = "coordinator" if actor.is_coordinator else "operator"
     async with mgr.lock(cid):
         mgr.ensure_live(c)
-        if c.paused_by is not None:
+        if c.paused_by == "operator" or c.paused_by == paused_by:
             return await mgr.view(c, "operator")
+        _coordinator_budget(mgr, c, actor)
+        # The operator may take over the coordinator's pause: it then halts the
+        # coordinator too and stops the clock from now on.
+        upgrade = c.paused_by == "coordinator"
         c.paused_by, c.paused_at_ms = paused_by, mgr.clock_ms()
-        mgr.cancel_deadline(cid)
+        if paused_by == "operator":
+            mgr.cancel_deadline(cid)
         sess = _session(mgr, c)
-        for pid in _pause_targets(mgr, c, paused_by):
+        targets = _pause_targets(mgr, c, paused_by)
+        if upgrade:
+            targets = [p for p in targets if p == c.coordinator.get("participant_id")]
+        for pid in targets:
             await sess.post_order(new_note("halt", pid, f"paused by the {paused_by}"))
         await mgr.record(c, actor, "pause", {})
         await mgr.save(c)
@@ -607,8 +626,9 @@ async def pause(mgr: CompositionManager, cid: str, token: str | None,
 async def resume(mgr: CompositionManager, cid: str, token: str | None,
                  origin: Origin) -> dict[str, Any]:
     """Continue after a pause: the coordinator resumes only its own pause.
-    The time limit moves by the paused duration; a pending grace period
-    restarts in full."""
+    After the operator's pause the time limit moves by the paused duration
+    and a pending grace period restarts in full; after the coordinator's
+    pause the deadline never moved."""
     c, actor = await mgr.actor(cid, token, origin, allow=frozenset({"coordinator", "operator"}))
     async with mgr.lock(cid):
         mgr.ensure_live(c)
@@ -617,16 +637,20 @@ async def resume(mgr: CompositionManager, cid: str, token: str | None,
         if actor.is_coordinator and c.paused_by != "coordinator":
             raise ToolError(ErrorCode.PERMISSION_DENIED,
                             "the operator paused this composition: only the operator resumes")
+        _coordinator_budget(mgr, c, actor)
         now = mgr.clock_ms()
         paused_for = now - (c.paused_at_ms or now)
-        c.paused_total_ms += paused_for
-        if c.time_limit_at_ms is not None:
-            c.time_limit_at_ms += paused_for
-        if c.warned_at_ms is not None:
-            c.warned_at_ms = now  # the grace period restarts in full
+        frozen = c.paused_by == "operator"
+        if frozen:
+            c.paused_total_ms += paused_for
+            if c.time_limit_at_ms is not None:
+                c.time_limit_at_ms += paused_for
+            if c.warned_at_ms is not None:
+                c.warned_at_ms = now  # the grace period restarts in full
         targets = _pause_targets(mgr, c, c.paused_by)
         c.paused_by, c.paused_at_ms = None, None
-        mgr.arm(c)
+        if frozen:
+            mgr.arm(c)
         sess = _session(mgr, c)
         for pid in targets:
             await sess.post_order(new_note("continue", pid, "resumed"))

@@ -2471,8 +2471,10 @@ def _build_fastmcp(
     ) -> dict[str, Any]:
         """Pause a composition: halt the team (the operator's pause halts the coordinator too).
 
-    The time-limit clock stops while paused. Returns the composition. Same
-    as REST POST /v1/compositions/{cid}/pause.
+    Only the operator's pause stops the time-limit clock; the coordinator's
+    own pause never moves the deadline. The coordinator's pause and resume
+    count against its order budget. Returns the composition. Same as REST
+    POST /v1/compositions/{cid}/pause.
     """
         return await actions.pause(
             deps.compositions, composition_id, _intervener(participant_token, token, ctx),
@@ -2487,8 +2489,9 @@ def _build_fastmcp(
     ) -> dict[str, Any]:
         """Resume a paused composition (the coordinator resumes only its own pause).
 
-    The halted agents get continue; the time limit moves by the paused
-    duration (a pending grace period restarts in full). Returns the
+    The halted agents get continue; after the operator's pause the time
+    limit moves by the paused duration (a pending grace period restarts in
+    full). Returns the
     composition. Same as REST POST /v1/compositions/{cid}/resume.
     """
         return await actions.resume(

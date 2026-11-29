@@ -2595,8 +2595,10 @@ Credential: the coordinator's `participant_token`, or the operator's `token` (cr
 
 Pause a composition: halt the team (the operator's pause halts the coordinator too).
 
-The time-limit clock stops while paused. Returns the composition. Same
-as REST POST /v1/compositions/{cid}/pause.
+Only the operator's pause stops the time-limit clock; the coordinator's
+own pause never moves the deadline. The coordinator's pause and resume
+count against its order budget. Returns the composition. Same as REST
+POST /v1/compositions/{cid}/pause.
 
 #### `composition_report_deliver`
 
@@ -2651,8 +2653,9 @@ Credential: the coordinator's `participant_token`, or the operator's `token` (cr
 
 Resume a paused composition (the coordinator resumes only its own pause).
 
-The halted agents get continue; the time limit moves by the paused
-duration (a pending grace period restarts in full). Returns the
+The halted agents get continue; after the operator's pause the time
+limit moves by the paused duration (a pending grace period restarts in
+full). Returns the
 composition. Same as REST POST /v1/compositions/{cid}/resume.
 
 #### `composition_start`

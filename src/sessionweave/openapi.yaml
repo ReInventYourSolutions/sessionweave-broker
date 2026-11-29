@@ -2441,7 +2441,8 @@ paths:
       summary: Pause (halt the team)
       description: |
         Coordinator or operator. Halts every joined member with a `halt` order (the operator's pause halts the
-        coordinator too); the time-limit clock stops. Idempotent.
+        coordinator too, and may take over the coordinator's pause). Only the operator's pause stops the time-limit
+        clock; the coordinator's never moves the deadline and counts against its order budget. Idempotent.
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: cid, in: path, required: true, schema: { type: string } }
@@ -2456,8 +2457,9 @@ paths:
       tags: [compositions]
       summary: Resume after a pause
       description: |
-        Coordinator (its own pause only) or operator. Sends `continue` to those the pause halted; the time limit
-        moves by the paused duration and a pending grace period restarts in full. Idempotent.
+        Coordinator (its own pause only) or operator. Sends `continue` to those the pause halted; after the
+        operator's pause the time limit moves by the paused duration and a pending grace period restarts in full.
+        Idempotent.
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: cid, in: path, required: true, schema: { type: string } }

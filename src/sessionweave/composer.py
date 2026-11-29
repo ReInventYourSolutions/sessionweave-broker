@@ -613,8 +613,9 @@ class CompositionManager:
     def _arm(self, c: Composition) -> None:
         """Arm the time-limit timer from the stored times: the warning at
         ``time_limit_at``, or (already warned) the end ``grace_s`` after the
-        warning. Nothing while paused or without a time limit."""
-        if c.time_limit_at_ms is None or not c.live or c.paused_by is not None:
+        warning. Nothing while the operator paused it (the coordinator's own
+        pause never stops the clock) or without a time limit."""
+        if c.time_limit_at_ms is None or not c.live or c.paused_by == "operator":
             return
         loop = asyncio.get_running_loop()
         if c.warned_at_ms is None:
@@ -651,7 +652,7 @@ class CompositionManager:
         if c is None:
             return
         async with self._lock(cid):
-            if c.state == "ended" or c.warned_at_ms is not None or c.paused_by is not None:
+            if c.state == "ended" or c.warned_at_ms is not None or c.paused_by == "operator":
                 return
             now = self.clock_ms()
             c.warned_at_ms = now
@@ -667,7 +668,7 @@ class CompositionManager:
 
     async def _grace_end(self, cid: str) -> None:
         c = self._live.get(cid)
-        if c is None or c.paused_by is not None or c.warned_at_ms is None:
+        if c is None or c.paused_by == "operator" or c.warned_at_ms is None:
             return
         await self._record_undeclared(c)
         await self._end(c, "time_limit")
