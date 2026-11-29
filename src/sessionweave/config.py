@@ -333,6 +333,8 @@ class CompositionSettings:
     retention_days: int = 30
     min_time_limit_s: int = 60
     min_grace_s: int = 30
+    min_question_s: int = 60
+    max_extensions: int = 3
 
 
 def composition_settings(env: Mapping[str, str]) -> CompositionSettings:
@@ -340,8 +342,11 @@ def composition_settings(env: Mapping[str, str]) -> CompositionSettings:
     default 10), ``SW_COMPOSITION_RETENTION_DAYS`` (days an ended composition
     is kept, 1..3650, default 30), ``SW_COMPOSITION_MIN_TIME_LIMIT_S`` (the
     smallest time limit, 1..60, default 60) and ``SW_COMPOSITION_MIN_GRACE_S``
-    (the smallest grace period, 1..30, default 30). The two minimums exist for
-    tests and demos. Invalid values fall back to the default."""
+    (the smallest grace period, 1..30, default 30), ``SW_COMPOSITION_MIN_QUESTION_S``
+    (the shortest question deadline, 1..60, default 60) and
+    ``SW_COMPOSITION_MAX_EXTENSIONS`` (time-limit extensions the coordinator may
+    make, 0..20, default 3). The minimums exist for tests and demos. Invalid
+    values fall back to the default."""
 
     def read(name: str, default: int, lo: int, hi: int) -> int:
         raw = env.get(name, "").strip()
@@ -356,4 +361,6 @@ def composition_settings(env: Mapping[str, str]) -> CompositionSettings:
         retention_days=read("SW_COMPOSITION_RETENTION_DAYS", 30, 1, 3650),
         min_time_limit_s=read("SW_COMPOSITION_MIN_TIME_LIMIT_S", 60, 1, 60),
         min_grace_s=read("SW_COMPOSITION_MIN_GRACE_S", 30, 1, 30),
+        min_question_s=read("SW_COMPOSITION_MIN_QUESTION_S", 60, 1, 60),
+        max_extensions=read("SW_COMPOSITION_MAX_EXTENSIONS", 3, 0, 20),
     )

@@ -80,6 +80,10 @@ REQUIRED = {
     "composition_report_get": ["composition_id"],
     "composition_close": ["composition_id"],
     "definition_template": ["name", "workdir"],
+    "composition_member_stop": ["composition_id", "launch_id"],
+    "composition_member_restart": ["composition_id", "launch_id"],
+    "composition_member_replace": ["composition_id", "launch_id", "launcher_key", "profile_id"],
+    "composition_order": ["composition_id", "kind", "target"],
     "machine_browse": ["key"],
     "machine_processes": ["key"],
 }

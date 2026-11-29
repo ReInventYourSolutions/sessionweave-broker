@@ -169,3 +169,48 @@ async def test_composition_tool_errors_match_rest(tmp_path: Path) -> None:
             f"/v1/compositions/{cid}/report", headers=bearer(coord["participant_token"]),
             json={"session_id": sid}))
         assert rest_code == mcp_code == "composition_not_found"
+
+
+async def test_member_tools_match_rest(tmp_path: Path) -> None:
+    from tests.integration.test_composition_end import running
+
+    async with running(tmp_path) as run, \
+            sw_client(run.s.base, headers=bearer(run.coord_token)) as mc:
+        assert run.team_lid is not None and run.team_token is not None
+        base = f"/v1/compositions/{run.cid}"
+        rows: list[tuple[str, str, dict[str, Any], str, dict[str, Any], str | None]] = [
+            ("order", f"{base}/orders", {"kind": "note", "target": "team", "message": "m"},
+             "composition_order", {"kind": "note", "target": "team", "message": "m"}, None),
+            ("stop self", f"{base}/members/{run.coord_lid}/stop", {},
+             "composition_member_stop", {"launch_id": run.coord_lid}, "launch_not_found"),
+            ("restart unknown", f"{base}/members/lch_0000000000000000/restart", {},
+             "composition_member_restart", {"launch_id": "lch_0000000000000000"},
+             "launch_not_found"),
+            ("replace unknown", f"{base}/members/lch_0000000000000000/replace",
+             {"launcher_key": run.lb.key, "profile_id": "obs2"},
+             "composition_member_replace", {"launch_id": "lch_0000000000000000",
+                                            "launcher_key": run.lb.key, "profile_id": "obs2"},
+             "launch_not_found"),
+        ]
+        for name, path, body, tool, args, want in rows:
+            rest_code, rest_out = rest_outcome(await run.c.post(
+                path, json=body, headers=bearer(run.coord_token)))
+            mcp_code, mcp_out = await mcp_outcome(mc, tool, {"composition_id": run.cid, **args})
+            assert rest_code == mcp_code == want, (name, rest_out, mcp_out)
+            if want is None:
+                assert len(rest_out["notes"]) == len(mcp_out["notes"]) == 1
+        # a team member's token: permission_denied through both
+        rest_code, _ = rest_outcome(await run.c.post(
+            f"{base}/members/{run.team_lid}/stop", json={}, headers=bearer(run.team_token)))
+        mcp_code, _ = await mcp_outcome(mc, "composition_member_stop", {
+            "composition_id": run.cid, "launch_id": run.team_lid,
+            "participant_token": run.team_token})
+        assert rest_code == mcp_code == "permission_denied"
+        # success: stop through MCP, restart through REST
+        mcp_code, out = await mcp_outcome(mc, "composition_member_stop", {
+            "composition_id": run.cid, "launch_id": run.team_lid})
+        assert mcp_code is None and out == {"launch_id": run.team_lid, "status": "stopped"}
+        rest_code, rest_out = rest_outcome(await run.c.post(
+            f"{base}/members/{run.team_lid}/restart", json={},
+            headers=bearer(run.coord_token)))
+        assert rest_code is None and rest_out["stopped"] == run.team_lid

@@ -35,8 +35,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from sessionweave.access import Principal, admin_matches, hash_token
 from sessionweave.account_events import Origin
 from sessionweave.accounts import TOKEN_PREFIX as ACCOUNT_TOKEN_PREFIX
+from sessionweave.composition_actions import Dialogue, cancel_questions
 from sessionweave.compositions import (
     CID_RE,
+    GRACE_MAX_S,
     REPORT_CHUNK_BYTES,
     REPORT_MAX_BYTES,
     Composition,
@@ -52,6 +54,7 @@ from sessionweave.compositions import (
 from sessionweave.config import composition_settings
 from sessionweave.errors import NETWORK_NOT_APPROVED_MESSAGE, ErrorCode, ToolError
 from sessionweave.launchers import OPEN_OWNER
+from sessionweave.supervisor import NoteRateLimiter
 
 if TYPE_CHECKING:
     from sessionweave.launchers import _Launcher
@@ -104,6 +107,18 @@ PRUNE_INTERVAL_MS = 3_600_000
 
 
 @dataclass(frozen=True)
+class Actor:
+    """Who intervenes: ``coordinator``, ``operator`` or ``admin`` (an operator
+    acting with the relay admin token)."""
+
+    by: Literal["coordinator", "operator", "admin"]
+
+    @property
+    def is_coordinator(self) -> bool:
+        return self.by == "coordinator"
+
+
+@dataclass(frozen=True)
 class ReportBody:
     """A report relayed from the coordinator's machine (never stored)."""
 
@@ -144,6 +159,17 @@ class CompositionManager:
         self._timers: dict[str, list[asyncio.TimerHandle]] = {}
         # Serialises count-then-create per owner (max_active).
         self._owner_locks: dict[str, asyncio.Lock] = {}
+        # The end timer of an operator close with a grace period.
+        self._close_timers: dict[str, asyncio.TimerHandle] = {}
+        # RAM-only questions and alerts per live composition.
+        self._dialogues: dict[str, Dialogue] = {}
+        self.min_question_s = settings.min_question_s
+        self.max_extensions = settings.max_extensions
+        # The per-session order budget (shared with the supervisor notes).
+        self.order_limiter = NoteRateLimiter(per_minute=30, per_hour=200)
+        # The configured public URL (SW_PUBLIC_BASE_URL) for launch orders.
+        self.broker_url: str | None = os.environ.get(
+            "SW_PUBLIC_BASE_URL", "").rstrip("/") or None
 
     @property
     def available(self) -> bool:
@@ -242,7 +268,11 @@ class CompositionManager:
             pid = principal.participant_id if principal is not None else None
             if (principal is not None and principal.role == "participant"
                     and pid is not None and pid in sess._participants):
-                return "coordinator" if pid == c.coordinator.get("participant_id") else "member"
+                # The composition's coordinator while it still holds the session's
+                # coordinator role: a moved or removed coordinator loses its powers.
+                is_coord = (pid == c.coordinator.get("participant_id")
+                            and sess.coordinator_id == pid)
+                return "coordinator" if is_coord else "member"
         return None
 
     def _refuse(self, cid: str, origin: Origin) -> ToolError:
@@ -272,6 +302,27 @@ class CompositionManager:
                 raise self._refuse(cid, origin)
             raise _not_found()
         return c, role
+
+    async def actor(
+        self, cid: str, token: str | None, origin: Origin, *, allow: frozenset[str],
+    ) -> tuple[Composition, Actor]:
+        """Who intervenes on a live composition: the coordinator (its
+        participant token) and/or the operator (creator token, owner account,
+        admin), as ``allow`` permits. Unknown or unreachable:
+        COMPOSITION_NOT_FOUND; a credential of the composition without the
+        right: PERMISSION_DENIED; then an ended composition: COMPOSITION_ENDED."""
+        c, role = await self.resolve(cid, token, origin)
+        if role == "coordinator" and "coordinator" in allow:
+            actor = Actor("coordinator")
+        elif role in ("operator", "admin") and "operator" in allow:
+            actor = Actor("admin" if role == "admin" else "operator")
+        else:
+            who = " or ".join(sorted(allow))
+            raise ToolError(ErrorCode.PERMISSION_DENIED,
+                            f"only the composition's {who} may do this")
+        if not c.live:
+            raise ToolError(ErrorCode.COMPOSITION_ENDED, "the composition has ended")
+        return c, actor
 
     async def access(
         self, cid: str, token: str | None, origin: Origin, *,
@@ -347,9 +398,13 @@ class CompositionManager:
         return composition_brief(c, members)
 
     def live_extras(self, c: Composition) -> LiveExtras:
-        """The RAM-only questions and alerts of a live composition (B7)."""
-        del c
-        return LiveExtras([], [])
+        """The RAM-only questions (pending) and alerts (last 20) of a live
+        composition."""
+        dialogue = self._dialogues.get(c.composition_id)
+        if dialogue is None:
+            return LiveExtras([], [])
+        return LiveExtras([q.public() for q in dialogue.questions.values()],
+                          [dict(a) for a in dialogue.alerts])
 
     async def view(self, c: Composition, role: Role) -> dict[str, Any]:
         """The public Composition for a caller with ``role``."""
@@ -556,16 +611,29 @@ class CompositionManager:
     # --- time limit ------------------------------------------------------------
 
     def _arm(self, c: Composition) -> None:
-        """Arm the time-limit warning (from the stored deadline)."""
-        if c.time_limit_at_ms is None or not c.live or c.warned_at_ms is not None:
+        """Arm the time-limit timer from the stored times: the warning at
+        ``time_limit_at``, or (already warned) the end ``grace_s`` after the
+        warning. Nothing while paused or without a time limit."""
+        if c.time_limit_at_ms is None or not c.live or c.paused_by is not None:
             return
-        delay = max(0.0, (c.time_limit_at_ms - self.clock_ms()) / 1000)
         loop = asyncio.get_running_loop()
-        self._timers.setdefault(c.composition_id, []).append(
-            loop.call_later(delay, self._fire, self._time_warning, c.composition_id))
+        if c.warned_at_ms is None:
+            delay = max(0.0, (c.time_limit_at_ms - self.clock_ms()) / 1000)
+            handle = loop.call_later(delay, self._fire, self._time_warning, c.composition_id)
+        else:
+            end_at = c.warned_at_ms + c.definition.grace_s * 1000
+            delay = max(0.0, (end_at - self.clock_ms()) / 1000)
+            handle = loop.call_later(delay, self._fire, self._grace_end, c.composition_id)
+        self._timers.setdefault(c.composition_id, []).append(handle)
+
+    arm = _arm
 
     def _fire(self, fn: Callable[[str], Any], cid: str) -> None:
         self._spawn(fn(cid))
+
+    def fire(self, factory: Callable[[], Any]) -> None:
+        """A timer callback: run the coroutine ``factory()`` makes."""
+        self._spawn(factory())
 
     async def _coordinator_event(self, c: Composition, kind: str, data: dict[str, Any]) -> None:
         """A session event to the composition's coordinator only."""
@@ -583,15 +651,14 @@ class CompositionManager:
         if c is None:
             return
         async with self._lock(cid):
-            if c.state == "ended" or c.warned_at_ms is not None:
+            if c.state == "ended" or c.warned_at_ms is not None or c.paused_by is not None:
                 return
             now = self.clock_ms()
             c.warned_at_ms = now
             grace = c.definition.grace_s
             await self._save(c)
-            loop = asyncio.get_running_loop()
-            self._timers.setdefault(cid, []).append(
-                loop.call_later(grace, self._fire, self._grace_end, cid))
+            self._cancel_timers(cid)
+            self._arm(c)
         ends_at = iso_ms(now + grace * 1000)
         await self._coordinator_event(c, "composition.time_warning", {
             "composition_id": cid, "grace_s": grace, "ends_at": ends_at})
@@ -600,10 +667,17 @@ class CompositionManager:
 
     async def _grace_end(self, cid: str) -> None:
         c = self._live.get(cid)
-        if c is None:
+        if c is None or c.paused_by is not None or c.warned_at_ms is None:
             return
         await self._record_undeclared(c)
         await self._end(c, "time_limit")
+
+    async def _closing_end(self, cid: str) -> None:
+        c = self._live.get(cid)
+        if c is None:
+            return
+        await self._record_undeclared(c)
+        await self._end(c, "closed")
 
     async def _record_undeclared(self, c: Composition) -> None:
         """At an end without a delivery: record the report file, if the
@@ -622,13 +696,51 @@ class CompositionManager:
         await self._event(c, "composition.report_delivered", self._report_data(c, meta))
 
     def _cancel_timers(self, cid: str) -> None:
+        """Cancel the time-limit timers (warning / grace end)."""
         for handle in self._timers.pop(cid, []):
             handle.cancel()
+
+    cancel_deadline = _cancel_timers
 
     def cancel_timers(self) -> None:
         """Cancel every timer (shutdown)."""
         for cid in list(self._timers):
             self._cancel_timers(cid)
+        for handle in self._close_timers.values():
+            handle.cancel()
+        self._close_timers.clear()
+        for dialogue in self._dialogues.values():
+            for q in dialogue.questions.values():
+                if q.timer is not None:
+                    q.timer.cancel()
+
+    # --- shared helpers of the interventions (composition_actions) -------------
+
+    def lock(self, cid: str) -> asyncio.Lock:
+        return self._lock(cid)
+
+    @staticmethod
+    def ensure_live(c: Composition) -> None:
+        """Inside the lock: the composition may have ended meanwhile."""
+        if not c.live:
+            raise ToolError(ErrorCode.COMPOSITION_ENDED, "the composition has ended")
+
+    async def save(self, c: Composition) -> None:
+        await self._save(c)
+
+    async def event(self, c: Composition, kind: str, data: dict[str, Any]) -> None:
+        await self._event(c, kind, data)
+
+    async def coordinator_event(self, c: Composition, kind: str, data: dict[str, Any]) -> None:
+        await self._coordinator_event(c, kind, data)
+
+    async def record(self, c: Composition, actor: Actor, kind: str,
+                     data: dict[str, Any]) -> None:
+        """An audit entry (ids and numbers only)."""
+        await self._require_store().add_change(c.composition_id, actor.by, kind, data)
+
+    def dialogue(self, cid: str) -> Dialogue:
+        return self._dialogues.setdefault(cid, Dialogue())
 
     # --- launch hooks (LaunchObserver) ----------------------------------------
 
@@ -740,11 +852,15 @@ class CompositionManager:
 
     async def deliver_report(
         self, cid: str, session_id: str, participant_token: str | None, *, partial: bool,
-        origin: Origin,
+        origin: Origin, finish: bool = False,
     ) -> dict[str, Any]:
         """The coordinator delivered its report (written to the file its
         launcher named): record the metadata; an ends-by-itself composition
-        ends ``completed``, a stays-active one moves to ``report_delivered``."""
+        ends ``completed``, a stays-active one moves to ``report_delivered``.
+        ``finish`` ends it ``completed`` in either mode (an early end); during
+        an operator's close with grace the delivery ends it ``closed``."""
+        if not isinstance(finish, bool):
+            raise _bad("finish must be a boolean")
         if not isinstance(session_id, str) or not session_id:
             raise _bad("session_id is required")
         if not isinstance(partial, bool):
@@ -768,16 +884,44 @@ class CompositionManager:
             await self._save(c)
         log.info("composition %s: report %d delivered (%d bytes)", cid, meta.seq, meta.size)
         await self._event(c, "composition.report_delivered", self._report_data(c, meta))
-        if c.definition.end_mode == "ends_by_itself":
+        if c.closing_at_ms is not None:
+            await self._end(c, "closed")
+        elif finish or c.definition.end_mode == "ends_by_itself":
             await self._end(c, "completed")
         return {"state": c.state, "report": meta.public()}
 
-    async def close(self, cid: str, token: str | None, origin: Origin) -> dict[str, Any]:
-        """The operator closes the composition (idempotent once ended)."""
+    async def close(self, cid: str, token: str | None, origin: Origin, *,
+                    grace_s: int | None = None) -> dict[str, Any]:
+        """The operator closes the composition (idempotent once ended). With
+        ``grace_s`` (30..3600) the coordinator gets ``composition.closing`` and
+        the session ends on its delivery or after the grace; without, at once.
+        Either way the report file, if any, is recorded when nothing was
+        delivered."""
+        if grace_s is not None and not (
+                isinstance(grace_s, int) and not isinstance(grace_s, bool)
+                and self.min_grace_s <= grace_s <= GRACE_MAX_S):
+            raise _bad(f"grace_s must be an integer from {self.min_grace_s} to {GRACE_MAX_S}")
         c = await self.access(cid, token, origin, need="manage")
-        if c.live:
+        if not c.live:
+            return await self.view(c, "operator")
+        if grace_s is None:
             await self._record_undeclared(c)
             await self._end(c, "closed")
+            return await self.view(c, "operator")
+        async with self._lock(cid):
+            if c.live and c.closing_at_ms is None:
+                c.closing_at_ms = self.clock_ms() + grace_s * 1000
+                self._close_timers[cid] = asyncio.get_running_loop().call_later(
+                    grace_s, self._fire, self._closing_end, cid)
+                await self._save(c)
+                await self.record(c, Actor("operator"), "close", {"grace_s": grace_s})
+                closing = True
+            else:
+                closing = False
+        if closing:
+            await self._coordinator_event(c, "composition.closing", {
+                "composition_id": cid, "grace_s": grace_s,
+                "ends_at": iso_ms(c.closing_at_ms)})
         return await self.view(c, "operator")
 
     async def read_report(self, cid: str, token: str | None, origin: Origin) -> ReportBody:
@@ -873,7 +1017,13 @@ class CompositionManager:
             c.ended_at_ms = self.clock_ms()
             c.ended_reason = reason
             self._cancel_timers(cid)
+            close_timer = self._close_timers.pop(cid, None)
+            if close_timer is not None:
+                close_timer.cancel()
             await self._save(c)
+            # Pending questions are answered "cancelled" (never a yes) while the
+            # coordinator is still in the session; the dialogue goes with them.
+            await cancel_questions(self, c)
             self._live.pop(cid, None)
             self._by_session.pop(c.session_id, None)
             self._members.pop(cid, None)

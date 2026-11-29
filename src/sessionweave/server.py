@@ -24,6 +24,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
 from sessionweave import __version__, accounts_api, compositions_api, machines_api
+from sessionweave import composition_actions as actions
 from sessionweave.access import AuthFailureLimiter, admin_matches
 from sessionweave.account_events import (
     EventLog,
@@ -396,6 +397,13 @@ CompositionTokenArg = Annotated[str | None, Field(
                 "the coordinator's participant_token. May be omitted when it arrives as "
                 "the MCP Authorization: Bearer header, and on an open-mode broker to "
                 "read. Keep it secret.")]
+OperatorTokenArg = Annotated[str | None, Field(
+    description="The operator's credential: the composition's creator_token, the owning "
+                "account's token or the relay admin token. Omit when acting as the "
+                "coordinator (participant_token). Keep it secret.")]
+MemberLaunchArg = Annotated[str, Field(
+    description="The team member: its launch_id (from composition_get team) or its "
+                "participant_id.")]
 CoordinatorTokenArg = Annotated[str | None, Field(
     description="The coordinator's participant_token (the composition's coordinator "
                 "only). May be omitted when it arrives as the MCP Authorization: Bearer "
@@ -2203,6 +2211,117 @@ def _build_fastmcp(
         del ctx
         return compositions_api.template(name, workdir, runtime, model)
 
+    # Interventions: the coordinator (participant_token, or the Bearer header)
+    # and/or the operator (token: creator, owning account or admin).
+
+    def _intervener(participant_token: str | None, token: str | None,
+                    ctx: Context | None) -> str | None:
+        return participant_token or token or _bearer_of(ctx)
+
+    @_tool("composition_member_stop")
+    async def composition_member_stop_tool(
+        composition_id: CompositionIdArg,
+        launch_id: MemberLaunchArg,
+        reason: Annotated[str | None, Field(description=
+            "Why (at most 200 characters); told to the member, never stored."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Stop a team member of a composition (coordinator or operator).
+
+    A joined member is removed from the session (its agent stops); a launch
+    not yet joined is cancelled. The coordinator itself is not a member.
+    Returns {"launch_id", "status"}. Same as REST POST
+    /v1/compositions/{cid}/members/{launch_id}/stop. Errors: launch_not_found,
+    permission_denied, composition_ended, composition_not_found.
+    """
+        return await actions.member_stop(
+            deps.compositions, composition_id, launch_id,
+            _intervener(participant_token, token, ctx), current_origin(_client_ip(ctx)),
+            reason=reason)
+
+    @_tool("composition_member_restart")
+    async def composition_member_restart_tool(
+        composition_id: CompositionIdArg,
+        launch_id: MemberLaunchArg,
+        task: Annotated[str | None, Field(description=
+            "A new task (at most 16 KiB); omit to give it its original task again."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Restart a stuck or misbehaving team member: stop it, launch the same agent again.
+
+    Returns {"stopped": launch_id, "launch": {launch_id, status, ...}}. A
+    refused new launch (no_free_slot, launcher offline) is reported after
+    the stop, which is not undone. Same as REST POST
+    /v1/compositions/{cid}/members/{launch_id}/restart.
+    """
+        return await actions.member_restart(
+            deps.compositions, composition_id, launch_id,
+            _intervener(participant_token, token, ctx), current_origin(_client_ip(ctx)),
+            task=task)
+
+    @_tool("composition_member_replace")
+    async def composition_member_replace_tool(
+        composition_id: CompositionIdArg,
+        launch_id: MemberLaunchArg,
+        launcher_key: MachineKeyArg,
+        profile_id: Annotated[str, Field(description=
+            "The agent (profile id) to launch instead, on that machine."
+        )],
+        task: Annotated[str | None, Field(description=
+            "Its task (at most 16 KiB); omit to give it the replaced member's task."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Replace a team member with another agent of the owner's machines.
+
+    Stops the member, then launches launcher_key/profile_id (only the owner's
+    machines; max_instances apply). Returns {"stopped", "launch"}. Same as
+    REST POST /v1/compositions/{cid}/members/{launch_id}/replace.
+    """
+        return await actions.member_replace(
+            deps.compositions, composition_id, launch_id,
+            _intervener(participant_token, token, ctx), current_origin(_client_ip(ctx)),
+            launcher_key=launcher_key, profile_id=profile_id, task=task)
+
+    @_tool("composition_order")
+    async def composition_order_tool(
+        composition_id: CompositionIdArg,
+        kind: Annotated[Literal["note", "redirect", "halt", "continue"], Field(description=
+            "note: guidance; redirect: follow the new instructions in message (e.g. a "
+            "reassigned task); halt: stop and wait; continue: resume."
+        )],
+        target: Annotated[str, Field(description=
+            "A member's launch_id or participant_id, or \"team\" for every joined member "
+            "(never the coordinator)."
+        )],
+        message: Annotated[str | None, Field(description=
+            "The order's text, at most 2048 bytes; required for note and redirect."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Send an order to one team member or the whole team (coordinator or operator).
+
+    Members receive it as a supervisor.note. Rate-limited like supervisor
+    orders. Returns {"notes": [{"participant_id", "note_id"}]}. Same as REST
+    POST /v1/compositions/{cid}/orders.
+    """
+        body: dict[str, Any] = {"kind": kind, "target": target}
+        if message is not None:
+            body["message"] = message
+        return await actions.order(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)), body)
+
     return mcp
 
 
@@ -2246,6 +2365,8 @@ def build_app() -> Starlette:
     tool_deps.account_max_tokens = account_max_tokens()
 
     note_limiter = _note_rate_limiter()
+    # Composition orders draw on the same per-session order budget.
+    tool_deps.compositions.order_limiter = note_limiter
     mcp = _build_fastmcp(
         tool_deps, handles, connections=connections, registry=registry,
         note_limiter=note_limiter, firehose=firehose,

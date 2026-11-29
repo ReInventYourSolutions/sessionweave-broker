@@ -2163,6 +2163,120 @@ paths:
         '200': { description: The definition, content: { application/json: { schema: { type: object, properties: { definition: { $ref: '#/components/schemas/AgentDefinition' } } } } } }
         '400': { description: "invalid_request (workdir not absolute, runtime, model)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
+  /v1/compositions/{cid}/members/{launch_id}/stop:
+    post:
+      tags: [compositions]
+      summary: Stop a team member
+      description: |
+        The coordinator's participant token or the operator's credential (creator token, owner account, admin).
+        `launch_id`: a member's launch id or participant id (never the coordinator). A joined member is removed
+        (its agent stops), a launch not yet joined is cancelled. `reason` is told to the member, never stored.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+        - { name: launch_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 200 }
+      responses:
+        '200': { description: "Stopped", content: { application/json: { schema: { type: object, properties: { launch_id: { type: string }, status: { type: string } } } } } }
+        '403': { description: "permission_denied (a team member's token, a moved coordinator)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found, launch_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/members/{launch_id}/restart:
+    post:
+      tags: [compositions]
+      summary: Restart a team member
+      description: |
+        Coordinator or operator. Stops the member, then launches the same agent with `task` or its original task.
+        A refused new launch (no_free_slot, launcher_offline) is reported after the stop, which is not undone.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+        - { name: launch_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                task: { type: string, maxLength: 16384 }
+      responses:
+        '200': { description: "Restarted", content: { application/json: { schema: { type: object, properties: { stopped: { type: string }, launch: { $ref: '#/components/schemas/Launch' } } } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found, launch_not_found, profile_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended, no_free_slot, launch_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/members/{launch_id}/replace:
+    post:
+      tags: [compositions]
+      summary: Replace a team member
+      description: |
+        Coordinator or operator. Stops the member, then launches `launcher_key`/`profile_id` (the owner's machines only)
+        with `task` or the member's task.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+        - { name: launch_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [launcher_key, profile_id]
+              properties:
+                launcher_key: { type: string, pattern: '^lk_[0-9a-f]{32}$' }
+                profile_id: { type: string }
+                task: { type: string, maxLength: 16384 }
+      responses:
+        '200': { description: "Replaced", content: { application/json: { schema: { type: object, properties: { stopped: { type: string }, launch: { $ref: '#/components/schemas/Launch' } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found, launch_not_found, profile_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended, no_free_slot", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/orders:
+    post:
+      tags: [compositions]
+      summary: Order a team member or the team
+      description: |
+        Coordinator or operator. `kind` note, redirect, halt or continue (no undo); `target` a member's launch id or
+        participant id, or `team` (every joined member, never the coordinator). Same per-session rate limit as
+        supervisor orders (the coordinator's under its own key). The audit records the kind and target launch ids, never the message.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind, target]
+              properties:
+                kind: { type: string, enum: [note, redirect, halt, continue] }
+                target: { type: string }
+                message: { type: string, description: "At most 2048 bytes; required for note and redirect" }
+      responses:
+        '200': { description: "Sent", content: { application/json: { schema: { type: object, properties: { notes: { type: array, items: { type: object, properties: { participant_id: { type: string }, note_id: { type: string } } } } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found, launch_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
   /v1/me/compositions:
     get:
       tags: [compositions, me]

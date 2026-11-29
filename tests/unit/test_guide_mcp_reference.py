@@ -39,6 +39,8 @@ _COORD = ("`participant_token`: the session coordinator's participant token, or 
 
 _OPERATOR = ("`token`: the composition's creator token, the owning account's token or the "
              "admin token (or the Bearer header)")
+_INTERVENE = ("the coordinator's `participant_token`, or the operator's `token` (creator, owning "
+              "account or admin token), or the Bearer header")
 _COMP_COORD = ("`participant_token`: the composition coordinator's participant token "
                "(or the Bearer header)")
 
@@ -104,6 +106,10 @@ CREDENTIALS: dict[str, str] = {
     "composition_report_get": _OPERATOR,
     "composition_close": _OPERATOR,
     "definition_template": "none",
+    "composition_member_stop": _INTERVENE,
+    "composition_member_restart": _INTERVENE,
+    "composition_member_replace": _INTERVENE,
+    "composition_order": _INTERVENE,
 }
 
 GROUPS: list[tuple[str, tuple[str, ...]]] = [
@@ -111,8 +117,8 @@ GROUPS: list[tuple[str, tuple[str, ...]]] = [
     ("Agent registry", ("agents_",)),
     ("Your account", ("account_",)),
     ("Administration", ("admin_",)),
-    ("Machines and definitions", ("machine", "definition_")),
-    ("Composed sessions", ("composition_",)),
+    ("Machines and definitions", ("machine", "definition_deploy", "definition_remove")),
+    ("Composed sessions", ("composition_", "definition_template")),
 ]
 
 

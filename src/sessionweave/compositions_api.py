@@ -22,6 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from sessionweave import composition_actions as actions
 from sessionweave.accounts_api import _body, self_account
 from sessionweave.definitions import DefinitionError, coordinator_template
 from sessionweave.errors import ErrorCode, ToolError
@@ -181,6 +182,45 @@ async def _template(request: Request, deps: ToolDeps) -> Response:
                                  q.get("model")))
 
 
+def _cid(request: Request) -> str:
+    return str(request.path_params["cid"])
+
+
+def _lid(request: Request) -> str:
+    return str(request.path_params["launch_id"])
+
+
+async def _member_stop(request: Request, deps: ToolDeps) -> Response:
+    body = await _body(request)
+    _only(body, ("reason",))
+    return JSONResponse(await actions.member_stop(
+        deps.compositions, _cid(request), _lid(request), _bearer(request),
+        origin_from_request(request), reason=body.get("reason")))
+
+
+async def _member_restart(request: Request, deps: ToolDeps) -> Response:
+    body = await _body(request)
+    _only(body, ("task",))
+    return JSONResponse(await actions.member_restart(
+        deps.compositions, _cid(request), _lid(request), _bearer(request),
+        origin_from_request(request), task=body.get("task")))
+
+
+async def _member_replace(request: Request, deps: ToolDeps) -> Response:
+    body = await _body(request)
+    _only(body, ("launcher_key", "profile_id", "task"))
+    return JSONResponse(await actions.member_replace(
+        deps.compositions, _cid(request), _lid(request), _bearer(request),
+        origin_from_request(request), launcher_key=body.get("launcher_key"),  # type: ignore[arg-type]
+        profile_id=body.get("profile_id"), task=body.get("task")))  # type: ignore[arg-type]
+
+
+async def _order(request: Request, deps: ToolDeps) -> Response:
+    return JSONResponse(await actions.order(
+        deps.compositions, _cid(request), _bearer(request), origin_from_request(request),
+        await _body(request)))
+
+
 def routes() -> list[Route]:
     return [
         Route("/v1/compositions", _handler(_start), methods=["POST"]),
@@ -191,4 +231,11 @@ def routes() -> list[Route]:
         Route("/v1/compositions/{cid}/close", _handler(_close), methods=["POST"]),
         Route("/v1/compositions/{cid}/report", _handler(_report), methods=["GET"]),
         Route("/v1/definition-templates/coordinator", _handler(_template), methods=["GET"]),
+        Route("/v1/compositions/{cid}/members/{launch_id}/stop", _handler(_member_stop),
+              methods=["POST"]),
+        Route("/v1/compositions/{cid}/members/{launch_id}/restart",
+              _handler(_member_restart), methods=["POST"]),
+        Route("/v1/compositions/{cid}/members/{launch_id}/replace",
+              _handler(_member_replace), methods=["POST"]),
+        Route("/v1/compositions/{cid}/orders", _handler(_order), methods=["POST"]),
     ]
