@@ -1,0 +1,171 @@
+"""The composition MCP tools run the same CompositionManager methods as the
+REST routes: same answers, same error codes."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from tests.integration.accounts_fixtures import seeded_relay
+from tests.integration.client import bearer, sw_client
+from tests.integration.composition_fixtures import (
+    CompLauncher,
+    comp_def,
+    comp_launcher,
+    key,
+    wait_state,
+)
+from tests.integration.inproc import mcp_outcome, rest_outcome
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+_VOLATILE = ("composition_id", "session_id", "coordinator_launch_id", "creator_token",
+             "supervisor_token", "supervisor_token_id", "expires_at")
+
+
+def _shape(out: dict[str, Any]) -> dict[str, Any]:
+    return {k: (type(v).__name__ if k in _VOLATILE else v) for k, v in out.items()}
+
+
+def _stable(comp: dict[str, Any]) -> dict[str, Any]:
+    """A composition without the fields that differ between two reads."""
+    return {k: v for k, v in comp.items() if k not in ("version",)}
+
+
+async def _coordinator(c: httpx.AsyncClient, la: CompLauncher, cid: str,
+                       creator: str) -> dict[str, Any]:
+    order = await la.expect("launch")
+    joined = await la.join(c, order)
+    await wait_state(c, cid, "running", creator)
+    return {**joined, "launch_id": order["launch_id"]}
+
+
+async def test_composition_tools_match_rest(tmp_path: Path) -> None:
+    async with seeded_relay(tmp_path, mode="account") as s, \
+            httpx.AsyncClient(base_url=s.base) as c, \
+            sw_client(s.base, headers=bearer(s.token)) as m, \
+            comp_launcher(s.base, key(1), token=s.token) as la, \
+            comp_launcher(s.base, key(2), token=s.token, machine="node-b") as lb:
+        d = comp_def(("coord", la), [("obs", lb)],
+                     end={"mode": "stays_active", "time_limit_s": None})
+        # start through both surfaces
+        code, rest = rest_outcome(await c.post("/v1/compositions", json={"definition": d},
+                                               headers=bearer(s.token)))
+        assert code is None
+        rest_coord = await _coordinator(c, la, rest["composition_id"], s.token)
+        mcp_code, made = await mcp_outcome(m, "composition_start", {"definition": d})
+        assert mcp_code is None, made
+        assert _shape(made) == _shape(rest)
+        mcp_coord = await _coordinator(c, la, made["composition_id"], s.token)
+        cid = made["composition_id"]
+        # get and list
+        rest_get = rest_outcome(await c.get(f"/v1/compositions/{cid}",
+                                            headers=bearer(s.token)))
+        mcp_get = await mcp_outcome(m, "composition_get", {"composition_id": cid})
+        assert rest_get[0] is None and mcp_get[0] is None
+        assert _stable(rest_get[1]) == _stable(mcp_get[1])
+        rest_list = rest_outcome(await c.get("/v1/me/compositions?state=all",
+                                             headers=bearer(s.token)))
+        mcp_list = await mcp_outcome(m, "composition_list", {"state": "all"})
+        assert [_stable(x) for x in rest_list[1]["compositions"]] == [
+            _stable(x) for x in mcp_list[1]["compositions"]]
+        # the coordinator delivers through each surface (Bearer participant token)
+        la.reports[rest_coord["launch_id"]] = b"# rest"
+        la.reports[mcp_coord["launch_id"]] = b"# rest"
+        rest_del = rest_outcome(await c.post(
+            f"/v1/compositions/{rest['composition_id']}/report",
+            headers=bearer(rest_coord["participant_token"]),
+            json={"session_id": rest["session_id"]}))
+        async with sw_client(s.base, headers=bearer(mcp_coord["participant_token"])) as mc:
+            mcp_del = await mcp_outcome(mc, "composition_report_deliver", {
+                "composition_id": cid, "session_id": made["session_id"]})
+            # the coordinator reads its composition and launches with launcher_key
+            got = await mcp_outcome(mc, "composition_get", {"composition_id": cid})
+            assert got[0] is None and got[1]["questions"] == []
+            launched = await mcp_outcome(mc, "agents_launch", {
+                "session_id": made["session_id"], "task": "watch",
+                "launcher_key": lb.key, "profile_id": "obs"})
+            assert launched[0] is None, launched
+        assert rest_del[0] is None and mcp_del[0] is None
+        strip = ("delivered_at", "launch_id")
+        assert {k: v for k, v in rest_del[1]["report"].items() if k not in strip} == {
+            k: v for k, v in mcp_del[1]["report"].items() if k not in strip}
+        # report text
+        r = await c.get(f"/v1/compositions/{cid}/report", headers=bearer(s.token))
+        mcp_rep = await mcp_outcome(m, "composition_report_get", {"composition_id": cid})
+        assert mcp_rep[0] is None and mcp_rep[1]["text"] == r.text == "# rest"
+        assert mcp_rep[1]["seq"] == int(r.headers["x-report-seq"])
+        # close
+        rest_close = rest_outcome(await c.post(
+            f"/v1/compositions/{rest['composition_id']}/close", headers=bearer(s.token)))
+        mcp_close = await mcp_outcome(m, "composition_close", {"composition_id": cid})
+        assert rest_close[1]["ended_reason"] == mcp_close[1]["ended_reason"] == "closed"
+        # template
+        tpl = rest_outcome(await c.get("/v1/definition-templates/coordinator",
+                                       params={"workdir": "/srv/app"}))
+        mcp_tpl = await mcp_outcome(m, "definition_template",
+                                    {"name": "coordinator", "workdir": "/srv/app"})
+        assert tpl == mcp_tpl
+
+
+async def test_composition_tool_errors_match_rest(tmp_path: Path) -> None:
+    async with seeded_relay(tmp_path, mode="account") as s, \
+            httpx.AsyncClient(base_url=s.base) as c, \
+            sw_client(s.base) as m, \
+            comp_launcher(s.base, key(1), token=s.token) as la, \
+            comp_launcher(s.base, key(2), token=s.token, machine="node-b") as lb:
+        r = await c.post("/v1/compositions", json={"definition": comp_def(("coord", la))},
+                         headers=bearer(s.token))
+        out = r.json()
+        cid, sid = out["composition_id"], out["session_id"]
+        coord = await _coordinator(c, la, cid, s.token)
+        unknown = "cmp_" + "0" * 16
+        busy = comp_def(("coord", la), [("busy", lb)])
+        lb_session = (await c.post("/v1/sessions", json={}, headers=bearer(s.token))).json()
+        await c.post(f"/v1/sessions/{lb_session['session_id']}/agents",
+                     headers=bearer(lb_session["creator_token"]),
+                     json={"task": "t", "launcher_key": lb.key, "profile_id": "busy"})
+        rows: list[tuple[str, Any, str, dict[str, Any]]] = [
+            ("unknown id", c.get(f"/v1/compositions/{unknown}", headers=bearer(s.token)),
+             "composition_get", {"composition_id": unknown, "token": s.token}),
+            ("wrong token", c.get(f"/v1/compositions/{cid}", headers=bearer(s.other_token)),
+             "composition_get", {"composition_id": cid, "token": s.other_token}),
+            ("not delivered", c.get(f"/v1/compositions/{cid}/report", headers=bearer(s.token)),
+             "composition_report_get", {"composition_id": cid, "token": s.token}),
+            ("report missing", c.post(f"/v1/compositions/{cid}/report",
+                                      headers=bearer(coord["participant_token"]),
+                                      json={"session_id": sid}),
+             "composition_report_deliver", {"composition_id": cid, "session_id": sid,
+                                            "participant_token": coord["participant_token"]}),
+            ("operator delivers", c.post(f"/v1/compositions/{cid}/report",
+                                         headers=bearer(s.token), json={"session_id": sid}),
+             "composition_report_deliver", {"composition_id": cid, "session_id": sid,
+                                            "participant_token": s.token}),
+            ("busy", c.post("/v1/compositions", json={"definition": busy},
+                            headers=bearer(s.token)),
+             "composition_start", {"definition": busy, "account_token": s.token}),
+            ("offline", c.post("/v1/compositions",
+                               json={"definition": comp_def(("coord", key(9)))},
+                               headers=bearer(s.token)),
+             "composition_start", {"definition": comp_def(("coord", key(9))),
+                                   "account_token": s.token}),
+            ("list without token", c.get("/v1/compositions"), "composition_list", {}),
+        ]
+        expected = ["composition_not_found", "composition_not_found", "report_not_delivered",
+                    "report_missing", "permission_denied", "no_free_slot",
+                    "launcher_offline", "permission_denied"]
+        for (name, rest_call, tool, args), want in zip(rows, expected, strict=True):
+            rest_code, _ = rest_outcome(await rest_call)
+            mcp_code, body = await mcp_outcome(m, tool, args)
+            assert rest_code == mcp_code == want, (name, rest_code, mcp_code, body)
+        # ended: closing twice answers the same; delivering after the end reaches nothing
+        await c.post(f"/v1/compositions/{cid}/close", headers=bearer(s.token))
+        mcp_code, _ = await mcp_outcome(m, "composition_report_deliver", {
+            "composition_id": cid, "session_id": sid,
+            "participant_token": coord["participant_token"]})
+        rest_code, _ = rest_outcome(await c.post(
+            f"/v1/compositions/{cid}/report", headers=bearer(coord["participant_token"]),
+            json={"session_id": sid}))
+        assert rest_code == mcp_code == "composition_not_found"

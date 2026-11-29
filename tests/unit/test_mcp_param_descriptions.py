@@ -73,6 +73,13 @@ REQUIRED = {
     "definition_deploy": ["definition", "definition_id", "key"],
     "definition_remove": ["definition_id", "key"],
     "machine_forget": ["key"],
+    "composition_start": ["definition"],
+    "composition_get": ["composition_id"],
+    "composition_list": [],
+    "composition_report_deliver": ["composition_id", "session_id"],
+    "composition_report_get": ["composition_id"],
+    "composition_close": ["composition_id"],
+    "definition_template": ["name", "workdir"],
     "machine_browse": ["key"],
     "machine_processes": ["key"],
 }

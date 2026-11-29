@@ -87,3 +87,56 @@ async def test_no_tokenless_access_to_ownerless_composition_in_account_mode(
                 await call
             assert e.value.code is ErrorCode.COMPOSITION_NOT_FOUND
         assert (await deps.compositions.get(cid, out["creator_token"], ORIGIN))["state"]
+
+
+async def test_unauthenticated_callers_cannot_tell_live_ended_or_unknown(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        register(deps, 1, prof("coord", coordinator=True, max_instances=3))
+        live = await start(deps, definition(key(1)))
+        ended = await start(deps, definition(key(1)))
+        mgr = deps.compositions
+        await mgr.close(ended["composition_id"], ended["creator_token"], ORIGIN)
+        deps.session_creation = "account"  # no tokenless reads
+        unknown = {"composition_id": "cmp_" + "f" * 16, "session_id": live["session_id"]}
+        for out in (live, ended, unknown):
+            cid, sid = out["composition_id"], out["session_id"]
+            for token in (None, "garbage"):
+                calls = [mgr.get(cid, token, ORIGIN), mgr.close(cid, token, ORIGIN),
+                         mgr.read_report(cid, token, ORIGIN),
+                         mgr.deliver_report(cid, sid, token, partial=False, origin=ORIGIN)]
+                for call in calls:
+                    with pytest.raises(ToolError) as e:
+                        await call
+                    assert e.value.code is ErrorCode.COMPOSITION_NOT_FOUND, (out, token)
+            deps.auth_limiter._buckets.clear()
+
+
+async def test_report_text_never_logged_or_stored(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from tests.unit.composer_harness import join_order, settle
+
+    caplog.set_level(logging.DEBUG)
+    async with core(tmp_path) as deps:
+        conn = register(deps, 1, prof("coord", coordinator=True))
+        out = await start(deps, definition(key(1), mode="stays_active"))
+        (order,) = conn.frames("launch")
+        joined = await join_order(deps, order)
+        await settle()
+        secret = "SECRET-REPORT-TEXT-0123"
+        conn.reports[order["launch_id"]] = f"# {secret}\n".encode()
+        mgr = deps.compositions
+        await mgr.deliver_report(out["composition_id"], out["session_id"],
+                                 joined["participant_token"], partial=False, origin=ORIGIN)
+        body = await mgr.read_report(out["composition_id"], out["creator_token"], ORIGIN)
+        assert secret in body.text
+        await mgr.close(out["composition_id"], out["creator_token"], ORIGIN)
+        assert secret not in caplog.text
+        store = deps.compositions.store
+        assert store is not None
+        conn_db = store._store._read_pool[0]
+        for table in ("compositions", "composition_changes", "account_events"):
+            async with conn_db.execute(f"SELECT * FROM {table}") as cur:
+                rows = [tuple(r) async for r in cur]
+            assert secret not in repr(rows), table

@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from sessionweave.accounts_api import _body, self_account
+from sessionweave.definitions import DefinitionError, coordinator_template
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.http_api import _bearer, _deps, _error_response, origin_from_request
 from sessionweave.launchers import OPEN_OWNER
@@ -151,6 +152,35 @@ async def _close(request: Request, deps: ToolDeps) -> Response:
         str(request.path_params["cid"]), _bearer(request), origin_from_request(request)))
 
 
+async def _report(request: Request, deps: ToolDeps) -> Response:
+    body = await deps.compositions.read_report(
+        str(request.path_params["cid"]), _bearer(request), origin_from_request(request))
+    m = body.meta
+    return Response(body.text.encode("utf-8"), media_type="text/markdown; charset=utf-8",
+                    headers={"X-Report-Seq": str(m.seq), "X-Report-Sha256": m.sha256,
+                             "X-Report-Partial": "true" if m.partial else "false",
+                             "Cache-Control": "no-store"})
+
+
+def template(name: str, workdir: str | None, runtime: str | None,
+             model: str | None) -> dict[str, Any]:
+    """A definition template (``coordinator``), shared by REST and MCP."""
+    if name != "coordinator":
+        raise _bad("the only template is coordinator")
+    try:
+        return {"definition": coordinator_template(
+            workdir=workdir or "", runtime=runtime or "claude", model=model or None)}
+    except DefinitionError as exc:
+        raise ToolError(exc.code, str(exc)) from exc
+
+
+async def _template(request: Request, deps: ToolDeps) -> Response:
+    del deps
+    q = request.query_params
+    return JSONResponse(template("coordinator", q.get("workdir"), q.get("runtime"),
+                                 q.get("model")))
+
+
 def routes() -> list[Route]:
     return [
         Route("/v1/compositions", _handler(_start), methods=["POST"]),
@@ -159,4 +189,6 @@ def routes() -> list[Route]:
         Route("/v1/compositions/{cid}", _handler(_get), methods=["GET"]),
         Route("/v1/compositions/{cid}/report", _handler(_deliver), methods=["POST"]),
         Route("/v1/compositions/{cid}/close", _handler(_close), methods=["POST"]),
+        Route("/v1/compositions/{cid}/report", _handler(_report), methods=["GET"]),
+        Route("/v1/definition-templates/coordinator", _handler(_template), methods=["GET"]),
     ]

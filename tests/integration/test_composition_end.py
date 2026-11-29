@@ -147,9 +147,9 @@ async def test_ends_by_itself_on_delivery_stops_every_launched_agent(tmp_path: P
                                  "reason": "completed", "report_seq": 1}
         deleted = [e for e in events if e["kind"] == "session.deleted"]
         assert deleted and deleted[-1]["data"]["by"] == "composition"
-        # delivering after the end
+        # delivering after the end: the coordinator's token is gone with its session
         r = await run.deliver()
-        assert code(r) == (409, "composition_ended")
+        assert code(r) == (404, "composition_not_found")
         # nothing about the report text ever reached the broker
         assert secret not in json.dumps(await get_comp(run.c, run.cid, run.alice))
 

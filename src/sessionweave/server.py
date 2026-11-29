@@ -23,7 +23,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
-from sessionweave import __version__, accounts_api, machines_api
+from sessionweave import __version__, accounts_api, compositions_api, machines_api
 from sessionweave.access import AuthFailureLimiter, admin_matches
 from sessionweave.account_events import (
     EventLog,
@@ -386,6 +386,20 @@ PurposeArg = Annotated[dict[str, Any] | None, Field(
                 "echoed to everyone who joins. Recognised keys: kind, "
                 "your_role, your_capabilities, available_roles, instructions, "
                 "delivery_mode. 16 KiB cap.")]
+
+
+CompositionIdArg = Annotated[str, Field(
+    description="The composition_id (cmp_ followed by 16 hex characters).")]
+CompositionTokenArg = Annotated[str | None, Field(
+    description="The composition's creator_token (returned once by composition_start), "
+                "the owning account's token, the relay admin token, or (to read only) "
+                "the coordinator's participant_token. May be omitted when it arrives as "
+                "the MCP Authorization: Bearer header, and on an open-mode broker to "
+                "read. Keep it secret.")]
+CoordinatorTokenArg = Annotated[str | None, Field(
+    description="The coordinator's participant_token (the composition's coordinator "
+                "only). May be omitted when it arrives as the MCP Authorization: Bearer "
+                "header (as for a launched coordinator). Keep it secret.")]
 
 
 def _note_rate_limiter() -> NoteRateLimiter:
@@ -1992,6 +2006,202 @@ def _build_fastmcp(
         owner = await _machines_owner(account_token, ctx)
         params = _query_params(cursor=cursor, limit=limit, q=query)
         return await machines_api.processes(deps, owner, key, params, client=_client_ip(ctx))
+
+    # ---------- compositions (composed sessions) ----------
+    #
+    # The same CompositionManager methods as /v1/compositions... (REST).
+
+    @_tool("composition_start")
+    async def composition_start_tool(
+        definition: Annotated[dict[str, Any], Field(description=
+            'The session definition: {"title", "coordinator": {"launcher_key", '
+            '"profile_id"}, "team": [{"launcher_key", "profile_id"}], "goal", "expected", '
+            '"end": {"mode": "ends_by_itself"|"stays_active", "time_limit_s": null|60..86400, '
+            '"grace_s": 30..3600}, "session_config"?}. Agents are on your own machines '
+            "(see machines_list); at most 64 KiB."
+        )],
+        account_token: Annotated[str | None, Field(description=
+            "Account API token authorising the session (as session_create). Used only when "
+            "the MCP HTTP request carries no Authorization: Bearer header. Required in "
+            "account mode; omit on open relays."
+        )] = None,
+        owner_account_id: Annotated[str | None, Field(description=
+            "With the relay admin token (as Bearer) only: the account that owns the session."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Start a composed session: the broker creates it and launches only the coordinator.
+
+    The coordinator gets a brief (goal, expected result, the team with the exact
+    agents_launch call for each member, the end rule) and launches the team
+    itself. Every agent must be on the owner's machines, online and with a free
+    slot; the coordinator coordinator-capable on a launcher with the composition
+    feature. Refusals create nothing. Returns composition_id, session_id, state
+    (starting), coordinator_launch_id, creator_token (returned once: keep it, it
+    reads, closes and fetches the report), supervisor_token, supervisor_token_id,
+    owner_account_id, expires_at. Same as REST POST /v1/compositions. Errors:
+    invalid_request, payload_too_large, profile_not_found, no_free_slot (names
+    the busy agents), launcher_offline, launcher_capability_missing,
+    composition_limit, compositions_unavailable, account_token_required.
+    """
+        return await deps.compositions.start(
+            {"definition": definition, "owner_account_id": owner_account_id},
+            bearer=_bearer_of(ctx) or account_token or None,
+            origin=current_origin(_client_ip(ctx)),
+            public_base_url=_public_base_url(ctx),
+            broker_url=os.environ.get("SW_PUBLIC_BASE_URL", "").rstrip("/") or None,
+        )
+
+    @_tool("composition_get")
+    async def composition_get_tool(
+        composition_id: CompositionIdArg,
+        token: CompositionTokenArg = None,
+        wait: Annotated[float, Field(description=
+            "With since: wait up to this many seconds (0..30) for a newer version."
+        )] = 0,
+        since: Annotated[int | None, Field(description=
+            "A version you already have: return when the composition changes past it."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read a composition: state, definition, brief, coordinator, team, report metadata.
+
+    Also questions and alerts (operator and coordinator only, while live) and
+    the last 100 changes. state is starting, running, report_delivered or
+    ended (with ended_reason). Same as REST GET /v1/compositions/{cid}.
+    Errors: composition_not_found (unknown, or a credential that does not
+    reach it), invalid_request, rate_limited, compositions_unavailable.
+    """
+        return await deps.compositions.get(
+            composition_id, token or _bearer_of(ctx), current_origin(_client_ip(ctx)),
+            wait=wait, since=since,
+        )
+
+    @_tool("composition_list")
+    async def composition_list_tool(
+        state: Annotated[Literal["live", "ended", "all"], Field(description=
+            "live (default), ended or all."
+        )] = "live",
+        account_token: MachinesTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List compositions, newest first: your account's, or every one of an open broker.
+
+    With an account token: your account's compositions. On an open-mode
+    broker without a token: every composition (in account mode, no token is
+    permission_denied). Returns {"compositions": [...]}. Same as REST GET
+    /v1/me/compositions (or /v1/compositions).
+    """
+        token = account_token
+        if not token:
+            bearer = _bearer_of(ctx)
+            if bearer and bearer.startswith(ACCOUNT_TOKEN_PREFIX):
+                token = bearer
+        if token:
+            owner = await machines_api.account_owner(
+                deps, token, current_origin(_client_ip(ctx)))
+            deps.compositions._require_store()
+            return await deps.compositions.list(owner, state)
+        if deps.session_creation == "account":
+            deps.compositions._require_store()
+            raise ToolError(
+                ErrorCode.PERMISSION_DENIED,
+                "this broker is in account mode: pass account_token (one of your account's "
+                "tokens) or send it as the Authorization: Bearer header",
+            )
+        return await deps.compositions.list(OPEN_OWNER, state, role="open")
+
+    @_tool("composition_report_deliver")
+    async def composition_report_deliver_tool(
+        composition_id: CompositionIdArg,
+        session_id: SessionIdArg,
+        partial: Annotated[bool, Field(description=
+            "true for an incomplete report (e.g. at the time limit)."
+        )] = False,
+        participant_token: CoordinatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Deliver your report as the composition's coordinator.
+
+    First write the report as Markdown (at most 1 MiB) to the report file your
+    launcher named; the broker records its size and sha256 (never the text).
+    An ends-by-itself composition then ends and every launched agent stops; a
+    stays-active one keeps running (deliver again later for a new revision).
+    Returns {"state", "report"}. Same as REST POST /v1/compositions/{cid}/report.
+    Errors: permission_denied (not the coordinator), composition_ended,
+    report_missing (no file, too large, unsafe), launcher_offline.
+    """
+        return await deps.compositions.deliver_report(
+            composition_id, session_id, participant_token or _bearer_of(ctx),
+            partial=partial, origin=current_origin(_client_ip(ctx)),
+        )
+
+    @_tool("composition_report_get")
+    async def composition_report_get_tool(
+        composition_id: CompositionIdArg,
+        token: Annotated[str | None, Field(description=
+            "The composition's creator_token, the owning account's token or the relay "
+            "admin token. May be omitted when it arrives as the MCP Authorization: Bearer "
+            "header. Keep it secret."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Fetch the last delivered report, relayed from the coordinator's machine.
+
+    The broker never stores the text: it reads it from the machine and checks
+    it against the recorded sha256. Returns text, seq, partial, declared, size
+    and sha256. Same as REST GET /v1/compositions/{cid}/report. Errors:
+    report_not_delivered, report_changed, launcher_offline (the machine is
+    not connected), permission_denied, composition_not_found.
+    """
+        body = await deps.compositions.read_report(
+            composition_id, token or _bearer_of(ctx), current_origin(_client_ip(ctx)))
+        return body.answer()
+
+    @_tool("composition_close")
+    async def composition_close_tool(
+        composition_id: CompositionIdArg,
+        token: Annotated[str | None, Field(description=
+            "The composition's creator_token, the owning account's token or the relay "
+            "admin token. May be omitted when it arrives as the MCP Authorization: Bearer "
+            "header. Keep it secret."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Close a composition: its session ends and every launched agent stops.
+
+    The coordinator's report file, if any, is recorded as an undeclared
+    partial report. Idempotent: an ended composition is returned unchanged.
+    Returns the composition. Same as REST POST /v1/compositions/{cid}/close.
+    """
+        return await deps.compositions.close(
+            composition_id, token or _bearer_of(ctx), current_origin(_client_ip(ctx)))
+
+    @_tool("definition_template")
+    async def definition_template_tool(
+        name: Annotated[Literal["coordinator"], Field(description=
+            "The template: coordinator (a coordinator-capable observer that runs no "
+            "commands and has no network)."
+        )],
+        workdir: Annotated[str, Field(description=
+            "Absolute folder on the machine for the agent (inside its ceiling)."
+        )],
+        runtime: Annotated[Literal["claude", "opencode", "cline"], Field(description=
+            "The agent runtime."
+        )] = "claude",
+        model: Annotated[str | None, Field(description=
+            "Optional model for the runtime."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Get the coordinator template definition, ready for definition_deploy.
+
+    Deploy it on one of your machines (definition_deploy with definition_id
+    "coordinator") to get a default coordinator. Returns {"definition"}. Same
+    as REST GET /v1/definition-templates/coordinator. No credential.
+    """
+        del ctx
+        return compositions_api.template(name, workdir, runtime, model)
 
     return mcp
 

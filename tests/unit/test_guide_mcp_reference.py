@@ -37,6 +37,11 @@ _MACHINES = ("account token (`account_token` or an `swa_...` Bearer header): you
 _COORD = ("`participant_token`: the session coordinator's participant token, or the creator, "
           "owning-account or admin token (or the Bearer header)")
 
+_OPERATOR = ("`token`: the composition's creator token, the owning account's token or the "
+             "admin token (or the Bearer header)")
+_COMP_COORD = ("`participant_token`: the composition coordinator's participant token "
+               "(or the Bearer header)")
+
 CREDENTIALS: dict[str, str] = {
     "session_create": "none on an open broker; in account mode an account token "
                       "(`account_token` or the Bearer header)",
@@ -90,6 +95,15 @@ CREDENTIALS: dict[str, str] = {
     "machine_forget": _MACHINES,
     "machine_browse": _MACHINES,
     "machine_processes": _MACHINES,
+    "composition_start": "as session_create: none on an open broker; in account mode an "
+                         "account token (`account_token` or the Bearer header)",
+    "composition_get": _OPERATOR + "; or the coordinator's participant token; none to read "
+                       "an open-mode composition",
+    "composition_list": _MACHINES.replace("machines", "compositions"),
+    "composition_report_deliver": _COMP_COORD,
+    "composition_report_get": _OPERATOR,
+    "composition_close": _OPERATOR,
+    "definition_template": "none",
 }
 
 GROUPS: list[tuple[str, tuple[str, ...]]] = [
@@ -98,6 +112,7 @@ GROUPS: list[tuple[str, tuple[str, ...]]] = [
     ("Your account", ("account_",)),
     ("Administration", ("admin_",)),
     ("Machines and definitions", ("machine", "definition_")),
+    ("Composed sessions", ("composition_",)),
 ]
 
 

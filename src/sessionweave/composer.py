@@ -19,13 +19,17 @@ the MCP tools and the CLI.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
+import hashlib
 import hmac
 import logging
 import math
 import os
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from sessionweave.access import Principal, admin_matches, hash_token
@@ -33,6 +37,7 @@ from sessionweave.account_events import Origin
 from sessionweave.accounts import TOKEN_PREFIX as ACCOUNT_TOKEN_PREFIX
 from sessionweave.compositions import (
     CID_RE,
+    REPORT_CHUNK_BYTES,
     REPORT_MAX_BYTES,
     Composition,
     CompositionStore,
@@ -96,6 +101,20 @@ _REPORT_ERRORS = {
 }
 _DAY_MS = 86_400_000
 PRUNE_INTERVAL_MS = 3_600_000
+
+
+@dataclass(frozen=True)
+class ReportBody:
+    """A report relayed from the coordinator's machine (never stored)."""
+
+    text: str
+    meta: ReportMeta
+
+    def answer(self) -> dict[str, Any]:
+        """The MCP answer of composition_report_get."""
+        m = self.meta
+        return {"text": self.text, "seq": m.seq, "partial": m.partial, "declared": m.declared,
+                "size": m.size, "sha256": m.sha256}
 
 
 def _launch_status(lch: Launch | None, fallback: str) -> str:
@@ -730,14 +749,13 @@ class CompositionManager:
             raise _bad("session_id is required")
         if not isinstance(partial, bool):
             raise _bad("partial must be a boolean")
-        self._require_store()
-        c = await self._composition(cid)
-        if c is None or c.session_id != session_id:
-            raise _not_found()
-        if c.state == "ended":
-            raise ToolError(ErrorCode.COMPOSITION_ENDED, "the composition has ended")
+        # Authenticate first: state-specific errors only for a caller that
+        # reaches the composition (after its end the coordinator's session and
+        # token are gone, so a late delivery is composition_not_found).
         c = await self.access(cid, participant_token, origin, need="coordinator",
                               session_id=session_id)
+        if c.state == "ended":
+            raise ToolError(ErrorCode.COMPOSITION_ENDED, "the composition has ended")
         meta = await self._report_meta(c, declared=True, partial=partial)
         async with self._lock(cid):
             if c.state == "ended":
@@ -761,6 +779,54 @@ class CompositionManager:
             await self._record_undeclared(c)
             await self._end(c, "closed")
         return await self.view(c, "operator")
+
+    async def read_report(self, cid: str, token: str | None, origin: Origin) -> ReportBody:
+        """Relay the last recorded report from the coordinator's machine
+        (``report_read`` in ``REPORT_CHUNK_BYTES`` chunks), checked against
+        the recorded size and sha256. Operator (creator token, owner account,
+        admin) only. The text is never logged or stored."""
+        c = await self.access(cid, token, origin, need="manage")
+        meta = c.report
+        if meta is None:
+            raise ToolError(ErrorCode.REPORT_NOT_DELIVERED, "no report has been delivered yet")
+        lnc = self._deps.launchers.by_key(c.owner, meta.launcher_key)
+        if lnc is None:
+            raise ToolError(ErrorCode.LAUNCHER_OFFLINE, "the coordinator's machine is offline")
+        bad = ToolError(ErrorCode.LAUNCHER_BAD_REPLY, "the machine sent an invalid report chunk")
+        changed = ToolError(ErrorCode.REPORT_CHANGED,
+                            "the report on the machine changed since it was delivered")
+        data = bytearray()
+        for _ in range(meta.size // REPORT_CHUNK_BYTES + 2):
+            reply = await self._deps.launchers.request(
+                lnc.launcher_id, "report_read",
+                {"launch_id": meta.launch_id, "offset": len(data),
+                 "length": REPORT_CHUNK_BYTES},
+                timeout=self._deps.launchers.relay_timeout,
+            )
+            if reply.get("ok") is not True:
+                if str(reply.get("error")) in _REPORT_ERRORS:
+                    raise changed
+                raise bad
+            raw, eof = reply.get("data_b64"), reply.get("eof")
+            if not isinstance(raw, str) or not isinstance(eof, bool):
+                raise bad
+            try:
+                chunk = base64.b64decode(raw, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise bad from exc
+            if len(chunk) > REPORT_CHUNK_BYTES or len(data) + len(chunk) > meta.size:
+                raise bad
+            data += chunk
+            if eof:
+                break
+            if not chunk:
+                raise bad
+        else:
+            raise bad
+        if len(data) != meta.size or hashlib.sha256(data).hexdigest() != meta.sha256:
+            raise changed
+        log.info("composition %s: report %d relayed (%d bytes)", cid, meta.seq, meta.size)
+        return ReportBody(bytes(data).decode("utf-8", errors="replace"), meta)
 
     # --- startup and retention -------------------------------------------------
 

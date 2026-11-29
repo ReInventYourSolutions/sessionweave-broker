@@ -2100,6 +2100,31 @@ paths:
         '502': { description: "launcher_bad_reply", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '504': { description: "launcher_timeout", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
+    get:
+      tags: [compositions]
+      summary: Fetch the report (relayed from the coordinator's machine)
+      description: |
+        The creator token, the owner's account token or the admin token (also
+        on an open-mode broker). The broker never stores the text: it reads the
+        last recorded report from the coordinator's launcher (`report_read`,
+        96 KiB chunks) and checks it against the recorded size and sha256.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The report (Markdown)
+          headers:
+            X-Report-Seq: { schema: { type: integer } }
+            X-Report-Sha256: { schema: { type: string } }
+            X-Report-Partial: { schema: { type: string, enum: ["true", "false"] } }
+          content: { text/markdown: { schema: { type: string } } }
+        '403': { description: "permission_denied (the coordinator; no credential in open mode)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found, report_not_delivered", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "report_changed (the file on the machine no longer matches), launcher_offline", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: "launcher_bad_reply", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '504': { description: "launcher_timeout", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
   /v1/compositions/{cid}/close:
     post:
       tags: [compositions]
@@ -2118,6 +2143,25 @@ paths:
         '200': { description: The composition, content: { application/json: { schema: { $ref: '#/components/schemas/Composition' } } } }
         '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/definition-templates/coordinator:
+    get:
+      tags: [compositions]
+      summary: The coordinator template definition
+      description: |
+        No credential. The agent definition to deploy (PUT
+        .../definitions/coordinator) as a default coordinator: id `coordinator`,
+        domain `sessionweave`, role `coordinator`, kind `observer`,
+        `coordinator_capable`, no file writes (the launcher grants the report
+        file separately), network `none`, commands `none`, approval `auto`,
+        `max_instances` 4.
+      parameters:
+        - { name: workdir, in: query, required: true, schema: { type: string } }
+        - { name: runtime, in: query, schema: { type: string, enum: [claude, opencode, cline], default: claude } }
+        - { name: model, in: query, schema: { type: string } }
+      responses:
+        '200': { description: The definition, content: { application/json: { schema: { type: object, properties: { definition: { $ref: '#/components/schemas/AgentDefinition' } } } } } }
+        '400': { description: "invalid_request (workdir not absolute, runtime, model)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/me/compositions:
     get:

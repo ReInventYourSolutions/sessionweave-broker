@@ -1317,6 +1317,7 @@ token named in their row.
 | `account_approvals`, `account_approve`, `account_deny` | `/v1/me/network-approvals[/{id}/approve\|deny]` | pending network approvals; approve with `scope` `ip` or `network`. |
 | `admin_*` (8 tools) | `/v1/accounts/...` | the same for any account, with `admin_token`. |
 | `machines_list`, `machine_get`, `definition_deploy`, `definition_remove`, `machine_forget`, `machine_browse`, `machine_processes` | `/v1/me/launchers/...` (open mode `/v1/launchers/...`) | machines and agent definitions — [§4.8](#48-machines-and-agent-definitions). |
+| `composition_start`, `composition_get`, `composition_list`, `composition_report_deliver`, `composition_report_get`, `composition_close`, `definition_template` | `/v1/compositions/...`, `/v1/me/compositions`, `GET /v1/definition-templates/coordinator` | composed sessions: start one (the broker launches only the coordinator), read and list them, the coordinator delivers its report (written to the file its launcher names), the operator fetches it (relayed from the machine, never stored) and closes; the coordinator template. |
 
 ### 6.2 Notifications catalogue
 
