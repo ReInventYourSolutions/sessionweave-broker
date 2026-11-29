@@ -2322,6 +2322,83 @@ def _build_fastmcp(
             deps.compositions, composition_id, _intervener(participant_token, token, ctx),
             current_origin(_client_ip(ctx)), body)
 
+    @_tool("composition_ask")
+    async def composition_ask_tool(
+        composition_id: CompositionIdArg,
+        text: Annotated[str, Field(description=
+            "The question or decision for the operator, at most 4 KiB."
+        )],
+        options: Annotated[list[str] | None, Field(description=
+            "Up to 8 answer choices (at most 200 characters each); the operator may also "
+            "answer in free text."
+        )] = None,
+        timeout_s: Annotated[int | None, Field(description=
+            "How long to wait for the answer, 60..86400 s (default 3600)."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Ask the operator a question as the composition's coordinator, then wait for the answer.
+
+    The operator sees it in the Cockpit (and gets an email); the reply arrives
+    as the session event composition.answer {question_id, status, answer,
+    option}. status "timed_out" (deadline passed) or "cancelled" (the
+    composition ended) carries no answer: it is NEVER consent — do not act
+    as if the operator agreed. At most 3 pending questions. Returns
+    {"question_id", "expires_at"}. Same as REST POST
+    /v1/compositions/{cid}/questions.
+    """
+        return await actions.ask(
+            deps.compositions, composition_id, participant_token or _bearer_of(ctx),
+            current_origin(_client_ip(ctx)), text=text, options=options, timeout_s=timeout_s)
+
+    @_tool("composition_answer")
+    async def composition_answer_tool(
+        composition_id: CompositionIdArg,
+        question_id: Annotated[str, Field(description=
+            "The pending question's question_id (from composition_get questions)."
+        )],
+        answer: Annotated[str | None, Field(description=
+            "Free-text answer, at most 4 KiB."
+        )] = None,
+        option: Annotated[int | None, Field(description=
+            "The index (0-based) of the chosen option."
+        )] = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Answer the coordinator's pending question, as the composition's operator.
+
+    Give answer, option or both. The coordinator gets composition.answer.
+    Returns {"question_id", "status": "answered"}. Same as REST POST
+    /v1/compositions/{cid}/questions/{qid}/answer. Errors:
+    question_not_found (unknown, answered, timed out or cancelled),
+    permission_denied (not the operator).
+    """
+        return await actions.answer(
+            deps.compositions, composition_id, question_id, token or _bearer_of(ctx),
+            current_origin(_client_ip(ctx)), answer=answer, option=option)
+
+    @_tool("composition_alert")
+    async def composition_alert_tool(
+        composition_id: CompositionIdArg,
+        level: Annotated[Literal["info", "warning", "problem"], Field(description=
+            "info, warning, or problem (problem is emailed to the operator at once)."
+        )],
+        text: Annotated[str, Field(description="What happened, at most 2 KiB.")],
+        participant_token: CoordinatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Warn the operator about a problem, as the composition's coordinator.
+
+    At most 10 alerts per hour; the operator sees the last 20 in the
+    Cockpit (composition_get alerts). Returns {"alert_id"}. Same as REST POST
+    /v1/compositions/{cid}/alerts.
+    """
+        return await actions.alert(
+            deps.compositions, composition_id, participant_token or _bearer_of(ctx),
+            current_origin(_client_ip(ctx)), level=level, text=text)
+
     return mcp
 
 

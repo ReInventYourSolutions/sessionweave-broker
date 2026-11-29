@@ -110,6 +110,9 @@ CREDENTIALS: dict[str, str] = {
     "composition_member_restart": _INTERVENE,
     "composition_member_replace": _INTERVENE,
     "composition_order": _INTERVENE,
+    "composition_ask": _COMP_COORD,
+    "composition_answer": _OPERATOR,
+    "composition_alert": _COMP_COORD,
 }
 
 GROUPS: list[tuple[str, tuple[str, ...]]] = [

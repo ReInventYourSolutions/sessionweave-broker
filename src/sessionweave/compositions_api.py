@@ -221,6 +221,31 @@ async def _order(request: Request, deps: ToolDeps) -> Response:
         await _body(request)))
 
 
+async def _ask(request: Request, deps: ToolDeps) -> Response:
+    body = await _body(request)
+    _only(body, ("text", "options", "timeout_s"))
+    return JSONResponse(await actions.ask(
+        deps.compositions, _cid(request), _bearer(request), origin_from_request(request),
+        text=body.get("text"), options=body.get("options"),  # type: ignore[arg-type]
+        timeout_s=body.get("timeout_s")))
+
+
+async def _answer(request: Request, deps: ToolDeps) -> Response:
+    body = await _body(request)
+    _only(body, ("answer", "option"))
+    return JSONResponse(await actions.answer(
+        deps.compositions, _cid(request), str(request.path_params["qid"]), _bearer(request),
+        origin_from_request(request), answer=body.get("answer"), option=body.get("option")))
+
+
+async def _alert(request: Request, deps: ToolDeps) -> Response:
+    body = await _body(request)
+    _only(body, ("level", "text"))
+    return JSONResponse(await actions.alert(
+        deps.compositions, _cid(request), _bearer(request), origin_from_request(request),
+        level=body.get("level"), text=body.get("text")))  # type: ignore[arg-type]
+
+
 def routes() -> list[Route]:
     return [
         Route("/v1/compositions", _handler(_start), methods=["POST"]),
@@ -238,4 +263,8 @@ def routes() -> list[Route]:
         Route("/v1/compositions/{cid}/members/{launch_id}/replace",
               _handler(_member_replace), methods=["POST"]),
         Route("/v1/compositions/{cid}/orders", _handler(_order), methods=["POST"]),
+        Route("/v1/compositions/{cid}/questions", _handler(_ask), methods=["POST"]),
+        Route("/v1/compositions/{cid}/questions/{qid}/answer", _handler(_answer),
+              methods=["POST"]),
+        Route("/v1/compositions/{cid}/alerts", _handler(_alert), methods=["POST"]),
     ]

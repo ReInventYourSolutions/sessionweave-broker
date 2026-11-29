@@ -214,3 +214,43 @@ async def test_member_tools_match_rest(tmp_path: Path) -> None:
             f"{base}/members/{run.team_lid}/restart", json={},
             headers=bearer(run.coord_token)))
         assert rest_code is None and rest_out["stopped"] == run.team_lid
+
+
+async def test_dialogue_tools_match_rest(tmp_path: Path) -> None:
+    from tests.integration.test_composition_end import running
+
+    async with running(tmp_path, team=False) as run, \
+            sw_client(run.s.base, headers=bearer(run.coord_token)) as mc, \
+            sw_client(run.s.base, headers=bearer(run.creator)) as mo:
+        base = f"/v1/compositions/{run.cid}"
+        rq = rest_outcome(await run.c.post(f"{base}/questions", headers=bearer(run.coord_token),
+                                           json={"text": "a?", "options": ["y", "n"]}))
+        mq = await mcp_outcome(mc, "composition_ask", {"composition_id": run.cid, "text": "b?",
+                                                       "options": ["y", "n"]})
+        assert rq[0] is None and mq[0] is None and set(rq[1]) == set(mq[1])
+        ra = rest_outcome(await run.c.post(f"{base}/questions/{rq[1]['question_id']}/answer",
+                                           headers=bearer(run.creator), json={"option": 1}))
+        ma = await mcp_outcome(mo, "composition_answer", {
+            "composition_id": run.cid, "question_id": mq[1]["question_id"], "option": 1})
+        assert ra[1]["status"] == ma[1]["status"] == "answered"
+        for surface in ("rest", "mcp"):  # an answered question is gone
+            if surface == "rest":
+                got = rest_outcome(await run.c.post(
+                    f"{base}/questions/{rq[1]['question_id']}/answer",
+                    headers=bearer(run.creator), json={"option": 0}))[0]
+            else:
+                got = (await mcp_outcome(mo, "composition_answer", {
+                    "composition_id": run.cid, "question_id": mq[1]["question_id"],
+                    "option": 0}))[0]
+            assert got == "question_not_found", surface
+        ral = rest_outcome(await run.c.post(f"{base}/alerts", headers=bearer(run.coord_token),
+                                            json={"level": "warning", "text": "x"}))
+        mal = await mcp_outcome(mc, "composition_alert", {"composition_id": run.cid,
+                                                          "level": "warning", "text": "y"})
+        assert set(ral[1]) == set(mal[1]) == {"alert_id"}
+        # the operator cannot alert; the coordinator cannot answer
+        assert (await mcp_outcome(mo, "composition_alert", {
+            "composition_id": run.cid, "level": "info", "text": "z"}))[0] == "permission_denied"
+        assert rest_outcome(await run.c.post(f"{base}/alerts", headers=bearer(run.creator),
+                                             json={"level": "info", "text": "z"}))[0] == (
+            "permission_denied")

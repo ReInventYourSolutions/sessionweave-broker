@@ -2277,6 +2277,95 @@ paths:
         '409': { description: "composition_ended", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
+  /v1/compositions/{cid}/questions:
+    post:
+      tags: [compositions]
+      summary: Ask the operator (coordinator)
+      description: |
+        The coordinator's participant token only. At most 3 pending questions (409 `composition_limit`).
+        The answer reaches the coordinator as the session event `composition.answer` `{question_id, status, answer, option}`;
+        at the deadline `status: timed_out`, at the end `cancelled` (never an answer). Question and answer text live in
+        broker RAM only while pending (`composition_get` `questions`, operator and coordinator); the account event
+        `composition.question` carries ids and the deadline only.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: { type: string, description: "At most 4 KiB" }
+                options: { type: array, maxItems: 8, items: { type: string, maxLength: 200 } }
+                timeout_s: { type: integer, minimum: 60, maximum: 86400, default: 3600 }
+      responses:
+        '200': { description: "Asked", content: { application/json: { schema: { type: object, properties: { question_id: { type: string }, expires_at: { type: string, format: date-time } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied (not the coordinator)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended, composition_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/questions/{qid}/answer:
+    post:
+      tags: [compositions]
+      summary: Answer a question (operator)
+      description: |
+        The operator's credential (creator token, owner account, admin). Give `answer`, `option` (an index of the
+        question's options) or both.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+        - { name: qid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                answer: { type: string, description: "At most 4 KiB" }
+                option: { type: integer, minimum: 0 }
+      responses:
+        '200': { description: "Answered", content: { application/json: { schema: { type: object, properties: { question_id: { type: string }, status: { type: string, enum: [answered] } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied (the coordinator, a team member)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found, question_not_found (unknown, answered, timed out or cancelled)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/alerts:
+    post:
+      tags: [compositions]
+      summary: Raise an alert (coordinator)
+      description: |
+        The coordinator's participant token only. At most 10 per hour (409 `composition_limit`); the last 20 are
+        kept in RAM while the composition is live (`composition_get` `alerts`). The account event `composition.alert`
+        carries the level and id only (`problem` alerts are mailed at once by the Cockpit).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [level, text]
+              properties:
+                level: { type: string, enum: [info, warning, problem] }
+                text: { type: string, description: "At most 2 KiB" }
+      responses:
+        '200': { description: "Raised", content: { application/json: { schema: { type: object, properties: { alert_id: { type: string } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended, composition_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
   /v1/me/compositions:
     get:
       tags: [compositions, me]
