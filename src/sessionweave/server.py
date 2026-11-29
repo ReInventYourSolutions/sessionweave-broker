@@ -34,6 +34,7 @@ from sessionweave.account_events import (
 from sessionweave.accounts import TOKEN_PREFIX as ACCOUNT_TOKEN_PREFIX
 from sessionweave.accounts import AccountStore, session_creation_mode
 from sessionweave.brief import BriefUpgrades
+from sessionweave.composer import PRUNE_INTERVAL_MS as COMPOSITION_PRUNE_INTERVAL_MS
 from sessionweave.compositions import CompositionStore
 from sessionweave.compositions_api import routes as compositions_routes
 from sessionweave.config import load_deployment_defaults
@@ -2179,12 +2180,19 @@ def build_app() -> Starlette:
             tool_deps.machines = machines
             tool_deps.deploys.store = machines
             tool_deps.compositions.store = CompositionStore(store)
+            # Composed sessions are ephemeral: the restart ended them.
+            await tool_deps.compositions.recover_on_startup()
             registry.events = events
             retention_days = account_events_retention_days()
             machines_retention_days = open_machines_retention_days()
 
+            last_composition_prune = [0]
+
             async def _prune_events(now_ms: int) -> None:
                 await events.prune(now_ms, retention_days)
+                if now_ms - last_composition_prune[0] >= COMPOSITION_PRUNE_INTERVAL_MS:
+                    last_composition_prune[0] = now_ms
+                    await tool_deps.compositions.prune()
                 online = {
                     lnc.v2.launcher_key
                     for lnc in tool_deps.launchers.for_account(OPEN_OWNER)
@@ -2210,6 +2218,7 @@ def build_app() -> Starlette:
             try:
                 yield
             finally:
+                tool_deps.compositions.cancel_timers()
                 if sweep_task is not None:
                     sweep_task.cancel()
                     try:

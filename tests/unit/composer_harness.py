@@ -120,8 +120,9 @@ async def start(deps: ToolDeps, d: dict[str, Any]) -> dict[str, Any]:
                                          public_base_url=None, broker_url=None)
 
 
-async def join_order(deps: ToolDeps, order: dict[str, Any]) -> dict[str, Any]:
-    return await session_join(deps, FakeHandle(), {
+async def join_order(deps: ToolDeps, order: dict[str, Any],
+                     handle: FakeHandle | None = None) -> dict[str, Any]:
+    return await session_join(deps, handle or FakeHandle(), {
         "session_id": order["session_id"], "join_token": order["join_credential"],
         "role": "x"})
 

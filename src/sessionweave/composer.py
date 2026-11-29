@@ -24,6 +24,7 @@ import hmac
 import logging
 import math
 import os
+import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -32,10 +33,13 @@ from sessionweave.account_events import Origin
 from sessionweave.accounts import TOKEN_PREFIX as ACCOUNT_TOKEN_PREFIX
 from sessionweave.compositions import (
     CID_RE,
+    REPORT_MAX_BYTES,
     Composition,
     CompositionStore,
     LiveExtras,
+    ReportMeta,
     composition_brief,
+    iso_ms,
     new_composition_id,
     now_ms,
     validate_composition,
@@ -82,6 +86,18 @@ def _bad(message: str) -> ToolError:
     return ToolError(ErrorCode.INVALID_REQUEST, message)
 
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# A launcher's report_info / report_read error -> what the caller is told.
+_REPORT_ERRORS = {
+    "report_missing": "the coordinator has not written its report file",
+    "report_too_large": "the report file is larger than 1 MiB",
+    "report_unsafe": "the report file is unsafe (not a regular file)",
+    "unknown_launch": "the coordinator's launcher does not know its launch",
+}
+_DAY_MS = 86_400_000
+PRUNE_INTERVAL_MS = 3_600_000
+
+
 def _launch_status(lch: Launch | None, fallback: str) -> str:
     return fallback if lch is None else lch.status
 
@@ -107,6 +123,8 @@ class CompositionManager:
         self._tasks: set[asyncio.Task[None]] = set()
         # The time-limit / grace timers of each live composition.
         self._timers: dict[str, list[asyncio.TimerHandle]] = {}
+        # Serialises count-then-create per owner (max_active).
+        self._owner_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def available(self) -> bool:
@@ -181,7 +199,10 @@ class CompositionManager:
         if session_id is not None and session_id != c.session_id:
             return None
         if not token:
-            return "open" if c.owner == OPEN_OWNER else None
+            # LAN trust: only a composition of an open-mode broker is readable
+            # without a credential (never an admin-made one in account mode).
+            open_mode = self._deps.session_creation == "open"
+            return "open" if open_mode and c.owner == OPEN_OWNER else None
         if admin_matches(token, deps.admin_token):
             return "admin"
         if hmac.compare_digest(hash_token(token), c.creator_token_hash):
@@ -400,75 +421,79 @@ class CompositionManager:
             raise _bad("definition is required")
         d = validate_composition(body["definition"], min_time_limit_s=self.min_time_limit_s,
                                  min_grace_s=self.min_grace_s)
-        if await store.count_live(owner) >= self.max_active:
-            raise ToolError(ErrorCode.COMPOSITION_LIMIT,
-                            f"at most {self.max_active} live compositions per owner")
-        coord_lnc, coord_prof = await self._check_ref(
-            owner, d.coordinator.launcher_key, d.coordinator.profile_id, "coordinator")
-        if not coord_prof.get("coordinator_capable"):
-            raise _bad(f"coordinator: {coord_lnc.machine}/{coord_prof['id']} is not"
-                       " coordinator-capable")
-        if "composition" not in coord_lnc.v2.features:
-            raise ToolError(
-                ErrorCode.LAUNCHER_CAPABILITY_MISSING,
-                f"coordinator: the launcher of {coord_lnc.machine} cannot host a"
-                " composition's coordinator (needs Runner 0.10.0+)",
+        # Count and create under the owner's lock: concurrent starts cannot
+        # exceed max_active (the row is inserted before the lock is released).
+        async with self._owner_locks.setdefault(owner, asyncio.Lock()):
+            if await store.count_live(owner) >= self.max_active:
+                raise ToolError(ErrorCode.COMPOSITION_LIMIT,
+                                f"at most {self.max_active} live compositions per owner")
+            coord_lnc, coord_prof = await self._check_ref(
+                owner, d.coordinator.launcher_key, d.coordinator.profile_id, "coordinator")
+            if not coord_prof.get("coordinator_capable"):
+                raise _bad(f"coordinator: {coord_lnc.machine}/{coord_prof['id']} is not"
+                           " coordinator-capable")
+            if "composition" not in coord_lnc.v2.features:
+                raise ToolError(
+                    ErrorCode.LAUNCHER_CAPABILITY_MISSING,
+                    f"coordinator: the launcher of {coord_lnc.machine} cannot host a"
+                    " composition's coordinator (needs Runner 0.10.0+)",
+                )
+            checked = [(coord_lnc, coord_prof)]
+            members: list[dict[str, Any]] = []
+            for i, ref in enumerate(d.team):
+                lnc, prof = await self._check_ref(owner, ref.launcher_key, ref.profile_id,
+                                                  f"team[{i}]")
+                checked.append((lnc, prof))
+                members.append({
+                    "launcher_key": ref.launcher_key, "profile_id": ref.profile_id,
+                    "machine": lnc.machine, "domain": prof["domain"], "role": prof["role"],
+                    "kind": prof.get("kind"), "description": prof.get("description", ""),
+                })
+            busy = [
+                f"{lnc.machine}/{prof['id']} ({lnc.running.get(prof['id'], 0)} of"
+                f" {prof['max_instances']} running)"
+                for lnc, prof in checked
+                if lnc.running.get(prof["id"], 0) >= prof["max_instances"]
+            ]
+            if busy:
+                raise ToolError(ErrorCode.NO_FREE_SLOT, "busy: " + ", ".join(busy))
+            cid = new_composition_id()
+            instructions = f"{d.goal}\n\nExpected result:\n{d.expected}"
+            purpose = {"title": d.title, "kind": "composition", "composition_id": cid,
+                       "instructions": instructions}
+            b = deps.bounds
+            config: dict[str, int] = {
+                "idle_ttl_seconds": b.idle_ttl_seconds_max,
+                "max_launched_agents": min(max(10, len(d.team) + 1), b.max_launched_agents_max),
+                **d.session_config,
+            }
+            created = await session_create(
+                deps, {"purpose": purpose, "config": config, "owner_account_id": requested_owner},
+                public_base_url=public_base_url, bearer=bearer, origin=origin,
             )
-        checked = [(coord_lnc, coord_prof)]
-        members: list[dict[str, Any]] = []
-        for i, ref in enumerate(d.team):
-            lnc, prof = await self._check_ref(owner, ref.launcher_key, ref.profile_id,
-                                              f"team[{i}]")
-            checked.append((lnc, prof))
-            members.append({
-                "launcher_key": ref.launcher_key, "profile_id": ref.profile_id,
-                "machine": lnc.machine, "domain": prof["domain"], "role": prof["role"],
-                "kind": prof.get("kind"), "description": prof.get("description", ""),
-            })
-        busy = [
-            f"{lnc.machine}/{prof['id']} ({lnc.running.get(prof['id'], 0)} of"
-            f" {prof['max_instances']} running)"
-            for lnc, prof in checked
-            if lnc.running.get(prof["id"], 0) >= prof["max_instances"]
-        ]
-        if busy:
-            raise ToolError(ErrorCode.NO_FREE_SLOT, "busy: " + ", ".join(busy))
-        cid = new_composition_id()
-        instructions = f"{d.goal}\n\nExpected result:\n{d.expected}"
-        purpose = {"title": d.title, "kind": "composition", "composition_id": cid,
-                   "instructions": instructions}
-        b = deps.bounds
-        config: dict[str, int] = {
-            "idle_ttl_seconds": b.idle_ttl_seconds_max,
-            "max_launched_agents": min(max(10, len(d.team) + 1), b.max_launched_agents_max),
-            **d.session_config,
-        }
-        created = await session_create(
-            deps, {"purpose": purpose, "config": config, "owner_account_id": requested_owner},
-            public_base_url=public_base_url, bearer=bearer, origin=origin,
-        )
-        sid = created["session_id"]
-        started = self.clock_ms()
-        c = Composition(
-            composition_id=cid, owner=owner, session_id=sid,
-            creator_token_hash=hash_token(created["creator_token"]), definition=d,
-            state="starting", version=1, started_at_ms=started,
-            time_limit_at_ms=None if d.time_limit_s is None else started + d.time_limit_s * 1000,
-            warned_at_ms=None, ended_at_ms=None, ended_reason=None,
-            coordinator={"launcher_key": d.coordinator.launcher_key,
-                         "machine": coord_lnc.machine, "profile_id": d.coordinator.profile_id,
-                         "launch_id": None, "participant_id": None, "status": "pending"},
-            report=None,
-        )
-        try:
-            await store.insert(c)
-        except Exception:
-            with contextlib.suppress(ToolError):
-                await deps.registry.delete(sid, reason="composition_coordinator_failed")
-            raise
-        self._live[cid] = c
-        self._by_session[sid] = cid
-        self._members[cid] = members
+            sid = created["session_id"]
+            started = self.clock_ms()
+            c = Composition(
+                composition_id=cid, owner=owner, session_id=sid,
+                creator_token_hash=hash_token(created["creator_token"]), definition=d,
+                state="starting", version=1, started_at_ms=started,
+                time_limit_at_ms=(None if d.time_limit_s is None
+                                  else started + d.time_limit_s * 1000),
+                warned_at_ms=None, ended_at_ms=None, ended_reason=None,
+                coordinator={"launcher_key": d.coordinator.launcher_key,
+                             "machine": coord_lnc.machine, "profile_id": d.coordinator.profile_id,
+                             "launch_id": None, "participant_id": None, "status": "pending"},
+                report=None,
+            )
+            try:
+                await store.insert(c)
+            except Exception:
+                with contextlib.suppress(ToolError):
+                    await deps.registry.delete(sid, reason="composition_coordinator_failed")
+                raise
+            self._live[cid] = c
+            self._by_session[sid] = cid
+            self._members[cid] = members
         sess = deps.registry.get(sid)
         try:
             if sess is None:
@@ -509,9 +534,73 @@ class CompositionManager:
             "owner_account_id": owner_id, "expires_at": created["expires_at"],
         }
 
+    # --- time limit ------------------------------------------------------------
+
     def _arm(self, c: Composition) -> None:
-        """Arm the time-limit timers (B4)."""
-        del c
+        """Arm the time-limit warning (from the stored deadline)."""
+        if c.time_limit_at_ms is None or not c.live or c.warned_at_ms is not None:
+            return
+        delay = max(0.0, (c.time_limit_at_ms - self.clock_ms()) / 1000)
+        loop = asyncio.get_running_loop()
+        self._timers.setdefault(c.composition_id, []).append(
+            loop.call_later(delay, self._fire, self._time_warning, c.composition_id))
+
+    def _fire(self, fn: Callable[[str], Any], cid: str) -> None:
+        self._spawn(fn(cid))
+
+    async def _coordinator_event(self, c: Composition, kind: str, data: dict[str, Any]) -> None:
+        """A session event to the composition's coordinator only."""
+        pid = c.coordinator.get("participant_id")
+        sess = self._deps.registry.get(c.session_id)
+        if pid is None or sess is None:
+            return
+        try:
+            await sess.emit_event(kind, data, [pid])
+        except Exception:
+            log.exception("could not deliver %s to the coordinator of %s", kind, c.composition_id)
+
+    async def _time_warning(self, cid: str) -> None:
+        c = self._live.get(cid)
+        if c is None:
+            return
+        async with self._lock(cid):
+            if c.state == "ended" or c.warned_at_ms is not None:
+                return
+            now = self.clock_ms()
+            c.warned_at_ms = now
+            grace = c.definition.grace_s
+            await self._save(c)
+            loop = asyncio.get_running_loop()
+            self._timers.setdefault(cid, []).append(
+                loop.call_later(grace, self._fire, self._grace_end, cid))
+        ends_at = iso_ms(now + grace * 1000)
+        await self._coordinator_event(c, "composition.time_warning", {
+            "composition_id": cid, "grace_s": grace, "ends_at": ends_at})
+        await self._event(c, "composition.time_warning", {
+            "composition_id": cid, "session_id": c.session_id, "grace_s": grace})
+
+    async def _grace_end(self, cid: str) -> None:
+        c = self._live.get(cid)
+        if c is None:
+            return
+        await self._record_undeclared(c)
+        await self._end(c, "time_limit")
+
+    async def _record_undeclared(self, c: Composition) -> None:
+        """At an end without a delivery: record the report file, if the
+        coordinator wrote one, as an undeclared partial report."""
+        if c.report is not None or c.state == "ended":
+            return
+        try:
+            meta = await self._report_meta(c, declared=False, partial=True)
+        except ToolError:
+            return
+        async with self._lock(c.composition_id):
+            if c.state == "ended" or c.report is not None:
+                return
+            c.report = meta
+            await self._save(c)
+        await self._event(c, "composition.report_delivered", self._report_data(c, meta))
 
     def _cancel_timers(self, cid: str) -> None:
         for handle in self._timers.pop(cid, []):
@@ -554,18 +643,155 @@ class CompositionManager:
             await self._save(c)
 
     async def _launch_final(self, cid: str, lch: Launch) -> None:
+        """A launch of the composition's session failed or stopped: the
+        coordinator's failure ends it; the coordinator stopping after it joined
+        ends an ends-by-itself composition (a stays-active one waits for the
+        operator). Statuses caused by the composition's own end are ignored."""
         c = self._live.get(cid)
         if c is None:
             return
-        is_coord = lch.as_coordinator and lch.launch_id == c.coordinator.get("launch_id")
+        is_coord = lch.as_coordinator and lch.composition_id == cid
         async with self._lock(cid):
             if c.state == "ended":
                 return
             if is_coord:
                 c.coordinator["status"] = lch.status
             await self._save(c)
-        if is_coord and lch.status == "failed":
+        if not is_coord:
+            return
+        if lch.status == "failed":
             await self._end(c, "coordinator_failed")
+        elif lch.status == "stopped" and c.definition.end_mode == "ends_by_itself":
+            await self._end(c, "coordinator_gone")
+
+    def on_session_ended(self, session_id: str, reason: str) -> None:
+        """The composition's session ended by anything else (idle TTL,
+        session_delete, account suspension or deletion): the composition ends
+        ``session_ended`` (its session is not deleted again)."""
+        del reason
+        cid = self._by_session.get(session_id)
+        c = self._live.get(cid) if cid is not None else None
+        if c is not None:
+            self._spawn(self._end(c, "session_ended"))
+
+    # --- report delivery and close --------------------------------------------
+
+    @staticmethod
+    def _report_data(c: Composition, meta: ReportMeta) -> dict[str, Any]:
+        return {
+            "composition_id": c.composition_id, "session_id": c.session_id,
+            "seq": meta.seq, "partial": meta.partial, "declared": meta.declared,
+            "size": meta.size, "sha256": meta.sha256, "machine": meta.machine,
+            "launcher_key": meta.launcher_key, "launch_id": meta.launch_id,
+        }
+
+    def _coordinator_launcher(self, c: Composition) -> _Launcher:
+        lnc = self._deps.launchers.by_key(c.owner, str(c.coordinator.get("launcher_key")))
+        if lnc is None:
+            raise ToolError(ErrorCode.LAUNCHER_OFFLINE, "the coordinator's machine is offline")
+        return lnc
+
+    async def _report_meta(self, c: Composition, *, declared: bool, partial: bool) -> ReportMeta:
+        """Ask the coordinator's launcher for its report file's size and
+        sha256 (one ``report_info`` relay; the text is never fetched here)."""
+        lnc = self._coordinator_launcher(c)
+        launch_id = str(c.coordinator.get("launch_id"))
+        reply = await self._deps.launchers.request(
+            lnc.launcher_id, "report_info", {"launch_id": launch_id},
+            timeout=self._deps.launchers.relay_timeout,
+        )
+        if reply.get("ok") is not True:
+            reason = _REPORT_ERRORS.get(str(reply.get("error")))
+            if reason is None:
+                raise ToolError(ErrorCode.LAUNCHER_BAD_REPLY,
+                                "the machine sent an invalid report_info answer")
+            raise ToolError(ErrorCode.REPORT_MISSING, reason)
+        size, sha = reply.get("size"), reply.get("sha256")
+        if (isinstance(size, bool) or not isinstance(size, int)
+                or not 1 <= size <= REPORT_MAX_BYTES
+                or not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha)):
+            raise ToolError(ErrorCode.LAUNCHER_BAD_REPLY,
+                            "the machine sent an invalid report_info answer")
+        return ReportMeta(
+            seq=(c.report.seq + 1) if c.report is not None else 1, partial=partial,
+            declared=declared, size=size, sha256=sha, delivered_at_ms=self.clock_ms(),
+            machine=lnc.machine, launcher_key=str(c.coordinator.get("launcher_key")),
+            launch_id=launch_id,
+        )
+
+    async def deliver_report(
+        self, cid: str, session_id: str, participant_token: str | None, *, partial: bool,
+        origin: Origin,
+    ) -> dict[str, Any]:
+        """The coordinator delivered its report (written to the file its
+        launcher named): record the metadata; an ends-by-itself composition
+        ends ``completed``, a stays-active one moves to ``report_delivered``."""
+        if not isinstance(session_id, str) or not session_id:
+            raise _bad("session_id is required")
+        if not isinstance(partial, bool):
+            raise _bad("partial must be a boolean")
+        self._require_store()
+        c = await self._composition(cid)
+        if c is None or c.session_id != session_id:
+            raise _not_found()
+        if c.state == "ended":
+            raise ToolError(ErrorCode.COMPOSITION_ENDED, "the composition has ended")
+        c = await self.access(cid, participant_token, origin, need="coordinator",
+                              session_id=session_id)
+        meta = await self._report_meta(c, declared=True, partial=partial)
+        async with self._lock(cid):
+            if c.state == "ended":
+                raise ToolError(ErrorCode.COMPOSITION_ENDED, "the composition has ended")
+            if c.report is not None:  # a concurrent delivery: keep seq strictly growing
+                meta = ReportMeta(**{**meta.__dict__, "seq": c.report.seq + 1})
+            c.report = meta
+            if c.definition.end_mode == "stays_active":
+                c.state = "report_delivered"
+            await self._save(c)
+        log.info("composition %s: report %d delivered (%d bytes)", cid, meta.seq, meta.size)
+        await self._event(c, "composition.report_delivered", self._report_data(c, meta))
+        if c.definition.end_mode == "ends_by_itself":
+            await self._end(c, "completed")
+        return {"state": c.state, "report": meta.public()}
+
+    async def close(self, cid: str, token: str | None, origin: Origin) -> dict[str, Any]:
+        """The operator closes the composition (idempotent once ended)."""
+        c = await self.access(cid, token, origin, need="manage")
+        if c.live:
+            await self._record_undeclared(c)
+            await self._end(c, "closed")
+        return await self.view(c, "operator")
+
+    # --- startup and retention -------------------------------------------------
+
+    async def recover_on_startup(self) -> int:
+        """Every composition still live in the DB lost its session with the
+        restart (composed sessions are ephemeral): mark it ended
+        ``broker_restarted``. Returns the count."""
+        if self.store is None:
+            return 0
+        count = 0
+        for c in await self.store.live():
+            c.state = "ended"
+            c.ended_at_ms = self.clock_ms()
+            c.ended_reason = "broker_restarted"
+            c.version += 1
+            await self.store.update(c)
+            await self._event(c, "composition.ended", {
+                "composition_id": c.composition_id, "session_id": c.session_id,
+                "reason": "broker_restarted",
+                "report_seq": None if c.report is None else c.report.seq,
+            })
+            count += 1
+        if count:
+            log.info("%d composition(s) ended by the restart", count)
+        return count
+
+    async def prune(self) -> int:
+        """Forget the compositions ended more than ``retention_days`` ago."""
+        if self.store is None:
+            return 0
+        return await self.store.prune(self.clock_ms() - self.retention_days * _DAY_MS)
 
     # --- the single end path ---------------------------------------------------
 

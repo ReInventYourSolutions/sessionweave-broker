@@ -2065,6 +2065,60 @@ paths:
         '429': { description: "rate_limited (too many credentials that do not reach it)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '503': { description: "compositions_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
+  /v1/compositions/{cid}/report:
+    post:
+      tags: [compositions]
+      summary: Deliver the coordinator's report
+      description: |
+        The coordinator's participant token (Bearer) only. The coordinator first
+        writes its report (Markdown, at most 1 MiB) to the file its launcher
+        named; the broker asks the launcher for its size and sha256
+        (`report_info`) and records only that metadata, never the text. An
+        `ends_by_itself` composition then ends `completed` (every launched agent
+        stops); a `stays_active` one moves to `report_delivered` (deliver again
+        later: each delivery is a new `seq`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [session_id]
+              properties:
+                session_id: { type: string }
+                partial: { type: boolean, default: false }
+      responses:
+        '200': { description: Recorded, content: { application/json: { schema: { type: object, properties: { state: { type: string }, report: { $ref: '#/components/schemas/ReportMeta' } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied (not the composition's coordinator)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found (also another session_id)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended; report_missing (no file, too large, unsafe); launcher_offline", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: "launcher_bad_reply", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '504': { description: "launcher_timeout", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/close:
+    post:
+      tags: [compositions]
+      summary: Close a composition
+      description: |
+        The creator token, the owner's account token or the admin token (an
+        open-mode composition too needs the creator token: 403 otherwise).
+        Ends the composition `closed` (recording the coordinator's report file,
+        if any, as an undeclared partial report) and deletes its session,
+        stopping every launched agent. Idempotent: an ended composition is
+        returned unchanged.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: The composition, content: { application/json: { schema: { $ref: '#/components/schemas/Composition' } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
   /v1/me/compositions:
     get:
       tags: [compositions, me]

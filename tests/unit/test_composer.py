@@ -57,3 +57,33 @@ async def test_unavailable_without_store(tmp_path: Path) -> None:
             with pytest.raises(ToolError) as e:
                 await call
             assert e.value.code is ErrorCode.COMPOSITIONS_UNAVAILABLE
+
+
+async def test_concurrent_starts_cannot_exceed_max_active(tmp_path: Path) -> None:
+    import asyncio
+
+    async with core(tmp_path) as deps:
+        register(deps, 1, prof("coord", coordinator=True, max_instances=10))
+        deps.compositions.max_active = 2
+        res = await asyncio.gather(*(start(deps, definition(key(1))) for _ in range(5)),
+                                   return_exceptions=True)
+        ok = [r for r in res if isinstance(r, dict)]
+        refused = [r for r in res if isinstance(r, ToolError)]
+        assert len(ok) == 2 and len(refused) == 3
+        assert all(r.code is ErrorCode.COMPOSITION_LIMIT for r in refused)
+
+
+async def test_no_tokenless_access_to_ownerless_composition_in_account_mode(
+        tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        register(deps, 1, prof("coord", coordinator=True))
+        out = await start(deps, definition(key(1)))
+        cid = out["composition_id"]
+        assert (await deps.compositions.get(cid, None, ORIGIN))["composition_id"] == cid
+        deps.session_creation = "account"  # e.g. an admin-made composition without owner
+        for call in (deps.compositions.get(cid, None, ORIGIN),
+                     deps.compositions.close(cid, None, ORIGIN)):
+            with pytest.raises(ToolError) as e:
+                await call
+            assert e.value.code is ErrorCode.COMPOSITION_NOT_FOUND
+        assert (await deps.compositions.get(cid, out["creator_token"], ORIGIN))["state"]

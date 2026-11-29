@@ -119,10 +119,44 @@ async def _list_open(request: Request, deps: ToolDeps) -> Response:
         owner, _state(request.query_params), role="open"))
 
 
+def _only(body: dict[str, Any], allowed: tuple[str, ...]) -> None:
+    if any(k not in allowed for k in body):
+        raise _bad(f"unknown keys in the body; allowed: {', '.join(allowed) or 'none'}")
+
+
+def report_body(body: dict[str, Any]) -> tuple[str, bool]:
+    """``session_id`` and ``partial`` of a report delivery body."""
+    _only(body, ("session_id", "partial"))
+    sid, partial = body.get("session_id"), body.get("partial", False)
+    if not isinstance(sid, str) or not sid:
+        raise _bad("session_id is required")
+    if not isinstance(partial, bool):
+        raise _bad("partial must be a boolean")
+    return sid, partial
+
+
+async def _deliver(request: Request, deps: ToolDeps) -> Response:
+    deps.compositions._require_store()
+    sid, partial = report_body(await _body(request))
+    return JSONResponse(await deps.compositions.deliver_report(
+        str(request.path_params["cid"]), sid, _bearer(request), partial=partial,
+        origin=origin_from_request(request),
+    ))
+
+
+async def _close(request: Request, deps: ToolDeps) -> Response:
+    deps.compositions._require_store()
+    _only(await _body(request), ())
+    return JSONResponse(await deps.compositions.close(
+        str(request.path_params["cid"]), _bearer(request), origin_from_request(request)))
+
+
 def routes() -> list[Route]:
     return [
         Route("/v1/compositions", _handler(_start), methods=["POST"]),
         Route("/v1/compositions", _handler(_list_open), methods=["GET"]),
         Route("/v1/me/compositions", _handler(_list_mine), methods=["GET"]),
         Route("/v1/compositions/{cid}", _handler(_get), methods=["GET"]),
+        Route("/v1/compositions/{cid}/report", _handler(_deliver), methods=["POST"]),
+        Route("/v1/compositions/{cid}/close", _handler(_close), methods=["POST"]),
     ]

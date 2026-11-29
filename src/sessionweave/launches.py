@@ -527,11 +527,13 @@ class LaunchManager:
         # Records stay (final) until pruned, so a reconnecting launcher that
         # still reports one is told session_ended.
         self._stop_session(session_id, "session_ended")
+        self._deps.compositions.on_session_ended(session_id, reason)
 
     def session_cold(self, session_id: str) -> None:
         """A persisted session left RAM (idle TTL): it can be resumed, but its
         launched agents are stopped rather than left running unsupervised."""
         self._stop_session(session_id, "session_cold")
+        self._deps.compositions.on_session_ended(session_id, "session_cold")
 
     def _stop_session(self, session_id: str, reason: str) -> None:
         for lch in list(self._launches.values()):

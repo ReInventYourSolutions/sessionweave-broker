@@ -40,6 +40,12 @@ _DELETED_BY = {
     "host_deleted": "owner",
     "admin_deleted": "admin",
     "account_deleted": "account_deleted",
+    # A composed session ended by its composition (CompositionManager._end).
+    "composition_completed": "composition",
+    "composition_time_limit": "composition",
+    "composition_closed": "composition",
+    "composition_coordinator_failed": "composition",
+    "composition_coordinator_gone": "composition",
 }
 
 
