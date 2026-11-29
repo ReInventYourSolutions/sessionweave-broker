@@ -2708,6 +2708,7 @@ Credential: none.
 | `workdir` | string | yes | Absolute folder on the machine for the agent (inside its ceiling). |
 | `runtime` | "claude" \\| "opencode" \\| "cline" | no | The agent runtime. |
 | `model` | string | no | Optional model for the runtime. |
+| `run_as` | string | no | The machine user to run as: needed on a --root launcher running as root (machines_list mode root, run_as true), where an observer needs one. |
 
 Get the coordinator template definition, ready for definition_deploy.
 

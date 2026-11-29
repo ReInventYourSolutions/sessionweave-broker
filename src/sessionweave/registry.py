@@ -16,7 +16,7 @@ from sessionweave.connections import ConnectionManager
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.firehose import FirehoseRegistry
 from sessionweave.metrics import Metrics
-from sessionweave.session import MAX_PURPOSE_BYTES, LaunchHooks, Session
+from sessionweave.session import MAX_PURPOSE_BYTES, LaunchHooks, Session, purpose_size
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ class SessionRegistry:
             self._defaults.defaults, self._defaults.bounds, overrides
         )
         if purpose is not None:
-            size = len(json.dumps(purpose, separators=(",", ":")).encode("utf-8"))
+            size = purpose_size(purpose)
             if size > _MAX_PURPOSE_BYTES:
                 raise ToolError(
                     ErrorCode.INVALID_CONFIG,

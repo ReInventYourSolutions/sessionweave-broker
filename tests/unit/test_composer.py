@@ -140,3 +140,25 @@ async def test_report_text_never_logged_or_stored(
             async with conn_db.execute(f"SELECT * FROM {table}") as cur:
                 rows = [tuple(r) async for r in cur]
             assert secret not in repr(rows), table
+
+
+def test_purpose_size_counts_utf8_bytes_not_escapes() -> None:
+    from sessionweave.session import MAX_PURPOSE_BYTES, purpose_size
+
+    text = "é" * 7000  # 14 000 bytes of UTF-8; 42 000 as \\u00e9 escapes
+    assert purpose_size({"instructions": text}) < MAX_PURPOSE_BYTES
+    assert purpose_size({"x": "\ud800"}) > 0
+
+
+async def test_non_ascii_goal_and_expected_near_the_limits_start(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        register(deps, 1, prof("coord", coordinator=True))
+        d = definition(key(1))
+        d["goal"] = "é" * 3072      # 6 KiB of UTF-8
+        d["expected"] = "€" * 1024  # 3 KiB of UTF-8
+        out = await start(deps, d)
+        sess = deps.registry.get(out["session_id"])
+        assert sess is not None and sess.purpose is not None
+        assert sess.purpose["instructions"].startswith("é" * 3072)
+        # an update to the same size works too
+        await sess.update_purpose(None, dict(sess.purpose))

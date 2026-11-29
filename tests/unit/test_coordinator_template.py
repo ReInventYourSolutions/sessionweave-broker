@@ -43,3 +43,21 @@ def test_template_rejects_bad_workdir(workdir: str) -> None:
 def test_template_rejects_unknown_runtime() -> None:
     with pytest.raises(DefinitionError):
         coordinator_template(workdir="/srv/app", runtime="nope")
+
+
+def test_template_with_run_as_validates_on_a_root_launcher_running_as_root() -> None:
+    machine = _machine("root", "/")
+    machine.run_as = True
+    with pytest.raises(DefinitionError):  # an observer there needs run_as
+        validate_definition(coordinator_template(workdir="/srv/app"), machine)
+    out = validate_definition(coordinator_template(workdir="/srv/app", run_as="coord"), machine)
+    assert out["run_as"] == "coord" and out["kind"] == "observer"
+
+
+@pytest.mark.parametrize("run_as", ["root", "sessionweave", "Bad User", ""])
+def test_template_rejects_bad_run_as(run_as: str) -> None:
+    if run_as == "":
+        assert "run_as" not in coordinator_template(workdir="/srv/app", run_as=None)
+        return
+    with pytest.raises(DefinitionError):
+        coordinator_template(workdir="/srv/app", run_as=run_as)

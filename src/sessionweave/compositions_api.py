@@ -167,13 +167,14 @@ async def _report(request: Request, deps: ToolDeps) -> Response:
 
 
 def template(name: str, workdir: str | None, runtime: str | None,
-             model: str | None) -> dict[str, Any]:
+             model: str | None, run_as: str | None = None) -> dict[str, Any]:
     """A definition template (``coordinator``), shared by REST and MCP."""
     if name != "coordinator":
         raise _bad("the only template is coordinator")
     try:
         return {"definition": coordinator_template(
-            workdir=workdir or "", runtime=runtime or "claude", model=model or None)}
+            workdir=workdir or "", runtime=runtime or "claude", model=model or None,
+            run_as=run_as or None)}
     except DefinitionError as exc:
         raise ToolError(exc.code, str(exc)) from exc
 
@@ -182,7 +183,7 @@ async def _template(request: Request, deps: ToolDeps) -> Response:
     del deps
     q = request.query_params
     return JSONResponse(template("coordinator", q.get("workdir"), q.get("runtime"),
-                                 q.get("model")))
+                                 q.get("model"), q.get("run_as")))
 
 
 def _cid(request: Request) -> str:

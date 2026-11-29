@@ -2198,6 +2198,7 @@ paths:
         - { name: workdir, in: query, required: true, schema: { type: string } }
         - { name: runtime, in: query, schema: { type: string, enum: [claude, opencode, cline], default: claude } }
         - { name: model, in: query, schema: { type: string } }
+        - { name: run_as, in: query, schema: { type: string }, description: "The machine user to run as; needed on a --root launcher running as root (the Cockpit asks for it on such machines)" }
       responses:
         '200': { description: The definition, content: { application/json: { schema: { type: object, properties: { definition: { $ref: '#/components/schemas/AgentDefinition' } } } } } }
         '400': { description: "invalid_request (workdir not absolute, runtime, model)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }

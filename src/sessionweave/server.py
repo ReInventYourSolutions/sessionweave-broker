@@ -2211,6 +2211,10 @@ def _build_fastmcp(
         model: Annotated[str | None, Field(description=
             "Optional model for the runtime."
         )] = None,
+        run_as: Annotated[str | None, Field(description=
+            "The machine user to run as: needed on a --root launcher running as root "
+            "(machines_list mode root, run_as true), where an observer needs one."
+        )] = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Get the coordinator template definition, ready for definition_deploy.
@@ -2220,7 +2224,7 @@ def _build_fastmcp(
     as REST GET /v1/definition-templates/coordinator. No credential.
     """
         del ctx
-        return compositions_api.template(name, workdir, runtime, model)
+        return compositions_api.template(name, workdir, runtime, model, run_as)
 
     # Interventions: the coordinator (participant_token, or the Bearer header)
     # and/or the operator (token: creator, owning account or admin).

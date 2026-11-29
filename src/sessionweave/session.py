@@ -44,6 +44,13 @@ logger = logging.getLogger(__name__)
 _UNSET: Any = object()
 MAX_PURPOSE_BYTES = 16 * 1024  # 16 KiB JSON cap for the session purpose blob
 _MAX_PURPOSE_BYTES = MAX_PURPOSE_BYTES  # internal alias used in this module
+
+
+def purpose_size(purpose: Any) -> int:
+    """Bytes of a purpose as compact UTF-8 JSON (non-ASCII text counts its UTF-8
+    bytes, not its ``\\uXXXX`` escapes): what the 16 KiB cap measures."""
+    text = json.dumps(purpose, separators=(",", ":"), ensure_ascii=False)
+    return len(text.encode("utf-8", "surrogatepass"))
 # The halt note a participant receives just before the creator removes it.
 REMOVED_HALT_MESSAGE = "removed by the session creator"
 COORDINATOR_REMOVED_HALT_MESSAGE = "removed by the coordinator"
@@ -921,9 +928,7 @@ class Session:
             if requester_id is not None and requester_id not in self._participants:
                 raise ToolError(ErrorCode.NOT_IN_SESSION, "participant not in session")
             if new_purpose is not None:
-                size = len(
-                    json.dumps(new_purpose, separators=(",", ":")).encode("utf-8")
-                )
+                size = purpose_size(new_purpose)
                 if size > _MAX_PURPOSE_BYTES:
                     raise ToolError(
                         ErrorCode.INVALID_CONFIG,

@@ -1021,13 +1021,16 @@ COORDINATOR_INSTRUCTIONS = (
 
 def coordinator_template(
     *, workdir: str, runtime: str = "claude", model: str | None = None,
+    run_as: str | None = None,
 ) -> dict[str, Any]:
     """The coordinator template definition: id ``coordinator``, domain
     ``sessionweave``, role ``coordinator``, kind ``observer``,
     ``coordinator_capable``, no file writes, network ``none``, commands
     ``none``, approval ``auto``, ``max_instances`` 4. ``workdir`` must be an
     absolute path (``DefinitionError``); the machine's ceiling is checked when
-    it is deployed."""
+    it is deployed. ``run_as``: the machine user the coordinator runs as, needed
+    on a ``--root`` launcher running as root (an observer there needs one);
+    checked like a definition's ``run_as``."""
     if not isinstance(workdir, str) or not workdir.startswith("/") or (
             posixpath.normpath(workdir) != workdir and workdir != "/"):
         raise DefinitionError("workdir must be a normalised absolute path")
@@ -1047,4 +1050,10 @@ def coordinator_template(
     }
     if model:
         out["model"] = _model(model, runtime)
+    if run_as is not None:
+        if not isinstance(run_as, str) or not _RUN_AS_RE.fullmatch(run_as):
+            raise DefinitionError("run_as must be a machine user name ([a-z_][a-z0-9_-]{0,31})")
+        if run_as in RESERVED_RUN_AS:
+            raise DefinitionError(f"run_as {run_as!r} is reserved; choose a non-root machine user")
+        out["run_as"] = run_as
     return out
