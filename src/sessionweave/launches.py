@@ -463,12 +463,18 @@ class LaunchManager:
         if lch is None or lch.status not in _ACTIVE:
             return
         reason = _short_text(msg.get("reason"), "stopped", 64)
+        # The launcher's optional explanation (e.g. why the runtime failed):
+        # bounded and printable, as the message of a failed launch_result.
+        message = _short_text(msg.get("message"), "", 300) or None
         if lch.status != "joined":
             if not lch.joining:
+                lch.message = message or lch.message
                 self._fail(lch, reason)
             return
+        lch.message = message or lch.message
         self._finish(lch, "stopped", reason=reason)
-        self._account_event(lch, "agent.stopped", reason=reason)
+        extra = {"message": lch.message} if lch.message is not None else {}
+        self._account_event(lch, "agent.stopped", reason=reason, **extra)
         self._spawn(self._remove_stopped(lch, reason, f"stopped by its launcher: {reason}"))
 
     async def _remove_stopped(self, lch: Launch, reason: str, halt_message: str) -> None:
@@ -482,10 +488,11 @@ class LaunchManager:
             await sess.remove_participant(pid, halt_message=halt_message)
         except ToolError:
             pass  # already gone
-        await sess.emit_event(
-            "agent.stopped",
-            {"participant_id": pid, "launch_id": lch.launch_id, "reason": reason},
-        )
+        payload: dict[str, Any] = {"participant_id": pid, "launch_id": lch.launch_id,
+                                   "reason": reason}
+        if lch.message is not None:
+            payload["message"] = lch.message
+        await sess.emit_event("agent.stopped", payload)
 
     def launcher_gone(self, launcher_id: str) -> None:
         """The launcher's socket closed: launches not yet joined fail."""

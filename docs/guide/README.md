@@ -1138,6 +1138,14 @@ Reasons reported by the launcher are passed through as they come; with the Runne
 include profile limits (`duration_limit`, `idle_limit`, `cost_limit`), `runtime_failed`,
 `launcher_shutdown`, `launcher_unauthorized` and others (see the Runner guide).
 
+The launcher's `stopped` frame (`{"type": "stopped", "launch_id", "reason", "message"?}`)
+may carry a `message` explaining the stop (Runner 0.10.0+ for `runtime_failed`, e.g. why
+the runtime exited). The broker keeps it like the message of a failed launch: at most 300
+printable characters (others shown as `?`), never more in its logs. It appears in the
+launch status (`message`), in `agent.stopped` (session event and account event) and, in a
+composed session, in the team member's status (`team[].message`). Older launchers send
+none and nothing changes.
+
 **Removing a launched agent**:
 
 ```bash

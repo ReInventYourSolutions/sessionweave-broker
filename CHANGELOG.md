@@ -46,6 +46,9 @@ See the guide's new §18.
   coordinator launch orders (`coordinator: true`, `composition_id`), machine listing
   `features` and per-agent `coordinator_capable`. In a composed session, discovery and
   launches are limited to the owner's machines.
+- **Stop messages**: the launcher's `stopped` frame may carry a `message` (e.g. why the
+  runtime failed; Runner 0.10.0+), bounded to 300 printable characters like a failed
+  launch's, shown in the launch status, `agent.stopped` and the composition team status.
 - **Coordinator template**: `GET /v1/definition-templates/coordinator`, MCP
   `definition_template`, CLI `definition-template coordinator` — a coordinator-capable
   observer with no writes, commands or network (`run_as` for root launchers).

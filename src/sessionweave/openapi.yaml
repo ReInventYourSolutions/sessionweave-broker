@@ -1639,9 +1639,13 @@ paths:
         then `{"type":"launch_result","launch_id","status":"started"|"failed","error"?,"message"?}`
         (`message`: at most 300 printable characters, kept with the launch
         and sent in `agent.launch_failed`)
-        and `{"type":"stopped","launch_id","reason"}` (its own stop, e.g. a
+        and `{"type":"stopped","launch_id","reason","message"?}` (its own stop, e.g. a
         limit: the broker removes the participant — halt first — and sends the
-        session event `agent.stopped {participant_id, launch_id, reason}`).
+        session event `agent.stopped {participant_id, launch_id, reason, message?}`;
+        `message`, e.g. why the runtime failed, is read like a failed
+        launch_result's: at most 300 printable characters, kept with the launch
+        (launch status, composition team status, account event); also the
+        launcher's confirmation of a broker stop).
         Broker → launcher: `{"type":"welcome","launcher_id","rejected":[{id,reason}],"resume_secret","account","protocol":2,"key_secret"}`
         (`account`: the owner account's name, null in open mode),
         `{"type":"ping"}` every 20 s,

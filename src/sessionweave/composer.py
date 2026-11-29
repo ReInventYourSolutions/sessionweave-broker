@@ -423,13 +423,16 @@ class CompositionManager:
             member = newest.get((ref.launcher_key, ref.profile_id))
             machine = member.machine if member is not None else await self._machine_name(
                 c.owner, ref.launcher_key)
-            out.append({
+            entry: dict[str, Any] = {
                 "launcher_key": ref.launcher_key, "profile_id": ref.profile_id,
                 "machine": machine,
                 "launch_id": None if member is None else member.launch_id,
                 "participant_id": None if member is None else member.participant_id,
                 "status": _launch_status(member, "not_launched"),
-            })
+            }
+            if member is not None and member.message is not None:
+                entry["message"] = member.message  # the launcher's explanation
+            out.append(entry)
         return out
 
     def _brief(self, c: Composition) -> str:

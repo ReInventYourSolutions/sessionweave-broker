@@ -1,6 +1,7 @@
 """The coordinator and the operator manage the team: stop, restart, replace, orders."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -204,8 +205,6 @@ async def test_operator_powers_end_and_moved_coordinator(tmp_path: Path) -> None
 
 
 async def test_restart_waits_for_the_machine_to_free_the_slot(tmp_path: Path) -> None:
-    import asyncio
-
     async with running(tmp_path) as run:
         run.lb.stop_ack_delay = 1.5  # the launcher frees the slot late
         loop = asyncio.get_running_loop()
@@ -243,3 +242,23 @@ async def test_restart_refused_by_the_launcher_is_reported(tmp_path: Path) -> No
         last = (await get_comp(run.c, run.cid, run.alice))["changes"][-1]
         assert last["kind"] == "member_restart"
         assert last["data"]["error"] == "no_free_slot" and last["data"]["new_launch_id"]
+
+
+async def test_team_status_shows_the_launchers_stop_message(tmp_path: Path) -> None:
+    async with running(tmp_path) as run:
+        await run.lb.send({"type": "stopped", "launch_id": run.team_lid,
+                           "reason": "runtime_failed", "message": "claude: not logged in"})
+
+        async def stopped() -> dict[str, Any]:
+            for _ in range(100):
+                comp = await get_comp(run.c, run.cid, run.alice)
+                if comp["team"][0]["status"] == "stopped":
+                    return comp
+                await asyncio.sleep(0.05)
+            raise AssertionError("not stopped")
+
+        comp = await stopped()
+        assert comp["team"][0]["message"] == "claude: not logged in"
+        changed = [e for e in await run.events() if e["kind"] == "agent.stopped"
+                   and e["data"].get("launch_id") == run.team_lid]
+        assert changed and changed[-1]["data"]["message"] == "claude: not logged in"

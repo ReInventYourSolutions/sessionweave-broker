@@ -1149,3 +1149,35 @@ async def test_machine_listing_shows_features_and_coordinator_capable() -> None:
             assert m["features"] == ["composition"]
             assert {a["profile_id"]: a["coordinator_capable"] for a in m["agents"]} == {
                 "coord": True, "obs": False}
+
+
+async def test_launcher_stop_message_is_bounded_and_exposed() -> None:
+    async with relay_subprocess() as base, httpx.AsyncClient(base_url=base) as c:
+        s = await _setup(c)
+        async with launcher(base, [_prof()]) as fl:
+            lid, _agent = await _launched_agent(c, s, fl)
+            await _drain(c, s.sid, s.coord_token)
+            raw = "opencode exited 1: \x1b[31mmodel not found\x07 " + "x" * 400
+            await fl.send({"type": "stopped", "launch_id": lid, "reason": "runtime_failed",
+                           "message": raw})
+            await _until(lambda: _is_status(c, s, lid, "stopped"))
+            st = await _status(c, s.sid, s.coord_token, lid)
+            assert st["reason"] == "runtime_failed"
+            msg = st["message"]
+            assert msg.startswith("opencode exited 1: ?[31mmodel not found? ")
+            assert len(msg) == 300 and "\x1b" not in msg
+
+            events: list[dict[str, Any]] = []
+
+            async def has_event() -> bool:
+                events.extend(await _drain(c, s.sid, s.coord_token))
+                return any(i["name"] == "agent.stopped" for i in events)
+
+            await _until(has_event)
+            stopped = next(i for i in events if i["name"] == "agent.stopped")
+            assert stopped["payload"]["message"] == msg
+            # an older launcher (no message): nothing added
+            lid2, _ = await _launched_agent(c, s, fl)
+            await fl.send({"type": "stopped", "launch_id": lid2, "reason": "max_idle_s"})
+            await _until(lambda: _is_status(c, s, lid2, "stopped"))
+            assert "message" not in await _status(c, s.sid, s.coord_token, lid2)
