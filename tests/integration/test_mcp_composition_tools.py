@@ -254,3 +254,40 @@ async def test_dialogue_tools_match_rest(tmp_path: Path) -> None:
         assert rest_outcome(await run.c.post(f"{base}/alerts", headers=bearer(run.creator),
                                              json={"level": "info", "text": "z"}))[0] == (
             "permission_denied")
+
+
+async def test_course_tools_match_rest(tmp_path: Path) -> None:
+    from tests.integration.test_composition_end import running
+
+    end = {"mode": "ends_by_itself", "time_limit_s": 600, "grace_s": 30}
+    async with running(tmp_path, team=False, end=end) as run, \
+            sw_client(run.s.base, headers=bearer(run.coord_token)) as mc:
+        base = f"/v1/compositions/{run.cid}"
+        h = bearer(run.coord_token)
+        r = rest_outcome(await run.c.post(f"{base}/extend", headers=h, json={"add_s": 60}))
+        m = await mcp_outcome(mc, "composition_extend", {"composition_id": run.cid,
+                                                         "add_s": 60})
+        assert r[0] is None and m[0] is None
+        assert m[1]["extensions_used"] == r[1]["extensions_used"] + 1 == 2
+        r = rest_outcome(await run.c.patch(base, headers=h, json={"goal": "g2"}))
+        m = await mcp_outcome(mc, "composition_update", {"composition_id": run.cid,
+                                                         "expected": "e2"})
+        assert m[1]["definition_revision"] == r[1]["definition_revision"] + 1 == 3
+        bad_end = {"mode": "stays_active", "time_limit_s": None}
+        r = rest_outcome(await run.c.patch(base, headers=h, json={"end": bad_end}))
+        m = await mcp_outcome(mc, "composition_update", {"composition_id": run.cid,
+                                                         "end": bad_end})
+        assert r[0] == m[0] == "permission_denied"
+        m = await mcp_outcome(mc, "composition_pause", {"composition_id": run.cid})
+        assert m[1]["paused_by"] == "coordinator"
+        r = rest_outcome(await run.c.post(f"{base}/resume", headers=h, json={}))
+        assert r[1]["paused"] is False
+        r = rest_outcome(await run.c.post(f"{base}/extend", headers=h, json={"add_s": 1}))
+        m = await mcp_outcome(mc, "composition_extend", {"composition_id": run.cid,
+                                                         "add_s": 1})
+        assert r[0] == m[0] == "invalid_request"
+        m = await mcp_outcome(mc, "composition_close", {"composition_id": run.cid})
+        assert m[0] == "permission_denied"
+        m = await mcp_outcome(mc, "composition_close", {"composition_id": run.cid,
+                                                        "token": run.creator, "grace_s": 30})
+        assert m[0] is None and m[1]["closing_at"] is not None

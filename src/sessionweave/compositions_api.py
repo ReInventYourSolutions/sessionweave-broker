@@ -126,31 +126,34 @@ def _only(body: dict[str, Any], allowed: tuple[str, ...]) -> None:
         raise _bad(f"unknown keys in the body; allowed: {', '.join(allowed) or 'none'}")
 
 
-def report_body(body: dict[str, Any]) -> tuple[str, bool]:
-    """``session_id`` and ``partial`` of a report delivery body."""
-    _only(body, ("session_id", "partial"))
-    sid, partial = body.get("session_id"), body.get("partial", False)
+def report_body(body: dict[str, Any]) -> tuple[str, bool, bool]:
+    """``session_id``, ``partial`` and ``finish`` of a report delivery body."""
+    _only(body, ("session_id", "partial", "finish"))
+    sid = body.get("session_id")
+    partial, finish = body.get("partial", False), body.get("finish", False)
     if not isinstance(sid, str) or not sid:
         raise _bad("session_id is required")
-    if not isinstance(partial, bool):
-        raise _bad("partial must be a boolean")
-    return sid, partial
+    if not isinstance(partial, bool) or not isinstance(finish, bool):
+        raise _bad("partial and finish must be booleans")
+    return sid, partial, finish
 
 
 async def _deliver(request: Request, deps: ToolDeps) -> Response:
     deps.compositions._require_store()
-    sid, partial = report_body(await _body(request))
+    sid, partial, finish = report_body(await _body(request))
     return JSONResponse(await deps.compositions.deliver_report(
         str(request.path_params["cid"]), sid, _bearer(request), partial=partial,
-        origin=origin_from_request(request),
+        origin=origin_from_request(request), finish=finish,
     ))
 
 
 async def _close(request: Request, deps: ToolDeps) -> Response:
     deps.compositions._require_store()
-    _only(await _body(request), ())
+    body = await _body(request)
+    _only(body, ("grace_s",))
     return JSONResponse(await deps.compositions.close(
-        str(request.path_params["cid"]), _bearer(request), origin_from_request(request)))
+        str(request.path_params["cid"]), _bearer(request), origin_from_request(request),
+        grace_s=body.get("grace_s")))
 
 
 async def _report(request: Request, deps: ToolDeps) -> Response:
@@ -246,6 +249,32 @@ async def _alert(request: Request, deps: ToolDeps) -> Response:
         level=body.get("level"), text=body.get("text")))  # type: ignore[arg-type]
 
 
+async def _extend(request: Request, deps: ToolDeps) -> Response:
+    body = await _body(request)
+    _only(body, ("add_s",))
+    return JSONResponse(await actions.extend(
+        deps.compositions, _cid(request), _bearer(request), origin_from_request(request),
+        add_s=body.get("add_s")))  # type: ignore[arg-type]
+
+
+async def _update(request: Request, deps: ToolDeps) -> Response:
+    return JSONResponse(await actions.update(
+        deps.compositions, _cid(request), _bearer(request), origin_from_request(request),
+        await _body(request)))
+
+
+async def _pause(request: Request, deps: ToolDeps) -> Response:
+    _only(await _body(request), ())
+    return JSONResponse(await actions.pause(
+        deps.compositions, _cid(request), _bearer(request), origin_from_request(request)))
+
+
+async def _resume(request: Request, deps: ToolDeps) -> Response:
+    _only(await _body(request), ())
+    return JSONResponse(await actions.resume(
+        deps.compositions, _cid(request), _bearer(request), origin_from_request(request)))
+
+
 def routes() -> list[Route]:
     return [
         Route("/v1/compositions", _handler(_start), methods=["POST"]),
@@ -267,4 +296,8 @@ def routes() -> list[Route]:
         Route("/v1/compositions/{cid}/questions/{qid}/answer", _handler(_answer),
               methods=["POST"]),
         Route("/v1/compositions/{cid}/alerts", _handler(_alert), methods=["POST"]),
+        Route("/v1/compositions/{cid}/extend", _handler(_extend), methods=["POST"]),
+        Route("/v1/compositions/{cid}", _handler(_update), methods=["PATCH"]),
+        Route("/v1/compositions/{cid}/pause", _handler(_pause), methods=["POST"]),
+        Route("/v1/compositions/{cid}/resume", _handler(_resume), methods=["POST"]),
     ]

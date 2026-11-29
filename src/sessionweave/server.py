@@ -2127,6 +2127,10 @@ def _build_fastmcp(
             "true for an incomplete report (e.g. at the time limit)."
         )] = False,
         participant_token: CoordinatorTokenArg = None,
+        finish: Annotated[bool, Field(description=
+            "true to end the composition now (completed) in either end mode, e.g. an "
+            "early end with a partial report."
+        )] = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Deliver your report as the composition's coordinator.
@@ -2135,13 +2139,15 @@ def _build_fastmcp(
     launcher named; the broker records its size and sha256 (never the text).
     An ends-by-itself composition then ends and every launched agent stops; a
     stays-active one keeps running (deliver again later for a new revision).
+    finish=true ends it in either mode. During an operator's close with a
+    grace period the delivery ends it (closed).
     Returns {"state", "report"}. Same as REST POST /v1/compositions/{cid}/report.
     Errors: permission_denied (not the coordinator), composition_ended,
     report_missing (no file, too large, unsafe), launcher_offline.
     """
         return await deps.compositions.deliver_report(
             composition_id, session_id, participant_token or _bearer_of(ctx),
-            partial=partial, origin=current_origin(_client_ip(ctx)),
+            partial=partial, origin=current_origin(_client_ip(ctx)), finish=finish,
         )
 
     @_tool("composition_report_get")
@@ -2174,6 +2180,10 @@ def _build_fastmcp(
             "admin token. May be omitted when it arrives as the MCP Authorization: Bearer "
             "header. Keep it secret."
         )] = None,
+        grace_s: Annotated[int | None, Field(description=
+            "Optional 30..3600 s: ask the coordinator for a partial report "
+            "(composition.closing) and end on its delivery or after the grace period."
+        )] = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Close a composition: its session ends and every launched agent stops.
@@ -2183,7 +2193,8 @@ def _build_fastmcp(
     Returns the composition. Same as REST POST /v1/compositions/{cid}/close.
     """
         return await deps.compositions.close(
-            composition_id, token or _bearer_of(ctx), current_origin(_client_ip(ctx)))
+            composition_id, token or _bearer_of(ctx), current_origin(_client_ip(ctx)),
+            grace_s=grace_s)
 
     @_tool("definition_template")
     async def definition_template_tool(
@@ -2398,6 +2409,87 @@ def _build_fastmcp(
         return await actions.alert(
             deps.compositions, composition_id, participant_token or _bearer_of(ctx),
             current_origin(_client_ip(ctx)), level=level, text=text)
+
+    @_tool("composition_extend")
+    async def composition_extend_tool(
+        composition_id: CompositionIdArg,
+        add_s: Annotated[int, Field(description="Seconds to add, 60..3600.")],
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Extend the composition's time limit (coordinator or operator).
+
+    Only with a time limit; the total stays at most 86400 s; the coordinator
+    may extend at most 3 times (SW_COMPOSITION_MAX_EXTENSIONS; extensions_used
+    counts its extensions only). An extension during the grace period cancels
+    the pending end (a new warning comes at the new limit). Returns the
+    composition. Same as REST POST /v1/compositions/{cid}/extend. Errors:
+    invalid_request, composition_limit (the message names the limit).
+    """
+        return await actions.extend(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)), add_s=add_s)
+
+    @_tool("composition_update")
+    async def composition_update_tool(
+        composition_id: CompositionIdArg,
+        goal: Annotated[str | None, Field(description="A new goal (at most 6 KiB).")] = None,
+        expected: Annotated[str | None, Field(description=
+            "A new expected result (at most 3 KiB)."
+        )] = None,
+        end: Annotated[dict[str, Any] | None, Field(description=
+            'Operator only: a new end condition {"mode", "time_limit_s", "grace_s"}. The '
+            "coordinator can never change how the session completes (permission_denied)."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Change the goal or expected result (coordinator, operator) or the end (operator).
+
+    Bumps definition_revision; the session purpose is updated and every team
+    member gets a note to read it. Returns the composition. Same as REST
+    PATCH /v1/compositions/{cid}.
+    """
+        changes: dict[str, Any] = {k: v for k, v in (
+            ("goal", goal), ("expected", expected), ("end", end)) if v is not None}
+        return await actions.update(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)), changes)
+
+    @_tool("composition_pause")
+    async def composition_pause_tool(
+        composition_id: CompositionIdArg,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Pause a composition: halt the team (the operator's pause halts the coordinator too).
+
+    The time-limit clock stops while paused. Returns the composition. Same
+    as REST POST /v1/compositions/{cid}/pause.
+    """
+        return await actions.pause(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)))
+
+    @_tool("composition_resume")
+    async def composition_resume_tool(
+        composition_id: CompositionIdArg,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Resume a paused composition (the coordinator resumes only its own pause).
+
+    The halted agents get continue; the time limit moves by the paused
+    duration (a pending grace period restarts in full). Returns the
+    composition. Same as REST POST /v1/compositions/{cid}/resume.
+    """
+        return await actions.resume(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)))
 
     return mcp
 

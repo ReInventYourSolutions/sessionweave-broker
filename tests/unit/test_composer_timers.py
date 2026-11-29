@@ -94,3 +94,47 @@ async def test_recover_on_startup_ends_live_ones(tmp_path: Path) -> None:
         assert await mgr.recover_on_startup() == 0
         view = await mgr.get(out["composition_id"], out["creator_token"], ORIGIN)
         assert view["state"] == "ended" and "questions" not in view
+
+
+async def test_resume_restarts_grace_in_full(tmp_path: Path) -> None:
+    from sessionweave import composition_actions as actions
+
+    async with core(tmp_path) as deps:
+        mgr = deps.compositions
+        register(deps, 1, prof("coord", coordinator=True))
+        out = await start(deps, definition(key(1), time_limit_s=1, grace_s=2))
+        cid, creator = out["composition_id"], out["creator_token"]
+        c = mgr._live[cid]
+        await asyncio.sleep(1.2)
+        assert c.warned_at_ms is not None
+        await actions.pause(mgr, cid, creator, ORIGIN)
+        await asyncio.sleep(2.2)  # past the original grace end: paused, nothing ends
+        assert c.state != "ended"
+        await actions.resume(mgr, cid, creator, ORIGIN)
+        await asyncio.sleep(1.5)  # the grace restarted in full (2 s)
+        assert c.state != "ended"
+        await asyncio.sleep(1.0)
+        assert (c.state, c.ended_reason) == ("ended", "time_limit")
+
+
+async def test_extend_and_pause_idempotent_under_lock(tmp_path: Path) -> None:
+    from sessionweave import composition_actions as actions
+
+    async with core(tmp_path) as deps:
+        mgr = deps.compositions
+        register(deps, 1, prof("coord", coordinator=True))
+        out = await start(deps, definition(key(1), time_limit_s=600, grace_s=30))
+        cid, creator = out["composition_id"], out["creator_token"]
+        c = mgr._live[cid]
+        at = c.time_limit_at_ms
+        assert at is not None
+        await asyncio.gather(*(actions.extend(mgr, cid, creator, ORIGIN, add_s=60)
+                               for _ in range(5)))
+        assert c.time_limit_at_ms == at + 300_000 and c.definition.time_limit_s == 900
+        assert c.extensions_used == 0  # the operator's extensions are not counted
+        await asyncio.gather(*(actions.pause(mgr, cid, creator, ORIGIN) for _ in range(3)))
+        assert c.paused_by == "operator" and cid not in mgr._timers
+        changes = await mgr.store.changes(cid)  # type: ignore[union-attr]
+        assert [x["kind"] for x in changes].count("pause") == 1
+        await asyncio.gather(*(actions.resume(mgr, cid, creator, ORIGIN) for _ in range(3)))
+        assert c.paused_by is None and len(mgr._timers[cid]) == 1

@@ -2064,6 +2064,33 @@ paths:
         '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '429': { description: "rate_limited (too many credentials that do not reach it)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '503': { description: "compositions_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    patch:
+      tags: [compositions]
+      summary: Change goal, expected result or end condition
+      description: |
+        Coordinator: `goal` and `expected` only (an `end` from the coordinator is 403: it can never change how the
+        session completes). Operator: also `end` (validated as at the start). Bumps `definition_revision`, updates the
+        session purpose and sends every joined member a `note` order to read it.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                goal: { type: string }
+                expected: { type: string }
+                end: { type: object }
+      responses:
+        '200': { description: "The composition", content: { application/json: { schema: { $ref: '#/components/schemas/Composition' } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/compositions/{cid}/report:
     post:
@@ -2091,6 +2118,7 @@ paths:
               properties:
                 session_id: { type: string }
                 partial: { type: boolean, default: false }
+                finish: { type: boolean, default: false, description: "End the composition now (completed) in either end mode; during an operator's close with grace a delivery ends it closed" }
       responses:
         '200': { description: Recorded, content: { application/json: { schema: { type: object, properties: { state: { type: string }, report: { $ref: '#/components/schemas/ReportMeta' } } } } } }
         '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -2135,10 +2163,21 @@ paths:
         Ends the composition `closed` (recording the coordinator's report file,
         if any, as an undeclared partial report) and deletes its session,
         stopping every launched agent. Idempotent: an ended composition is
-        returned unchanged.
+        returned unchanged. With `grace_s` (30..3600) the coordinator gets the
+        session event `composition.closing {grace_s, ends_at}` and the session
+        ends on its delivery or after the grace period.
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: cid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                grace_s: { type: integer, minimum: 30, maximum: 3600 }
       responses:
         '200': { description: The composition, content: { application/json: { schema: { $ref: '#/components/schemas/Composition' } } } }
         '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -2365,6 +2404,67 @@ paths:
         '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: "composition_ended, composition_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/extend:
+    post:
+      tags: [compositions]
+      summary: Extend the time limit
+      description: |
+        Coordinator or operator. Only with a time limit; `add_s` 60..3600; the limit stays at most 86400 s in all;
+        the coordinator may extend at most `SW_COMPOSITION_MAX_EXTENSIONS` (default 3) times (`extensions_used` counts
+        its extensions only). An extension during the grace period cancels the pending end. Refusals leave the
+        deadline unchanged.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [add_s]
+              properties:
+                add_s: { type: integer, minimum: 60, maximum: 3600 }
+      responses:
+        '200': { description: "The composition", content: { application/json: { schema: { $ref: '#/components/schemas/Composition' } } } }
+        '400': { description: "invalid_request (add_s, no time limit, closing)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended, composition_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/pause:
+    post:
+      tags: [compositions]
+      summary: Pause (halt the team)
+      description: |
+        Coordinator or operator. Halts every joined member with a `halt` order (the operator's pause halts the
+        coordinator too); the time-limit clock stops. Idempotent.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: "The composition", content: { application/json: { schema: { $ref: '#/components/schemas/Composition' } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}/resume:
+    post:
+      tags: [compositions]
+      summary: Resume after a pause
+      description: |
+        Coordinator (its own pause only) or operator. Sends `continue` to those the pause halted; the time limit
+        moves by the paused duration and a pending grace period restarts in full. Idempotent.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: "The composition", content: { application/json: { schema: { $ref: '#/components/schemas/Composition' } } } }
+        '403': { description: "permission_denied (the coordinator resuming the operator's pause)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/me/compositions:
     get:

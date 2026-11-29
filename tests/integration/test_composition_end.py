@@ -61,6 +61,10 @@ class Run:
         return await self.c.post(f"/v1/compositions/{self.cid}/close",
                                  headers=bearer(token or self.creator))
 
+    async def close_with(self, grace_s: int) -> httpx.Response:
+        return await self.c.post(f"/v1/compositions/{self.cid}/close",
+                                 headers=bearer(self.creator), json={"grace_s": grace_s})
+
     async def events(self) -> list[dict[str, Any]]:
         r = await self.c.get("/v1/me/events", headers=bearer(self.alice))
         out: list[dict[str, Any]] = r.json()["events"]
