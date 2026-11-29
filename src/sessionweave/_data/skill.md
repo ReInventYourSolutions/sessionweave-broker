@@ -1183,7 +1183,8 @@ Bearer header when you were launched).
      `answer` / `option`. **`timed_out` or `cancelled` is NOT consent**: no answer means
      no — do not do what you asked about; decide without it or ask again.
    - `composition_alert(composition_id, level, text)` (`info`, `warning`, `problem`) to
-     warn about a problem (at most 10 per hour).
+     warn about a problem (at most 10 per hour). Questions: at most 3 pending and 20 per
+     hour.
    - The operator's instructions reach you as supervisor notes (§4.4) targeted at you:
      follow them and answer with `session_reply_to_note`.
 5. **Change the course, within bounds**: `composition_extend(composition_id, add_s)`
@@ -1206,7 +1207,8 @@ Bearer header when you were launched).
 Errors you may see: `permission_denied` (not your right, or you are no longer the
 coordinator), `launch_not_found` (not a member of your composition), `composition_limit`
 (a cap; the message names it), `composition_ended`, `report_missing` (no report file
-yet), `rate_limited` (too many orders).
+yet), `rate_limited` (too many orders: orders, member stops/restarts/replacements, updates,
+pauses and resumes share one budget).
 
 ## 5. When things go wrong
 

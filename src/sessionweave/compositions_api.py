@@ -160,7 +160,8 @@ async def _report(request: Request, deps: ToolDeps) -> Response:
     body = await deps.compositions.read_report(
         str(request.path_params["cid"]), _bearer(request), origin_from_request(request))
     m = body.meta
-    return Response(body.text.encode("utf-8"), media_type="text/markdown; charset=utf-8",
+    # The exact bytes the sha256 header describes (never re-encoded).
+    return Response(body.data, media_type="text/markdown; charset=utf-8",
                     headers={"X-Report-Seq": str(m.seq), "X-Report-Sha256": m.sha256,
                              "X-Report-Partial": "true" if m.partial else "false",
                              "Cache-Control": "no-store"})

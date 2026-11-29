@@ -2322,7 +2322,7 @@ paths:
       tags: [compositions]
       summary: Ask the operator (coordinator)
       description: |
-        The coordinator's participant token only. At most 3 pending questions (409 `composition_limit`).
+        The coordinator's participant token only. At most 3 pending questions and 20 per hour (409 `composition_limit`).
         The answer reaches the coordinator as the session event `composition.answer` `{question_id, status, answer, option}`;
         at the deadline `status: timed_out`, at the end `cancelled` (never an answer). Question and answer text live in
         broker RAM only while pending (`composition_get` `questions`, operator and coordinator); the account event

@@ -122,8 +122,12 @@ class Actor:
 class ReportBody:
     """A report relayed from the coordinator's machine (never stored)."""
 
-    text: str
+    data: bytes
     meta: ReportMeta
+
+    @property
+    def text(self) -> str:
+        return self.data.decode("utf-8", errors="replace")
 
     def answer(self) -> dict[str, Any]:
         """The MCP answer of composition_report_get."""
@@ -157,6 +161,8 @@ class CompositionManager:
         self._tasks: set[asyncio.Task[None]] = set()
         # The time-limit / grace timers of each live composition.
         self._timers: dict[str, list[asyncio.TimerHandle]] = {}
+        # Compositions whose last write failed (retried in the background).
+        self._unsaved: dict[str, Composition] = {}
         # Serialises count-then-create per owner (max_active).
         self._owner_locks: dict[str, asyncio.Lock] = {}
         # The end timer of an operator close with a grace period.
@@ -199,6 +205,41 @@ class CompositionManager:
         store = self._require_store()
         await store.update(c)
         await self._notify(c.composition_id)
+
+    async def _save_or_retry(self, c: Composition) -> None:
+        """``_save`` for the enforcement paths (end, time warning): a failed
+        write is logged and retried in the background, never raised, so the
+        end and the grace timer do not depend on the DB."""
+        c.version += 1
+        await self._notify(c.composition_id)
+        try:
+            await self._require_store().update(c)
+        except Exception:
+            log.exception("could not write composition %s; retrying", c.composition_id)
+            self._unsaved[c.composition_id] = c
+            self._spawn(self._retry_writes())
+
+    async def _retry_writes(self, attempts: int = 8, delay_s: float = 1.0) -> None:
+        """Write the compositions whose write failed, with backoff."""
+        for i in range(attempts):
+            await asyncio.sleep(min(delay_s * 2 ** i, 300.0))
+            if await self.flush_unsaved():
+                return
+
+    async def flush_unsaved(self) -> bool:
+        """Retry the failed writes; True when none is left."""
+        store = self.store
+        if store is None:
+            return True
+        for cid, c in list(self._unsaved.items()):
+            try:
+                await store.update(c)
+            except Exception:
+                log.warning("composition %s still not written", cid)
+                continue
+            if self._unsaved.get(cid) is c:
+                del self._unsaved[cid]
+        return not self._unsaved
 
     def _spawn(self, coro: Any) -> None:
         async def _guarded() -> None:
@@ -586,7 +627,8 @@ class CompositionManager:
         async with self._lock(cid):
             if c.state != "ended":
                 c.coordinator["launch_id"] = out["launch_id"]
-                c.coordinator["status"] = out["status"]
+                if c.coordinator.get("participant_id") is None:  # not joined meanwhile
+                    c.coordinator["status"] = out["status"]
                 await store.update(c)  # same version: the launch id completes the start
         if out["status"] == "failed":
             await self._end(c, "coordinator_failed")
@@ -657,9 +699,10 @@ class CompositionManager:
             now = self.clock_ms()
             c.warned_at_ms = now
             grace = c.definition.grace_s
-            await self._save(c)
+            # Arm the grace end first: it must not depend on the DB write.
             self._cancel_timers(cid)
             self._arm(c)
+            await self._save_or_retry(c)
         ends_at = iso_ms(now + grace * 1000)
         await self._coordinator_event(c, "composition.time_warning", {
             "composition_id": cid, "grace_s": grace, "ends_at": ends_at})
@@ -767,7 +810,7 @@ class CompositionManager:
         async with self._lock(cid):
             if c.state == "ended":
                 return
-            if lch.as_coordinator and lch.launch_id == c.coordinator.get("launch_id"):
+            if lch.as_coordinator and lch.composition_id == cid:
                 c.coordinator["participant_id"] = participant_id
                 c.coordinator["status"] = "joined"
                 if c.state == "starting":
@@ -971,7 +1014,7 @@ class CompositionManager:
         if len(data) != meta.size or hashlib.sha256(data).hexdigest() != meta.sha256:
             raise changed
         log.info("composition %s: report %d relayed (%d bytes)", cid, meta.seq, meta.size)
-        return ReportBody(bytes(data).decode("utf-8", errors="replace"), meta)
+        return ReportBody(bytes(data), meta)
 
     # --- startup and retention -------------------------------------------------
 
@@ -999,9 +1042,11 @@ class CompositionManager:
         return count
 
     async def prune(self) -> int:
-        """Forget the compositions ended more than ``retention_days`` ago."""
+        """Forget the compositions ended more than ``retention_days`` ago (and
+        retry the writes that failed)."""
         if self.store is None:
             return 0
+        await self.flush_unsaved()
         return await self.store.prune(self.clock_ms() - self.retention_days * _DAY_MS)
 
     # --- the single end path ---------------------------------------------------
@@ -1021,7 +1066,8 @@ class CompositionManager:
             close_timer = self._close_timers.pop(cid, None)
             if close_timer is not None:
                 close_timer.cancel()
-            await self._save(c)
+            # The end must not depend on the DB write (retried if it fails).
+            await self._save_or_retry(c)
             # Pending questions are answered "cancelled" (never a yes) while the
             # coordinator is still in the session; the dialogue goes with them.
             await cancel_questions(self, c)

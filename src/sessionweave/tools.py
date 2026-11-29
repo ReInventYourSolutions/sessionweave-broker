@@ -537,8 +537,12 @@ async def session_join(
             # Supervisor tokens cannot join, and the firehose / supervisor notes /
             # Cockpit monitoring never join, so observers never become coordinator.
             # A composition's coordinator launch too (same rule: never a
-            # replacement for an existing coordinator).
-            as_coordinator=principal.role in ("creator", "admin")
+            # replacement for an existing coordinator). In a composed session
+            # only that launch: an operator joining with the creator or admin
+            # credential never takes the role from the composition's coordinator
+            # (the operator can still move it explicitly).
+            as_coordinator=(principal.role in ("creator", "admin")
+                            and sess.composition_id is None)
             or (launch is not None and launch.as_coordinator),
         )
     except BaseException:

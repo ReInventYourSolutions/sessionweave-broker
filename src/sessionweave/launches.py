@@ -110,6 +110,8 @@ class Launch:
     # coordinator (when there is none yet).
     as_coordinator: bool = False
     composition_id: str | None = None
+    # A stop asked while the agent was joining: applied once the join ends.
+    stop_requested: str | None = None
 
     def public(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -340,6 +342,10 @@ class LaunchManager:
         lch.joining = False
         if lch.token_id is not None:
             sess.auth.unconsume_launch(lch.token_id)
+        if lch.stop_requested is not None and lch.status in ("pending", "started"):
+            reason = lch.stop_requested
+            self._fail(lch, reason)
+            self._send_stop(lch, reason)
 
     def joined(self, sess: Session, lch: Launch, participant_id: str) -> None:
         lch.joining = False
@@ -358,18 +364,37 @@ class LaunchManager:
                 self.observer.on_launch_joined(lch, participant_id)
             except Exception:
                 log.exception("launch observer failed for %s", lch.launch_id)
+        if lch.stop_requested is not None:
+            # Stopped while it was joining: remove it now (its launch stops with
+            # it), so a restart never leaves the old agent running.
+            self._spawn(self._remove_requested(lch, lch.stop_requested))
+
+    async def _remove_requested(self, lch: Launch, reason: str) -> None:
+        sess = self._deps.registry.get(lch.session_id)
+        if sess is None or lch.participant_id is None:
+            return
+        try:
+            await sess.remove_participant(
+                lch.participant_id, halt_message=reason.replace("_", " "))
+        except ToolError:
+            pass  # already gone
 
     def stop(self, session_id: str, launch_id: str, reason: str) -> Launch:
         """Stop a launch of ``session_id`` not yet joined: it fails with
         ``reason`` and its launcher gets a ``stop`` frame. A joined launch is
         left to the caller (``Session.remove_participant`` stops it); a final
-        one is returned unchanged. Raises LAUNCH_NOT_FOUND."""
+        one is returned unchanged. A launch whose agent is joining right now
+        is stopped when the join ends (removed once joined, else failed).
+        Raises LAUNCH_NOT_FOUND."""
         lch = self._launches.get(launch_id)
         if lch is None or lch.session_id != session_id:
             raise ToolError(ErrorCode.LAUNCH_NOT_FOUND, "no such launch in this session")
-        if lch.status in ("pending", "started") and not lch.joining:
-            self._fail(lch, reason)
-            self._send_stop(lch, reason)
+        if lch.status in ("pending", "started"):
+            if lch.joining:
+                lch.stop_requested = reason
+            else:
+                self._fail(lch, reason)
+                self._send_stop(lch, reason)
         return lch
 
     @staticmethod

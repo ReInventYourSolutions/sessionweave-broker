@@ -35,7 +35,9 @@ See the guide's new §18.
   questions to the operator with fail-safe answers (`timed_out` / `cancelled` are never
   consent), alerts, bounded time-limit extensions, goal/expected updates (the end
   condition is the operator's only), pause/resume (only the operator's pause stops the
-  clock). Questions and alerts live in broker RAM only. 11 more MCP tools (66 in all).
+  clock). Questions (3 pending, 20 per hour) and alerts (10 per hour) live in broker RAM
+  only. The coordinator's orders, member actions, updates, pauses and resumes share one
+  rate limit. 11 more MCP tools (66 in all).
 - **Account events** `composition.*` with whitelisted metadata only.
 - **Launchers**: hello `features` (`composition`), the `launcher_key` selector for
   `agents_launch` (survives reconnects; discovery items carry `launcher_key`),

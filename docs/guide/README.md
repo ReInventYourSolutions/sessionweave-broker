@@ -740,7 +740,9 @@ allowed to discover and launch agents.
 - When the coordinator leaves or is removed, the role is cleared; nobody is promoted.
 - In a **composed session** (§18) the broker launches the chosen coordinator itself; its
   launch credential makes it the coordinator when it joins (never replacing an existing
-  one), and it then launches the team. Moving the coordinator away also moves the
+  one), and it then launches the team. In a composed session a join with the creator,
+  owner-account or admin credential never makes the coordinator (the operator can still
+  move the role explicitly). Moving the coordinator away also moves the
   composition powers: the old coordinator's token loses them at once.
 - The creator, owning-account and admin credentials **act for the coordinator by
   design**: they may discover, launch, read launch status and remove launched agents
@@ -2497,7 +2499,7 @@ The operator sees it in the Cockpit (and gets an email); the reply arrives
 as the session event composition.answer {question_id, status, answer,
 option}. status "timed_out" (deadline passed) or "cancelled" (the
 composition ended) carries no answer: it is NEVER consent — do not act
-as if the operator agreed. At most 3 pending questions. Returns
+as if the operator agreed. At most 3 pending and 20 per hour. Returns
 {"question_id", "expires_at"}. Same as REST POST
 /v1/compositions/{cid}/questions.
 
@@ -2860,6 +2862,9 @@ coordinator that is not coordinator-capable (400) or whose launcher lacks the fe
 **Keep the `creator_token`**: it is returned once and reads, closes and fetches the
 report of this composition, also after its session ended.
 
+An operator who joins the session (creator, owner-account or admin credential) never
+becomes its coordinator: the role is the composition's coordinator's.
+
 The session's purpose is `{"title", "kind": "composition", "composition_id",
 "instructions": goal + expected}`, so every member reads them. Its idle TTL is the
 operator bound's maximum and `max_launched_agents` is `max(10, team + 1)` unless
@@ -2962,7 +2967,7 @@ never message, question, answer or alert text) and announced as an account event
 | restart a member | C, O | `POST …/members/{launch_id}/restart {"task"?}` | `composition_member_restart` | `… restart [--task-file]` | slots, launch cap | stop, then the same agent again (original task unless given) |
 | replace a member | C, O | `POST …/members/{launch_id}/replace {"launcher_key","profile_id","task"?}` | `composition_member_replace` | `… replace --launcher-key --profile` | the owner's machines, slots | stop, then another agent |
 | order | C, O | `POST …/orders {"kind","target","message"?}` | `composition_order` | `composition-order` | kinds note, redirect, halt, continue; `target` a member or `team`; supervisor order rate | a `supervisor.note` |
-| ask the operator | C | `POST …/questions {"text","options"?,"timeout_s"?}` | `composition_ask` | — | 4 KiB, 8 options, 60..86400 s, 3 pending | — |
+| ask the operator | C | `POST …/questions {"text","options"?,"timeout_s"?}` | `composition_ask` | — | 4 KiB, 8 options, 60..86400 s, 3 pending, 20 per hour | — |
 | answer | O | `POST …/questions/{qid}/answer {"answer"?,"option"?}` | `composition_answer` | `composition-answer` | 4 KiB | — |
 | alert | C | `POST …/alerts {"level","text"}` | `composition_alert` | — | info/warning/problem, 2 KiB, 10 per hour | — |
 | extend | C, O | `POST …/extend {"add_s"}` | `composition_extend` | `composition-extend` | 60..3600 s per call, 86400 s total; the coordinator at most `SW_COMPOSITION_MAX_EXTENSIONS` (3) times | — |
@@ -2983,8 +2988,9 @@ end early with a partial report. **Only the operator's pause stops the clock**: 
 operator has paused, `time_limit_at` moves by the paused duration and a pending grace
 period restarts in full on resume; the coordinator's own pause halts its team but never
 moves the deadline (otherwise pause and resume would be an unbounded extension). The
-coordinator's orders, updates, pauses and resumes share one rate limit (as supervisor
-orders). An extension during the grace period cancels the pending end; a new warning comes
+coordinator's orders, member stops, restarts and replacements, updates, pauses and resumes
+share one rate limit (as supervisor orders). Stopping a member whose agent is still joining
+removes it as soon as its join completes, so a restart never leaves two agents running. An extension during the grace period cancels the pending end; a new warning comes
 at the new limit.
 
 **Questions fail safe.** The answer reaches the coordinator as `composition.answer` with

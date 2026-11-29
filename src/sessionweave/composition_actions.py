@@ -60,6 +60,7 @@ OPTION_MAX_CHARS = 200
 QUESTION_TIMEOUT_DEFAULT_S = 3600
 QUESTION_TIMEOUT_MAX_S = 86400
 QUESTIONS_PENDING_MAX = 3
+QUESTIONS_PER_HOUR = 20
 ALERT_MAX_BYTES = 2048
 ALERTS_PER_HOUR = 10
 ALERTS_KEPT = 20
@@ -191,6 +192,7 @@ async def member_stop(mgr: CompositionManager, cid: str, launch_id: str, token: 
     async with mgr.lock(cid):
         mgr.ensure_live(c)
         lch = _member(mgr, c, launch_id)
+        _coordinator_budget(mgr, c, actor)
         status = await _stop(mgr, c, lch, actor, why)
         await _member_changed(mgr, c, actor, "stop", lch, None, lch.profile_id, lch.machine)
         await mgr.save(c)
@@ -229,6 +231,7 @@ async def member_restart(mgr: CompositionManager, cid: str, launch_id: str, toke
     async with mgr.lock(cid):
         mgr.ensure_live(c)
         lch = _member(mgr, c, launch_id)
+        _coordinator_budget(mgr, c, actor)
         body: dict[str, Any] = {"task": new_task or lch.task, "profile_id": lch.profile_id}
         if lch.launcher_key is not None:
             body["launcher_key"] = lch.launcher_key
@@ -252,6 +255,7 @@ async def member_replace(
     async with mgr.lock(cid):
         mgr.ensure_live(c)
         lch = _member(mgr, c, launch_id)
+        _coordinator_budget(mgr, c, actor)
         body = {"task": new_task or lch.task, "launcher_key": launcher_key,
                 "profile_id": profile_id}
         return await _relaunch(mgr, c, actor, lch, "replace", body)
@@ -333,6 +337,7 @@ class Dialogue:
     alerts: collections.deque[dict[str, Any]] = field(
         default_factory=lambda: collections.deque(maxlen=ALERTS_KEPT))
     alert_times: collections.deque[int] = field(default_factory=collections.deque)
+    ask_times: collections.deque[int] = field(default_factory=collections.deque)
 
 
 def _text(v: Any, name: str, limit: int, *, required: bool = True) -> str | None:
@@ -368,6 +373,12 @@ async def ask(mgr: CompositionManager, cid: str, token: str | None, origin: Orig
             raise ToolError(ErrorCode.COMPOSITION_LIMIT,
                             f"at most {QUESTIONS_PENDING_MAX} pending questions")
         now = mgr.clock_ms()
+        while dialogue.ask_times and dialogue.ask_times[0] <= now - 3_600_000:
+            dialogue.ask_times.popleft()
+        if len(dialogue.ask_times) >= QUESTIONS_PER_HOUR:
+            raise ToolError(ErrorCode.COMPOSITION_LIMIT,
+                            f"at most {QUESTIONS_PER_HOUR} questions per hour")
+        dialogue.ask_times.append(now)
         q = Question("q_" + secrets.token_hex(6), str(question), list(opts), now,
                      now + timeout * 1000)
         q.timer = asyncio.get_running_loop().call_later(

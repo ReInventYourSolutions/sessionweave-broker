@@ -142,3 +142,17 @@ async def test_definition_template_route() -> None:
         for params in ({"workdir": "rel"}, {}, {"workdir": "/x", "runtime": "nope"}):
             r = await c.get("/v1/definition-templates/coordinator", params=params)
             assert code(r) == (400, "invalid_request")
+
+
+async def test_report_bytes_served_exactly_as_hashed(tmp_path: Path) -> None:
+    import hashlib
+
+    async with _relay(tmp_path) as (s, c, la):
+        out, order, joined = await _started(c, la, s.token)
+        body = b"# R\n\xff\xfe not utf-8 \xc3\x28\n"
+        la.reports[order["launch_id"]] = body
+        assert (await _deliver(c, out, joined)).status_code == 200
+        r = await c.get(f"/v1/compositions/{out['composition_id']}/report",
+                        headers=bearer(out["creator_token"]))
+        assert r.status_code == 200 and r.content == body
+        assert hashlib.sha256(r.content).hexdigest() == r.headers["x-report-sha256"]

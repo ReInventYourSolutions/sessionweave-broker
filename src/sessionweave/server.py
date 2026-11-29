@@ -2359,7 +2359,7 @@ def _build_fastmcp(
     as the session event composition.answer {question_id, status, answer,
     option}. status "timed_out" (deadline passed) or "cancelled" (the
     composition ended) carries no answer: it is NEVER consent — do not act
-    as if the operator agreed. At most 3 pending questions. Returns
+    as if the operator agreed. At most 3 pending and 20 per hour. Returns
     {"question_id", "expires_at"}. Same as REST POST
     /v1/compositions/{cid}/questions.
     """
