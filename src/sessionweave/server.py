@@ -34,6 +34,8 @@ from sessionweave.account_events import (
 from sessionweave.accounts import TOKEN_PREFIX as ACCOUNT_TOKEN_PREFIX
 from sessionweave.accounts import AccountStore, session_creation_mode
 from sessionweave.brief import BriefUpgrades
+from sessionweave.compositions import CompositionStore
+from sessionweave.compositions_api import routes as compositions_routes
 from sessionweave.config import load_deployment_defaults
 from sessionweave.connections import ConnectionManager
 from sessionweave.cors import CORSConfig
@@ -2086,6 +2088,8 @@ def build_app() -> Starlette:
                     "agent_definitions": tool_deps.machines is not None,
                     "open_deploy": creation_mode == "open" and tool_deps.machines is not None,
                     "launcher_protocol": PROTOCOL_VERSION,
+                    # Composed sessions (they need the persistence DB).
+                    "compositions": tool_deps.compositions.available,
                 },
             }
         )
@@ -2174,6 +2178,7 @@ def build_app() -> Starlette:
             machines = MachineStore(store)
             tool_deps.machines = machines
             tool_deps.deploys.store = machines
+            tool_deps.compositions.store = CompositionStore(store)
             registry.events = events
             retention_days = account_events_retention_days()
             machines_retention_days = open_machines_retention_days()
@@ -2226,6 +2231,7 @@ def build_app() -> Starlette:
             *events_ws_routes(),
             *launcher_routes(),
             *machines_routes(),
+            *compositions_routes(),
             Mount("/", app=McpNewSessionLimitMiddleware(mcp_app)),
         ],
         middleware=[

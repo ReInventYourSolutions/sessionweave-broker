@@ -86,6 +86,7 @@ class ToolDeps:
         "admin_token",
         "auth_limiter",
         "bounds",
+        "compositions",
         "deploys",
         "events",
         "launchers",
@@ -137,6 +138,11 @@ class ToolDeps:
         # Deployed agent definitions; its store is set with ``machines``.
         self.deploys = DeployManager(self.launchers, None, self)
         registry.launch_hooks = self.launches
+        from sessionweave.composer import CompositionManager
+        # Composed sessions; its store is set with the persistence DB (without
+        # one every call answers compositions_unavailable).
+        self.compositions = CompositionManager(self, None)
+        self.launches.observer = self.compositions
         self.session_creation: Literal["open", "account"] = "open"
         # Per-account caps (SW_ACCOUNT_MAX_SESSIONS / SW_ACCOUNT_MAX_TOKENS).
         self.account_max_sessions: int = 100
@@ -488,6 +494,7 @@ async def session_describe(
         persistence=_persistence_public_for(sess),
         suspended=sess.suspended,
         coordinator_id=sess.coordinator_id,
+        composition_id=sess.composition_id,
     ).model_dump()
 
 
@@ -554,6 +561,7 @@ async def session_join(
         relay_epoch=deps.relay_epoch,
         persistence=_persistence_public_for(sess),
         coordinator_id=sess.coordinator_id,
+        composition_id=sess.composition_id,
     ).model_dump()
 
 
@@ -581,6 +589,7 @@ async def session_resume(
         purpose=sess.purpose,
         relay_epoch=deps.relay_epoch,
         coordinator_id=sess.coordinator_id,
+        composition_id=sess.composition_id,
     ).model_dump()
 
 

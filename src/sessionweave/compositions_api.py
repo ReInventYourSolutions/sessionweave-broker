@@ -1,0 +1,128 @@
+"""REST routes for compositions (composed sessions).
+
+``POST /v1/compositions`` takes the session-creation credential (as
+``POST /v1/sessions``). ``GET /v1/compositions/{cid}`` takes the creator
+token, the owner's account token, the admin token or the coordinator's
+participant token (no credential on an open-mode composition: LAN trust);
+``?wait=0..30&since=<version>`` long-polls. ``GET /v1/me/compositions`` lists
+the caller account's compositions; ``GET /v1/compositions`` lists the
+open-mode ones (403 in account mode).
+
+The handlers only parse the request and call ``CompositionManager``: the
+composition MCP tools call the same methods.
+"""
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from sessionweave.accounts_api import _body, self_account
+from sessionweave.errors import ErrorCode, ToolError
+from sessionweave.http_api import _bearer, _deps, _error_response, origin_from_request
+from sessionweave.launchers import OPEN_OWNER
+from sessionweave.tools import ToolDeps, check_creation_credential
+
+_INT_RE = re.compile(r"^[0-9]{1,15}$")
+_NUM_RE = re.compile(r"^[0-9]{1,3}(\.[0-9]{1,3})?$")
+
+
+def _bad(message: str) -> ToolError:
+    return ToolError(ErrorCode.INVALID_REQUEST, message)
+
+
+def wait_params(params: Mapping[str, str]) -> tuple[float, int | None]:
+    """``wait`` (seconds, 0..30) and ``since`` (a version) from a query string."""
+    raw_wait, raw_since = params.get("wait"), params.get("since")
+    wait = 0.0
+    if raw_wait not in (None, ""):
+        assert raw_wait is not None
+        if not _NUM_RE.fullmatch(raw_wait):
+            raise _bad("wait must be a number of seconds from 0 to 30")
+        wait = float(raw_wait)
+        if not (math.isfinite(wait) and wait <= 30):
+            raise _bad("wait must be a number of seconds from 0 to 30")
+    since: int | None = None
+    if raw_since not in (None, ""):
+        assert raw_since is not None
+        if not _INT_RE.fullmatch(raw_since):
+            raise _bad("since must be a non-negative integer (a composition version)")
+        since = int(raw_since)
+    return wait, since
+
+
+def _state(params: Mapping[str, str]) -> str:
+    return params.get("state") or "live"
+
+
+async def account_owner(deps: ToolDeps, token: str | None, request: Request) -> str:
+    """The caller account's id (``/v1/me/compositions``)."""
+    deps.compositions._require_store()
+    return (await self_account(deps, token, origin_from_request(request))).account_id
+
+
+def open_owner(deps: ToolDeps) -> str:
+    deps.compositions._require_store()
+    if deps.session_creation == "account":
+        raise ToolError(
+            ErrorCode.PERMISSION_DENIED,
+            "this broker is in account mode: use /v1/me/compositions with your account token",
+        )
+    return OPEN_OWNER
+
+
+def _handler(fn: Any) -> Any:
+    async def route(request: Request) -> Response:
+        try:
+            return await fn(request, _deps(request))  # type: ignore[no-any-return]
+        except ToolError as exc:
+            return _error_response(exc)
+
+    return route
+
+
+async def _start(request: Request, deps: ToolDeps) -> Response:
+    deps.compositions._require_store()  # 503 before the credential and the body
+    bearer = _bearer(request)
+    origin = origin_from_request(request)
+    await check_creation_credential(deps, bearer, origin.ip, origin=origin)
+    body = await _body(request)
+    out = await deps.compositions.start(
+        body, bearer=bearer, origin=origin,
+        public_base_url=getattr(request.app.state, "public_base_url", None),
+        broker_url=getattr(request.app.state, "public_base_url", None),
+    )
+    return JSONResponse(out, status_code=201)
+
+
+async def _get(request: Request, deps: ToolDeps) -> Response:
+    wait, since = wait_params(request.query_params)
+    return JSONResponse(await deps.compositions.get(
+        str(request.path_params["cid"]), _bearer(request), origin_from_request(request),
+        wait=wait, since=since,
+    ))
+
+
+async def _list_mine(request: Request, deps: ToolDeps) -> Response:
+    owner = await account_owner(deps, _bearer(request), request)
+    return JSONResponse(await deps.compositions.list(owner, _state(request.query_params)))
+
+
+async def _list_open(request: Request, deps: ToolDeps) -> Response:
+    owner = open_owner(deps)
+    return JSONResponse(await deps.compositions.list(
+        owner, _state(request.query_params), role="open"))
+
+
+def routes() -> list[Route]:
+    return [
+        Route("/v1/compositions", _handler(_start), methods=["POST"]),
+        Route("/v1/compositions", _handler(_list_open), methods=["GET"]),
+        Route("/v1/me/compositions", _handler(_list_mine), methods=["GET"]),
+        Route("/v1/compositions/{cid}", _handler(_get), methods=["GET"]),
+    ]

@@ -57,6 +57,13 @@ tags:
     description: Account self-service (account token)
   - name: agents
     description: Agent launchers, discovery and launches (session coordinator)
+  - name: compositions
+    description: |
+      Composed sessions: a session definition (title, coordinator, team, goal,
+      expected result, end condition) the broker starts and ends. The broker
+      launches only the coordinator; the coordinator launches the team. The
+      coordinator's report stays on its machine (only metadata is stored).
+      Needs the broker's persistence DB.
   - name: machines
     description: |
       Machines (protocol v2 launchers), their deployed agent definitions, remote
@@ -214,6 +221,10 @@ components:
           type: string
           nullable: true
           description: The participant allowed to discover and launch agents; null when none is set.
+        composition_id:
+          type: string
+          nullable: true
+          description: The composition this session was composed for (null for a plain session).
 
     JoinRequest:
       type: object
@@ -535,8 +546,112 @@ components:
                 - launcher_timeout
                 - launcher_bad_reply
                 - path_not_found
+                - composition_not_found
+                - compositions_unavailable
+                - composition_ended
+                - report_not_delivered
+                - report_missing
+                - report_changed
+                - question_not_found
+                - composition_limit
             message:
               type: string
+    AgentRef:
+      type: object
+      additionalProperties: false
+      required: [launcher_key, profile_id]
+      properties:
+        launcher_key: { type: string, pattern: '^lk_[0-9a-f]{32}$' }
+        profile_id: { type: string }
+    CompositionDefinition:
+      type: object
+      additionalProperties: false
+      required: [title, coordinator, goal, expected, end]
+      description: At most 64 KiB of JSON (413 `payload_too_large`); unknown keys are refused at every level.
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        coordinator: { $ref: '#/components/schemas/AgentRef' }
+        team: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/AgentRef' }, description: "No duplicates; the coordinator is not in it" }
+        goal: { type: string, description: "1 byte to 6 KiB of UTF-8" }
+        expected: { type: string, description: "1 byte to 3 KiB of UTF-8" }
+        end:
+          type: object
+          additionalProperties: false
+          required: [mode]
+          properties:
+            mode: { type: string, enum: [ends_by_itself, stays_active] }
+            time_limit_s: { type: integer, nullable: true, minimum: 60, maximum: 86400, description: "Only with ends_by_itself (SW_COMPOSITION_MIN_TIME_LIMIT_S lowers the minimum)" }
+            grace_s: { type: integer, minimum: 30, maximum: 3600, default: 120 }
+        session_config: { type: object, additionalProperties: { type: integer }, description: "Integer session settings (as SessionConfig, without the persistence_* fields); ranges are checked as for POST /v1/sessions" }
+    ReportMeta:
+      type: object
+      description: What the broker records of a delivered report (never its text).
+      properties:
+        seq: { type: integer }
+        partial: { type: boolean }
+        declared: { type: boolean, description: "false: recorded at the end without a delivery (partial report if any)" }
+        size: { type: integer }
+        sha256: { type: string }
+        delivered_at: { type: string, format: date-time }
+        machine: { type: string }
+        launcher_key: { type: string }
+        launch_id: { type: string }
+    Composition:
+      type: object
+      properties:
+        composition_id: { type: string, example: cmp_0123456789abcdef }
+        session_id: { type: string }
+        owner_account_id: { type: string, nullable: true }
+        state: { type: string, enum: [starting, running, report_delivered, ended] }
+        version: { type: integer, description: "Grows with every change (long-poll with since)" }
+        definition: { $ref: '#/components/schemas/CompositionDefinition' }
+        brief: { type: string, description: "The coordinator's task, as the broker renders it" }
+        started_at: { type: string, format: date-time }
+        time_limit_at: { type: string, format: date-time, nullable: true }
+        warned_at: { type: string, format: date-time, nullable: true }
+        ended_at: { type: string, format: date-time, nullable: true }
+        ended_reason: { type: string, nullable: true, enum: [completed, time_limit, closed, coordinator_failed, coordinator_gone, session_ended, broker_restarted] }
+        coordinator:
+          type: object
+          properties:
+            launcher_key: { type: string }
+            machine: { type: string }
+            profile_id: { type: string }
+            launch_id: { type: string, nullable: true }
+            participant_id: { type: string, nullable: true }
+            status: { type: string }
+        team:
+          type: array
+          items:
+            type: object
+            properties:
+              launcher_key: { type: string }
+              profile_id: { type: string }
+              machine: { type: string, nullable: true }
+              launch_id: { type: string, nullable: true }
+              participant_id: { type: string, nullable: true }
+              status: { type: string, description: "not_launched, or the newest launch's status" }
+        report: { allOf: [{ $ref: '#/components/schemas/ReportMeta' }], nullable: true }
+        definition_revision: { type: integer }
+        paused: { type: boolean }
+        paused_by: { type: string, nullable: true, enum: [coordinator, operator] }
+        extensions_used: { type: integer }
+        closing_at: { type: string, format: date-time, nullable: true }
+        questions: { type: array, items: { type: object }, description: "Pending operator questions (RAM only); only for the operator and the coordinator, while live" }
+        alerts: { type: array, items: { type: object }, description: "The last 20 alerts (RAM only); only for the operator and the coordinator, while live" }
+        changes: { type: array, items: { type: object }, description: "The last 100 interventions: seq, at, by, kind, data (ids and numbers, never text)" }
+    CompositionStart:
+      type: object
+      properties:
+        composition_id: { type: string }
+        session_id: { type: string }
+        state: { type: string, enum: [starting] }
+        coordinator_launch_id: { type: string }
+        creator_token: { type: string, description: "Returned once: reads, closes and fetches the report of this composition (also after its session ended)" }
+        supervisor_token: { type: string }
+        supervisor_token_id: { type: string }
+        owner_account_id: { type: string, nullable: true }
+        expires_at: { type: string, format: date-time }
     Prereq:
       type: object
       description: One prerequisite a launcher checked (bubblewrap, git, node, an agent runtime)
@@ -1029,6 +1144,7 @@ paths:
                       agent_definitions: { type: boolean, description: "The broker stores machines and deployed agent definitions (it has a persistence DB)" }
                       open_deploy: { type: boolean, description: "Open mode with a persistence DB: /v1/launchers... deploy, browse and process routes need no credential" }
                       launcher_protocol: { type: integer, description: "The launcher protocol version the broker speaks (2)" }
+                      compositions: { type: boolean, description: "Composed sessions are available (/v1/compositions...; they need the persistence DB)" }
                   session_creation:
                     type: string
                     enum: [open, account]
@@ -1881,6 +1997,87 @@ paths:
         '502': { description: "launcher_bad_reply", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '503': { description: "definitions_unavailable (no persistence DB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '504': { description: launcher_timeout, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions:
+    post:
+      tags: [compositions]
+      summary: Start a composed session
+      description: |
+        The session-creation credential (as `POST /v1/sessions`: none in open
+        mode, an account token, or the admin token with `owner_account_id`).
+        Every agent must be on the owner's machines (open mode: any machine),
+        online, with a free slot; the coordinator must be coordinator-capable on
+        a launcher with the `composition` feature. Every refusal happens before
+        anything is created. The broker creates the session (purpose kind
+        `composition`, carrying the goal and expected result), stores the
+        composition and launches only the coordinator with its brief.
+      security: [{ bearerAuth: [] }, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [definition]
+              properties:
+                definition: { $ref: '#/components/schemas/CompositionDefinition' }
+                owner_account_id: { type: string, description: "Admin token only" }
+      responses:
+        '201': { description: Started, content: { application/json: { schema: { $ref: '#/components/schemas/CompositionStart' } } } }
+        '400': { description: "invalid_request (definition, not coordinator-capable)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "account_token_required, invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "profile_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "no_free_slot (names every busy agent), launcher_offline (also another account's machine), launcher_capability_missing, composition_limit (SW_COMPOSITION_MAX_ACTIVE live per owner)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: "payload_too_large", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: "invalid_config (session_config out of range)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "compositions_unavailable (no persistence DB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      tags: [compositions]
+      summary: List the open-mode compositions
+      description: Open mode only (no credential, LAN trust); 403 `permission_denied` in account mode.
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [live, ended, all], default: live } }
+      responses:
+        '200': { description: Compositions, content: { application/json: { schema: { type: object, properties: { compositions: { type: array, items: { $ref: '#/components/schemas/Composition' } } } } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "compositions_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/compositions/{cid}:
+    get:
+      tags: [compositions]
+      summary: Read a composition (long-poll)
+      description: |
+        The creator token, the owner's account token, the admin token or the
+        coordinator's participant token (no credential on an open-mode
+        composition). Anything else, and an unknown id, is 404
+        `composition_not_found`. With `since`, waits up to `wait` seconds for a
+        version newer than `since`.
+      security: [{ bearerAuth: [] }, {}]
+      parameters:
+        - { name: cid, in: path, required: true, schema: { type: string } }
+        - { name: wait, in: query, schema: { type: number, minimum: 0, maximum: 30, default: 0 } }
+        - { name: since, in: query, schema: { type: integer, minimum: 0 } }
+      responses:
+        '200': { description: The composition, content: { application/json: { schema: { $ref: '#/components/schemas/Composition' } } } }
+        '400': { description: "invalid_request (wait, since)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "composition_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited (too many credentials that do not reach it)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "compositions_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/me/compositions:
+    get:
+      tags: [compositions, me]
+      summary: List my compositions
+      description: The caller account's compositions, newest first (at most 200).
+      security: [{ accountAuth: [] }]
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [live, ended, all], default: live } }
+      responses:
+        '200': { description: Compositions, content: { application/json: { schema: { type: object, properties: { compositions: { type: array, items: { $ref: '#/components/schemas/Composition' } } } } } } }
+        '400': { description: "invalid_request (state)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "compositions_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/sessions/{sid}/coordinator:
     parameters:

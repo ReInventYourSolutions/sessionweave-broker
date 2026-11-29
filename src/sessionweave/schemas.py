@@ -158,6 +158,8 @@ class SessionJoinOutput(_Strict):
     relay_epoch: int = 0
     persistence: PersistenceStatePublic | None = None
     coordinator_id: str | None = None
+    # The composition this session was composed for (None for a plain session).
+    composition_id: str | None = None
 
 
 class SessionResumeInput(_Strict):
@@ -183,6 +185,8 @@ class SessionResumeOutput(_Strict):
     # cursor refers to a now-empty buffer in a fresh process. Issue #65.
     relay_epoch: int = 0
     coordinator_id: str | None = None
+    # The composition this session was composed for (None for a plain session).
+    composition_id: str | None = None
 
 
 class SessionUpdateSelfInput(_Strict):
@@ -230,6 +234,8 @@ class SessionDescribeOutput(_Strict):
     persistence: PersistenceStatePublic | None = None
     suspended: bool = False
     coordinator_id: str | None = None
+    # The composition this session was composed for (None for a plain session).
+    composition_id: str | None = None
 
 
 class InboxMessage(_Strict):

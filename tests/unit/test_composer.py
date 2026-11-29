@@ -1,0 +1,59 @@
+"""CompositionManager in-process: start paths that integration tests cannot reach."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from sessionweave.errors import ErrorCode, ToolError
+from tests.unit.composer_harness import ORIGIN, core, definition, key, prof, register, start
+
+
+async def test_sync_coordinator_launch_failure_ends_and_deletes_session(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        register(deps, 1, prof("coord", coordinator=True), broken=True)
+        with pytest.raises(ToolError) as e:
+            await start(deps, definition(key(1)))
+        assert e.value.code is ErrorCode.LAUNCHER_OFFLINE
+        store = deps.compositions.store
+        assert store is not None
+        (c,) = await store.list_for("", "all")
+        assert (c.state, c.ended_reason) == ("ended", "coordinator_failed")
+        assert deps.registry.get(c.session_id) is None
+        assert deps.compositions._live == {} and deps.compositions._by_session == {}
+
+
+async def test_refusal_creates_no_session(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        register(deps, 1, prof("coord", coordinator=True), prof("obs", max_instances=1))
+        deps.launchers.by_key("", key(1)).running["obs"] = 1  # type: ignore[union-attr]
+        with pytest.raises(ToolError) as e:
+            await start(deps, definition(key(1), [("obs", key(1))]))
+        assert e.value.code is ErrorCode.NO_FREE_SLOT
+        assert "box/obs (1 of 1 running)" in e.value.message
+        assert deps.registry._sessions == {}
+        store = deps.compositions.store
+        assert store is not None and await store.list_for("", "all") == []
+
+
+async def test_start_answer_and_brief_members(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        conn = register(deps, 1, prof("coord", coordinator=True), prof("obs"), machine="n1")
+        out = await start(deps, definition(key(1), [("obs", key(1))]))
+        (order,) = conn.frames("launch")
+        assert order["coordinator"] is True and order["composition_id"] == out["composition_id"]
+        assert "n1/obs (ops/obs" in order["task"]
+        view = await deps.compositions.get(out["composition_id"], out["creator_token"], ORIGIN)
+        assert view["brief"] == order["task"] and view["state"] == "starting"
+        assert view["coordinator"]["launch_id"] == out["coordinator_launch_id"]
+
+
+async def test_unavailable_without_store(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        deps.compositions.store = None
+        for call in (start(deps, definition(key(1))),
+                     deps.compositions.get("cmp_" + "0" * 16, None, ORIGIN),
+                     deps.compositions.list("", "all")):
+            with pytest.raises(ToolError) as e:
+                await call
+            assert e.value.code is ErrorCode.COMPOSITIONS_UNAVAILABLE
