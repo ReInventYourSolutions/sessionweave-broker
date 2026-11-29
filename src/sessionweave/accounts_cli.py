@@ -5,7 +5,10 @@ Two credentials, chosen by the command:
 * admin commands (``create``, ``list``, ``show``, ``tokens``, ``token-create``,
   ...) need the relay admin token (``--admin-token`` or ``SW_ADMIN_TOKEN``);
 * ``me`` and the ``my-*`` commands act on the caller's own account and need one
-  of its account tokens (``--token`` or ``SW_ACCOUNT_TOKEN``).
+  of its account tokens (``--token`` or ``SW_ACCOUNT_TOKEN``);
+* the ``composition*`` commands drive composed sessions as their operator (the
+  owner account's token): start, show, report, close, answer, extend, update,
+  pause, resume, members and orders; ``definition-template`` needs no credential.
 
 Prints the broker's JSON answer; a non-2xx answer prints its message on stderr
 and exits 1. A minted token's plaintext is printed once, on stdout; no
@@ -27,10 +30,17 @@ from sessionweave.accounts import TOKEN_PREFIX
 DEFAULT_URL = "http://127.0.0.1:8765"  # the broker's default SW_PORT
 POLICIES = ("any", "first_use", "approved_only")
 # Commands that act on the caller's own account (account token).
+COMPOSITION_COMMANDS = frozenset({
+    "compositions", "composition-start", "composition-show", "composition-report",
+    "composition-close", "composition-answer", "composition-extend", "composition-update",
+    "composition-pause", "composition-resume", "composition-member", "composition-order",
+})
 USER_COMMANDS = frozenset({
     "me", "my-tokens", "my-token-create", "my-token-revoke", "my-token-networks",
     "my-approvals", "my-approve", "my-deny",
-})
+}) | COMPOSITION_COMMANDS
+# Commands that need no credential.
+PUBLIC_COMMANDS = frozenset({"definition-template"})
 
 
 def _base_url(url: str) -> str:
@@ -140,7 +150,72 @@ def _parser() -> argparse.ArgumentParser:
                     help="approve the exact IP or its network (/24, /64); default ip")
     md = sub.add_parser("my-deny", help="[account] deny a pending network approval")
     md.add_argument("approval_id")
+    _composition_parsers(sub)
     return p
+
+
+def _composition_parsers(sub: Any) -> None:
+    """The composed-session commands (account token: you are the operator)."""
+    ls = sub.add_parser("compositions", help="[account] list your composed sessions")
+    ls.add_argument("--state", choices=("live", "ended", "all"), default="live")
+    st = sub.add_parser("composition-start",
+                        help="[account] start a composed session from a definition JSON file")
+    st.add_argument("file", help="JSON file with the definition (title, coordinator, team, "
+                                 "goal, expected, end)")
+    sh = sub.add_parser("composition-show", help="[account] show a composition")
+    sh.add_argument("composition_id")
+    sh.add_argument("--wait", type=float, help="long-poll up to this many seconds (max 30)")
+    sh.add_argument("--since", type=int, help="with --wait: return once newer than this version")
+    rp = sub.add_parser("composition-report",
+                        help="[account] print the report (relayed from the coordinator's "
+                             "machine)")
+    rp.add_argument("composition_id")
+    rp.add_argument("--out", help="write the report to this file instead of stdout")
+    cl = sub.add_parser("composition-close", help="[account] close a composition")
+    cl.add_argument("composition_id")
+    cl.add_argument("--grace", type=int, metavar="S",
+                    help="ask the coordinator for a partial report, end after S seconds")
+    an = sub.add_parser("composition-answer", help="[account] answer the coordinator's question")
+    an.add_argument("composition_id")
+    an.add_argument("question_id")
+    an.add_argument("--option", type=int, help="the index of the chosen option")
+    an.add_argument("--text", help="a free-text answer")
+    ex = sub.add_parser("composition-extend", help="[account] extend the time limit")
+    ex.add_argument("composition_id")
+    ex.add_argument("seconds", type=int)
+    up = sub.add_parser("composition-update",
+                        help="[account] change the goal, expected result or end condition")
+    up.add_argument("composition_id")
+    up.add_argument("--goal-file", help="file with the new goal")
+    up.add_argument("--expected-file", help="file with the new expected result")
+    up.add_argument("--end-mode", choices=("ends_by_itself", "stays_active"))
+    up.add_argument("--time-limit", type=int, metavar="S", help="new time limit in seconds")
+    up.add_argument("--no-time-limit", action="store_true", help="remove the time limit")
+    up.add_argument("--grace", type=int, metavar="S", help="new grace period in seconds")
+    for name, helptext in (("composition-pause", "[account] pause (halt everyone)"),
+                           ("composition-resume", "[account] resume after a pause")):
+        sub.add_parser(name, help=helptext).add_argument("composition_id")
+    mb = sub.add_parser("composition-member",
+                        help="[account] stop, restart or replace a team member")
+    mb.add_argument("composition_id")
+    mb.add_argument("launch_id", help="the member's launch id (or participant id)")
+    mb.add_argument("action", choices=("stop", "restart", "replace"))
+    mb.add_argument("--task-file", help="restart/replace: file with the new task")
+    mb.add_argument("--launcher-key", help="replace: the machine's launcher key")
+    mb.add_argument("--profile", help="replace: the agent's profile id")
+    mb.add_argument("--reason", help="stop: why (told to the member, never stored)")
+    od = sub.add_parser("composition-order", help="[account] order a team member or the team")
+    od.add_argument("composition_id")
+    od.add_argument("--kind", required=True, choices=("note", "redirect", "halt", "continue"))
+    od.add_argument("--target", required=True, help="a launch id, a participant id or 'team'")
+    od.add_argument("--message")
+    dt = sub.add_parser("definition-template",
+                        help="print an agent definition template (no credential)")
+    dt.add_argument("name", choices=("coordinator",))
+    dt.add_argument("--workdir", required=True)
+    dt.add_argument("--runtime", choices=("claude", "opencode", "cline"))
+    dt.add_argument("--model")
+    dt.add_argument("--run-as", help="machine user (needed on a --root launcher running as root)")
 
 
 def _q(value: str) -> str:
@@ -217,8 +292,81 @@ def _request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]
     return "DELETE", f"{path}/tokens/{_q(args.token_id)}", None  # token-revoke
 
 
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def _composition_request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]:
+    cmd = args.command
+    if cmd == "compositions":
+        return "GET", f"/v1/me/compositions?{urlencode({'state': args.state})}", None
+    if cmd == "composition-start":
+        definition = json.loads(_read_text(args.file))
+        return "POST", "/v1/compositions", {"definition": definition}
+    base = f"/v1/compositions/{_q(args.composition_id)}"
+    if cmd == "composition-show":
+        query = {k: v for k, v in (("wait", args.wait), ("since", args.since)) if v is not None}
+        return "GET", base + (f"?{urlencode(query)}" if query else ""), None
+    if cmd == "composition-close":
+        return "POST", f"{base}/close", ({"grace_s": args.grace} if args.grace else None)
+    if cmd == "composition-answer":
+        body: dict[str, Any] = {}
+        if args.option is not None:
+            body["option"] = args.option
+        if args.text is not None:
+            body["answer"] = args.text
+        return "POST", f"{base}/questions/{_q(args.question_id)}/answer", body
+    if cmd == "composition-extend":
+        return "POST", f"{base}/extend", {"add_s": args.seconds}
+    if cmd in ("composition-pause", "composition-resume"):
+        return "POST", f"{base}/{cmd.removeprefix('composition-')}", None
+    if cmd == "composition-member":
+        body = {}
+        if args.task_file:
+            body["task"] = _read_text(args.task_file)
+        if args.action == "replace":
+            body["launcher_key"], body["profile_id"] = args.launcher_key, args.profile
+        if args.action == "stop" and args.reason:
+            body["reason"] = args.reason
+        return "POST", f"{base}/members/{_q(args.launch_id)}/{args.action}", body
+    if cmd == "composition-order":
+        body = {"kind": args.kind, "target": args.target}
+        if args.message is not None:
+            body["message"] = args.message
+        return "POST", f"{base}/orders", body
+    return "GET", f"{base}/report", None  # composition-report
+
+
+def _update_body(client: Any, args: argparse.Namespace) -> tuple[dict[str, Any] | None, str]:
+    """The PATCH body of composition-update (the end condition is merged into
+    the current one); (None, error) when the composition cannot be read."""
+    body: dict[str, Any] = {}
+    if args.goal_file:
+        body["goal"] = _read_text(args.goal_file)
+    if args.expected_file:
+        body["expected"] = _read_text(args.expected_file)
+    if args.end_mode or args.time_limit is not None or args.no_time_limit or args.grace:
+        resp = client.request("GET", f"/v1/compositions/{_q(args.composition_id)}")
+        if not resp.is_success:
+            return None, _error_message(resp)
+        end = dict(resp.json()["definition"]["end"])
+        if args.end_mode:
+            end["mode"] = args.end_mode
+        if args.no_time_limit:
+            end["time_limit_s"] = None
+        elif args.time_limit is not None:
+            end["time_limit_s"] = args.time_limit
+        if args.grace:
+            end["grace_s"] = args.grace
+        body["end"] = end
+    return body, ""
+
+
 def _user_request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]:
     cmd = args.command
+    if cmd in COMPOSITION_COMMANDS:
+        return _composition_request(args)
     if cmd == "me":
         return "GET", "/v1/me", None
     if cmd == "my-tokens":
@@ -249,6 +397,8 @@ def _credential(args: argparse.Namespace) -> tuple[str | None, str | None]:
     """(token, None) for the command's credential, or (None, error message).
 
     Messages name the flags and env vars, never a credential's value."""
+    if args.command in PUBLIC_COMMANDS:
+        return "", None
     if args.command in USER_COMMANDS:
         token = args.token
         if not token:
@@ -338,12 +488,26 @@ def main(argv: list[str] | None = None) -> int:
     if token is None:
         print(f"error: {problem}", file=sys.stderr)
         return 1
+    if args.command == "definition-template":
+        return _definition_template(args)
     replacing = args.command in ("token-create", "my-token-create") and args.revoke
     try:
         with _client(args.url, token) as client:
             if replacing:
                 return _create_and_replace(client, args)
-            method, path, body = _request(args)
+            if args.command == "composition-update":
+                body, problem = _update_body(client, args)
+                if body is None:
+                    print(f"error: {problem}", file=sys.stderr)
+                    return 1
+                resp = client.request(
+                    "PATCH", f"/v1/compositions/{_q(args.composition_id)}", json=body)
+                return _finish(resp)
+            try:
+                method, path, body = _request(args)
+            except (OSError, ValueError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
             resp = client.request(
                 method, path, json=body,
                 timeout=max(30.0, (getattr(args, "wait", None) or 0) + 10.0),
@@ -357,8 +521,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "tokens":
         print(json.dumps({"tokens": resp.json().get("tokens", [])}, indent=2))
         return 0
+    if args.command == "composition-report":
+        return _write_report(resp, args.out)
     _print_json(resp)
     return 0
+
+
+def _finish(resp: httpx.Response) -> int:
+    if not resp.is_success:
+        print(f"error: {_error_message(resp)}", file=sys.stderr)
+        return 1
+    _print_json(resp)
+    return 0
+
+
+def _write_report(resp: httpx.Response, out: str | None) -> int:
+    """The report text only: to ``out``, or to stdout with nothing added."""
+    if out:
+        with open(out, "wb") as f:
+            f.write(resp.content)
+        return 0
+    sys.stdout.write(resp.content.decode("utf-8", errors="replace"))
+    sys.stdout.flush()
+    return 0
+
+
+def _definition_template(args: argparse.Namespace) -> int:
+    query = {k: v for k, v in (("workdir", args.workdir), ("runtime", args.runtime),
+                               ("model", args.model), ("run_as", args.run_as)) if v}
+    try:
+        with _client(args.url, "") as client:
+            resp = client.request(
+                "GET", f"/v1/definition-templates/{args.name}?{urlencode(query)}")
+    except httpx.HTTPError as exc:
+        print(f"error: cannot reach {args.url}: {exc}", file=sys.stderr)
+        return 1
+    return _finish(resp)
 
 
 if __name__ == "__main__":

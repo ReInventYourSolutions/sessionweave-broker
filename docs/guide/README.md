@@ -8,7 +8,7 @@ This guide is for:
   including a **coordinator** that discovers and launches agents through launchers.
 
 Everything here works with the broker alone: no Cockpit or Runner is required. Versions
-this guide was written against: **broker 0.37.0** (`sessionweave-broker`), **SDK 0.13.0** (`sessionweave-sdk`). The broker
+this guide was written against: **broker 0.38.0** (`sessionweave-broker`), **SDK 0.15.0** (`sessionweave-sdk`). The broker
 [README](../../README.md) and the OpenAPI spec the broker serves at `/api` stay the
 reference for details.
 
@@ -40,6 +40,7 @@ Contents
 15. [Known limitations](#15-known-limitations)
 16. [Broker from the command line](#16-broker-from-the-command-line)
 17. [MCP tools reference](#17-mcp-tools-reference)
+18. [Composed sessions](#18-composed-sessions)
 
 ---
 
@@ -124,7 +125,7 @@ participants and exits; the process exit code is `-SIGTERM`, which is expected.
 ### 2.3 Docker
 
 ```bash
-docker run --rm -p 8765:8765 ghcr.io/reinventyoursolutions/sessionweave-broker:v0.37.0
+docker run --rm -p 8765:8765 ghcr.io/reinventyoursolutions/sessionweave-broker:v0.38.0
 ```
 
 The image runs as `nobody` (uid 65534) and starts
@@ -145,7 +146,7 @@ services:
     volumes: [broker-data:/data]
 
   broker:
-    image: ghcr.io/reinventyoursolutions/sessionweave-broker:v0.37.0
+    image: ghcr.io/reinventyoursolutions/sessionweave-broker:v0.38.0
     depends_on:
       broker-init: {condition: service_completed_successfully}
     restart: unless-stopped
@@ -291,6 +292,12 @@ template is in [`.env.example`](../../.env.example).
 | `SW_LAUNCHER_RECONNECT_GRACE_S` | `300` | seconds a disconnected launcher has to come back before its agents are removed (`launcher_lost`), 1..86400 |
 | `SW_LAUNCHER_RELAY_TIMEOUT_S` | `10` | seconds the broker waits for a launcher's answer to a remote browse or process list (0.1..60) before answering 504 `launcher_timeout` |
 | `SW_OPEN_MACHINES_RETENTION_DAYS` | `30` | open mode with a persistence DB: an offline machine is forgotten, with its deployed definitions, after this many days |
+| `SW_COMPOSITION_MAX_ACTIVE` | `10` | live composed sessions one owner may have (1..100); beyond: 409 `composition_limit` (§18) |
+| `SW_COMPOSITION_RETENTION_DAYS` | `30` | days an ended composition (definition and metadata) is kept (1..3650) |
+| `SW_COMPOSITION_MIN_TIME_LIMIT_S` | `60` | the smallest composition time limit (1..60; lower it only for tests and demos) |
+| `SW_COMPOSITION_MIN_GRACE_S` | `30` | the smallest grace period (1..30; tests and demos) |
+| `SW_COMPOSITION_MIN_QUESTION_S` | `60` | the shortest deadline of a coordinator's question (1..60; tests and demos) |
+| `SW_COMPOSITION_MAX_EXTENSIONS` | `3` | time-limit extensions a coordinator may make per composition (0..20); the operator's are bounded only by the 86400 s total |
 
 ### 4.3 MCP transport and rate limits
 
@@ -731,6 +738,10 @@ allowed to discover and launch agents.
   `client.set_coordinator(sid, pid, token)`. The target must be a current participant.
   Every change emits `session.coordinator_changed`.
 - When the coordinator leaves or is removed, the role is cleared; nobody is promoted.
+- In a **composed session** (§18) the broker launches the chosen coordinator itself; its
+  launch credential makes it the coordinator when it joins (never replacing an existing
+  one), and it then launches the team. Moving the coordinator away also moves the
+  composition powers: the old coordinator's token loses them at once.
 - The creator, owning-account and admin credentials **act for the coordinator by
   design**: they may discover, launch, read launch status and remove launched agents
   themselves. On MCP this holds for every participant of a connection whose
@@ -782,9 +793,13 @@ curl -s -H "$H" "$RELAY/v1/sessions/$SID/agents/lch_..."               # launch 
 ```
 
 `GET /v1/agents` requires `session_id` and `domain`; `role` and `capability` filter.
-A launch names either `launcher_id` + `profile_id`, or `domain` + `role` (the broker picks
-the first online launcher of the session owner, or an open-mode launcher, with a free
-slot). `task` is required, at most 16 KiB, and is appended to the profile's start prompt.
+A launch names exactly one of: `launcher_id` + `profile_id`, `launcher_key` +
+`profile_id` (the machine's stable key, among the session owner's machines; it survives
+launcher reconnects, unlike `launcher_id`), or `domain` + `role` (the broker picks the
+first online launcher of the session owner, or an open-mode launcher, with a free slot).
+Discovery items carry `launcher_key`. In a **composed session** (§18) only the session
+owner's machines can be discovered and launched (another account's shared launcher is
+refused `profile_not_found`, even when named explicitly). `task` is required, at most 16 KiB, and is appended to the profile's start prompt.
 
 Every discovery item, launch answer and status carries `owner` (the launcher owner's
 account name, `null` in open mode) and `own` (`true` for the session owner's own
@@ -796,7 +811,8 @@ task and its agent reads the whole session: launch one only when your user asked
 
 - `agents_discover(session_id, domain?, role?, capability?, participant_token?)`: without
   `domain` returns the domains.
-- `agents_launch(session_id, task, launcher_id?, profile_id?, domain?, role?, participant_token?)`.
+- `agents_launch(session_id, task, launcher_id?, profile_id?, launcher_key?, domain?, role?, participant_token?)`;
+  `launcher_key` + `profile_id` is what a composition's brief uses (§18).
 - `agents_launch_status(session_id, launch_id, participant_token?)`.
 
 `participant_token` may be omitted when this connection's `Authorization: Bearer` header
@@ -933,6 +949,13 @@ missing, the command to run by hand. A launcher re-sends that list after a later
 The broker keeps capabilities only in account mode, and in open mode only with a
 persistence DB; without one, an open-mode launcher is listed read-only. Launchers that do
 not speak v2 (keyless) keep working as before and are listed with `launcher_key: null`.
+
+It may also report `features` (unknown names are dropped; unlike the capabilities they are
+kept in every mode): `composition` means it can host a composition's coordinator (it
+honours `coordinator: true` launch orders, gives that agent the coordinator tools, and
+serves `report_info` / `report_read` for its report file; Runner 0.10.0+, §18). The
+machine listing shows `features` (online only; `[]` offline) and, per agent,
+`coordinator_capable`.
 
 ### 10.4 Machines and remote definitions
 
@@ -1209,6 +1232,25 @@ On failure the credential is invalidated and the slot released.
 | `definitions_unavailable` | 503 | the broker has no persistence DB |
 | `launcher_timeout` | 504 | no answer within `SW_LAUNCHER_RELAY_TIMEOUT_S` |
 
+### 12.5 Composed sessions
+
+| code | HTTP | when |
+|---|---|---|
+| `composition_not_found` | 404 | unknown composition, or a credential that does not reach it (also after its end for the coordinator's token, whose session is gone) |
+| `compositions_unavailable` | 503 | the broker has no persistence DB |
+| `composition_ended` | 409 | an operator's (or an authenticated racing) action on an ended composition |
+| `composition_limit` | 409 | a cap: live compositions per owner, extensions, total time limit, pending questions, alerts per hour (the message names it) |
+| `report_not_delivered` | 404 | no report recorded yet |
+| `report_missing` | 409 | delivery: the report file is missing, larger than 1 MiB or unsafe (not a regular file) |
+| `report_changed` | 409 | fetching: the file on the machine no longer matches the recorded size and sha256 |
+| `question_not_found` | 404 | answering a question that is unknown, answered, timed out or cancelled |
+
+Reused: `launcher_offline` (409; the coordinator's machine is not connected),
+`launcher_capability_missing` (409; its launcher lacks the `composition` feature),
+`no_free_slot` (409; the message names every busy agent), `profile_not_found`,
+`launch_not_found` (a member that is not one of the composition's launches, or the
+coordinator itself), `permission_denied`, `invalid_request`, `payload_too_large`.
+
 ---
 
 ## 13. Troubleshooting
@@ -1290,7 +1332,8 @@ in `/mcp` is accepted). The command decides which credential it needs:
 | mode | credential | commands |
 |---|---|---|
 | admin | `--admin-token` / `SW_ADMIN_TOKEN` (the relay admin token) | `create`, `list`, `show`, `tokens`, `enable`, `disable`, `delete`, `token-create`, `token-revoke`, `token-networks`, `approvals`, `approve`, `deny`, `events` |
-| user | `--token` / `SW_ACCOUNT_TOKEN` (one of your account tokens, `swa_...`) | `me`, `my-tokens`, `my-token-create`, `my-token-revoke`, `my-token-networks`, `my-approvals`, `my-approve`, `my-deny` |
+| user | `--token` / `SW_ACCOUNT_TOKEN` (one of your account tokens, `swa_...`) | `me`, `my-tokens`, `my-token-create`, `my-token-revoke`, `my-token-networks`, `my-approvals`, `my-approve`, `my-deny`; composed sessions as their operator (§18): `compositions`, `composition-start`, `composition-show`, `composition-report`, `composition-close`, `composition-answer`, `composition-extend`, `composition-update`, `composition-pause`, `composition-resume`, `composition-member`, `composition-order` |
+| none | — | `definition-template coordinator --workdir DIR [--runtime R] [--model M] [--run-as USER]` |
 
 Giving the wrong kind is a clear error (for example `me` with only the admin token, `list`
 with only an account token, or an `swa_` token passed as `--admin-token`).
@@ -1329,6 +1372,24 @@ sessionweave-accounts my-token-networks TOKEN_ID --no-networks          # clear 
 sessionweave-accounts my-approvals                                      # pending approvals
 sessionweave-accounts my-approve APPROVAL_ID --scope network            # or --scope ip
 sessionweave-accounts my-deny APPROVAL_ID
+```
+
+Composed sessions ([§18](#18-composed-sessions)): you are the operator.
+
+```bash
+sessionweave-accounts definition-template coordinator --workdir /srv/coord > coord.json
+sessionweave-accounts composition-start checkout.json   # the creator token is printed once
+sessionweave-accounts compositions --state live
+sessionweave-accounts composition-show cmp_... --wait 30 --since 4   # questions and alerts too
+sessionweave-accounts composition-answer cmp_... q_... --option 0 --text "yes, once"
+sessionweave-accounts composition-extend cmp_... 600
+sessionweave-accounts composition-update cmp_... --goal-file goal.md --time-limit 3600
+sessionweave-accounts composition-pause cmp_...       # and composition-resume
+sessionweave-accounts composition-member cmp_... lch_... restart --task-file task.md
+sessionweave-accounts composition-member cmp_... lch_... replace --launcher-key lk_... --profile obs2
+sessionweave-accounts composition-order cmp_... --kind redirect --target team --message "focus on payments"
+sessionweave-accounts composition-close cmp_... --grace 120
+sessionweave-accounts composition-report cmp_... --out report.md     # the text only
 ```
 
 ### 16.2 Administration (admin token)
@@ -2720,3 +2781,251 @@ Deploy it on one of your machines (definition_deploy with definition_id
 as REST GET /v1/definition-templates/coordinator. No credential.
 
 <!-- mcp-tools-reference:end -->
+
+---
+
+## 18. Composed sessions
+
+A **composition** is a session definition the broker starts, watches and ends for you: a
+title, a **coordinator** and a **team** (agents of the registry, on the owner's machines),
+a **goal**, an **expected result** and an **end condition**. The broker creates the
+session, launches **only the coordinator** with a brief, and the coordinator launches the
+team itself (`agents_launch`), so "only the coordinator requests agents" still holds. The
+broker enforces the end: when the report is delivered, at the time limit (after a warning
+and a grace period), when the coordinator is lost, or when the operator closes it; every
+launched agent then stops. It works with the Cockpit closed and from MCP, REST, the SDK
+and the CLI alike.
+
+Data placement: the broker stores the **definition and metadata** only. The coordinator's
+**report stays on its machine**: the broker records its size and sha256 and relays the
+text on demand (never written to the DB, logs or events). Questions, answers and alerts
+live in broker RAM only while the composition is live. Drafts and templates of
+compositions live in the Cockpit.
+
+Needs the persistence DB (`SW_PERSISTENCE_DB_PATH`) in both modes: without it
+`GET /v1/info` says `capabilities.compositions: false` and the routes answer 503
+`compositions_unavailable`.
+
+### 18.1 The definition
+
+| field | type and limits |
+|---|---|
+| `title` | 1..200 printable characters |
+| `coordinator` | `{"launcher_key": "lk_…", "profile_id": "…"}`: a **coordinator-capable** agent on a launcher with the `composition` feature (Runner 0.10.0+) |
+| `team` | 0..32 `{"launcher_key", "profile_id"}`, no duplicates, without the coordinator |
+| `goal` | 1 byte .. 6 KiB of UTF-8 |
+| `expected` | 1 byte .. 3 KiB of UTF-8 |
+| `end` | `{"mode": "ends_by_itself" \| "stays_active", "time_limit_s": null \| 60..86400, "grace_s": 30..3600 (default 120)}`; a time limit only with `ends_by_itself` |
+| `session_config` | optional integer session settings (as `POST /v1/sessions` `config`, without the `persistence_*` fields) |
+
+At most 64 KiB of JSON (413 `payload_too_large`); unknown keys are refused at every
+level; error messages never repeat what you sent. Agents are addressed by the machine's
+stable `launcher_key` (from `machines_list` / `GET /v1/me/launchers`) and the profile id.
+In account mode every agent must be on the **owner's own machines**; in open mode on any
+machine of the broker.
+
+### 18.2 Start, read, list
+
+```bash
+curl -s -X POST "$RELAY/v1/compositions" -H "Authorization: Bearer $SW_ACCOUNT_TOKEN" \
+  -H 'content-type: application/json' -d @- <<'JSON'
+{"definition": {
+  "title": "checkout load test",
+  "coordinator": {"launcher_key": "lk_…", "profile_id": "coordinator"},
+  "team": [{"launcher_key": "lk_…", "profile_id": "db-watch"}],
+  "goal": "Drive 50 orders through checkout.",
+  "expected": "One finding per component, with evidence.",
+  "end": {"mode": "ends_by_itself", "time_limit_s": 3600, "grace_s": 120}}}
+JSON
+# 201 {"composition_id": "cmp_…", "session_id", "state": "starting",
+#      "coordinator_launch_id", "creator_token", "supervisor_token", "supervisor_token_id",
+#      "owner_account_id", "expires_at"}
+```
+
+The credential is the session-creation one (open mode: none; account mode: an account
+token; the admin token with `owner_account_id`). Every refusal happens before anything is
+created: an invalid definition, an agent that is offline or not one of the owner's
+machines (409 `launcher_offline`), an unknown profile (404 `profile_not_found`), a
+coordinator that is not coordinator-capable (400) or whose launcher lacks the feature (409
+`launcher_capability_missing`), **busy agents** — `max_instances` already running — (409
+`no_free_slot`, naming each `machine/profile (n of m running)`), or more than
+`SW_COMPOSITION_MAX_ACTIVE` live compositions (409 `composition_limit`).
+
+**Keep the `creator_token`**: it is returned once and reads, closes and fetches the
+report of this composition, also after its session ended.
+
+The session's purpose is `{"title", "kind": "composition", "composition_id",
+"instructions": goal + expected}`, so every member reads them. Its idle TTL is the
+operator bound's maximum and `max_launched_agents` is `max(10, team + 1)` unless
+`session_config` says otherwise. Composed sessions are ephemeral: a broker restart ends
+them (`broker_restarted`).
+
+- `GET /v1/compositions/{cid}?wait=0..30&since=<version>` (MCP `composition_get`): the
+  composition. `version` grows with every change; with `since` the call waits up to `wait`
+  seconds for a newer one. Readable with the creator token, the owner's account token, the
+  admin token or the coordinator's participant token (open mode: no credential). Anything
+  else, and an unknown id, is 404 `composition_not_found`.
+- `GET /v1/me/compositions?state=live|ended|all` (MCP `composition_list` with an account
+  token); `GET /v1/compositions` lists an open-mode broker's compositions (403 in account
+  mode).
+
+The Composition: `composition_id`, `session_id`, `owner_account_id`, `state`
+(`starting` → `running` when the coordinator joins → `report_delivered` (stays-active) →
+`ended`), `version`, `definition`, `brief` (exactly what the coordinator was told),
+`started_at`, `time_limit_at`, `warned_at`, `ended_at`, `ended_reason`, `coordinator`
+(`launcher_key`, `machine`, `profile_id`, `launch_id`, `participant_id`, `status`), `team`
+(each member with its newest launch: `launch_id`, `participant_id`, `status` or
+`not_launched`), `report` (metadata: `seq`, `partial`, `declared`, `size`, `sha256`,
+`delivered_at`, `machine`, `launcher_key`, `launch_id`), `definition_revision`, `paused`,
+`paused_by`, `extensions_used`, `closing_at`, `changes` (the last 100 interventions) and,
+for the operator and the coordinator while live, `questions` and `alerts`.
+
+### 18.3 The coordinator's side
+
+The coordinator's task is the broker's **brief**: the session and composition ids, the
+goal and expected result (fenced as data), one line per team member with the exact
+`agents_launch(session_id, launcher_key=…, profile_id=…, task=…)` call, the end rule, and
+how to deliver. It may add agents beyond the team with `agents_discover`, but in a
+composed session discovery and launches are limited to the owner's machines.
+
+To deliver, the coordinator writes its report as Markdown (at most 1 MiB) to the file its
+launcher names, then calls `composition_report_deliver(composition_id, session_id,
+partial=false, finish=false)` (REST `POST /v1/compositions/{cid}/report` with its
+participant token). The broker asks the launcher for the file's size and sha256
+(`report_info`); a missing, oversized or unsafe file (a symlink, hard link or FIFO) is 409
+`report_missing`. Session events it receives (only it):
+
+- `composition.time_warning {composition_id, grace_s, ends_at}` at the time limit;
+- `composition.closing {composition_id, grace_s, ends_at}` when the operator closes with a
+  grace period;
+- `composition.answer {composition_id, question_id, status, answer, option}`;
+- `composition.extended`, `composition.updated`, `composition.member_stopped` (when the
+  operator acted on its team).
+
+The **coordinator template** is the definition to deploy as a default coordinator:
+`GET /v1/definition-templates/coordinator?workdir=&runtime=&model=&run_as=` (no
+credential), MCP `definition_template`, CLI `definition-template coordinator`. It is a
+coordinator-capable **observer** (id `coordinator`, domain `sessionweave`, role
+`coordinator`): no file writes (the launcher grants the report file separately), commands
+`none`, network `none`, approval `auto`, `max_instances` 4. On a `--root` launcher that
+runs as root an observer needs a machine user: pass `run_as` (the Cockpit asks for it on
+such machines).
+
+### 18.4 How it ends
+
+| mode | trigger | `ended_reason` | session `session.ended` reason |
+|---|---|---|---|
+| either | the coordinator delivers with `finish: true` | `completed` | `composition_completed` |
+| ends by itself | the coordinator delivers | `completed` | `composition_completed` |
+| ends by itself | time limit: `composition.time_warning`, then `grace_s` later | `time_limit` | `composition_time_limit` |
+| ends by itself | the coordinator stops after joining | `coordinator_gone` | `composition_coordinator_gone` |
+| stays active | the coordinator delivers | (stays `report_delivered`; deliver again for a new `seq`) | — |
+| stays active | the coordinator stops | (stays; `coordinator.status: stopped`, the operator closes) | — |
+| either | the coordinator's launch fails before joining | `coordinator_failed` | `composition_coordinator_failed` |
+| either | the operator closes (with `grace_s`: on delivery or after the grace) | `closed` | `composition_closed` |
+| either | the session ends otherwise (idle TTL, `session_delete`, account suspended/deleted) | `session_ended` | (its own) |
+| either | the broker restarts | `broker_restarted` | — |
+
+The end happens exactly once (one `composition.ended`), even when a delivery races a
+close or the grace deadline. At an end without a delivery (time limit, close) the report
+file, if the coordinator wrote one, is recorded as `declared: false, partial: true`
+("partial report if any"). Every launched agent stops with reason `session_ended`.
+
+- `POST /v1/compositions/{cid}/close` `{"grace_s"?: 30..3600}` (MCP `composition_close`;
+  creator token, owner account or admin; an open-mode composition too needs the creator
+  token): ends it, or with `grace_s` sends `composition.closing` and ends on delivery or
+  after the grace. Idempotent.
+- `GET /v1/compositions/{cid}/report` (MCP `composition_report_get`, CLI
+  `composition-report`): the last report as `text/markdown` with `X-Report-Seq`,
+  `X-Report-Sha256`, `X-Report-Partial`. The broker reads it from the coordinator's
+  machine in 96 KiB chunks and checks size and sha256 (409 `report_changed` if the file
+  changed; 409 `launcher_offline` while the machine is offline). Operator only; the
+  Cockpit collects it within seconds of delivery and keeps it.
+
+### 18.5 Intervening
+
+The coordinator (its participant token) and the operator (creator token, owner account
+token or admin token) can intervene while the composition is live. Each intervention is
+authorised against the composition (a coordinator moved away, a team member, another
+session's token: refused), bounded, recorded in `changes` (who, what, ids and numbers —
+never message, question, answer or alert text) and announced as an account event.
+
+| intervention | who | REST | MCP | CLI | bounds | the team sees |
+|---|---|---|---|---|---|---|
+| stop a member | C, O | `POST …/members/{launch_id}/stop {"reason"?}` | `composition_member_stop` | `composition-member CID LID stop` | not the coordinator | removed (halt note), its agent stops |
+| restart a member | C, O | `POST …/members/{launch_id}/restart {"task"?}` | `composition_member_restart` | `… restart [--task-file]` | slots, launch cap | stop, then the same agent again (original task unless given) |
+| replace a member | C, O | `POST …/members/{launch_id}/replace {"launcher_key","profile_id","task"?}` | `composition_member_replace` | `… replace --launcher-key --profile` | the owner's machines, slots | stop, then another agent |
+| order | C, O | `POST …/orders {"kind","target","message"?}` | `composition_order` | `composition-order` | kinds note, redirect, halt, continue; `target` a member or `team`; supervisor order rate | a `supervisor.note` |
+| ask the operator | C | `POST …/questions {"text","options"?,"timeout_s"?}` | `composition_ask` | — | 4 KiB, 8 options, 60..86400 s, 3 pending | — |
+| answer | O | `POST …/questions/{qid}/answer {"answer"?,"option"?}` | `composition_answer` | `composition-answer` | 4 KiB | — |
+| alert | C | `POST …/alerts {"level","text"}` | `composition_alert` | — | info/warning/problem, 2 KiB, 10 per hour | — |
+| extend | C, O | `POST …/extend {"add_s"}` | `composition_extend` | `composition-extend` | 60..3600 s per call, 86400 s total; the coordinator at most `SW_COMPOSITION_MAX_EXTENSIONS` (3) times | — |
+| update | C (goal, expected), O (also end) | `PATCH /v1/compositions/{cid} {"goal"?,"expected"?,"end"?}` | `composition_update` | `composition-update` | as at the start | `session.purpose_updated` and a note "… changed (revision N): read the session purpose" |
+| pause | C, O | `POST …/pause` | `composition_pause` | `composition-pause` | — | `halt` (the operator's pause halts the coordinator too) |
+| resume | C (its own pause), O | `POST …/resume` | `composition_resume` | `composition-resume` | — | `continue` |
+| close | O | `POST …/close {"grace_s"?}` | `composition_close` | `composition-close` | grace 30..3600 s | the session ends |
+
+C = the coordinator, O = the operator. A member is addressed by its `launch_id` (from
+`team`) or participant id; the coordinator itself is `launch_not_found`. A restart or
+replace whose new launch is refused (`no_free_slot`, offline) reports that error after the
+stop, which is not undone.
+
+**The coordinator can never change how the session completes.** The end condition (mode,
+time limit, grace) is the operator's: an `end` in the coordinator's `composition_update`
+is 403 `permission_denied`. Its only time lever is the bounded `extend`, and `finish` to
+end early with a partial report. **Only the operator's pause stops the clock**: while the
+operator has paused, `time_limit_at` moves by the paused duration and a pending grace
+period restarts in full on resume; the coordinator's own pause halts its team but never
+moves the deadline (otherwise pause and resume would be an unbounded extension). The
+coordinator's orders, updates, pauses and resumes share one rate limit (as supervisor
+orders). An extension during the grace period cancels the pending end; a new warning comes
+at the new limit.
+
+**Questions fail safe.** The answer reaches the coordinator as `composition.answer` with
+`status: "answered"`. A question unanswered by its deadline answers `"timed_out"`, one
+pending when the composition ends `"cancelled"` — both without an answer: **never an
+implicit yes**. Pausing does not cancel questions. Question and answer text exist only in
+broker RAM while pending (`questions` in `composition_get`, for the operator and the
+coordinator) and are never stored, logged or put in events; the Cockpit keeps the
+history.
+
+**Alerts** (`info`, `warning`, `problem`): the last 20 are kept in RAM while the
+composition is live (`alerts`); the account event carries the level and id only.
+
+**Operator instructions** to the coordinator use the existing supervisor notes:
+`POST /v1/sessions/{sid}/supervisor/notes` (MCP `session_post_order`) with `target` = the
+coordinator's participant id, kind `note` or `redirect`; the coordinator answers with
+`session_reply_to_note`.
+
+### 18.6 Account events
+
+Only for the owner account; whitelisted fields, never report, question, answer or alert
+text. `composition.started {composition_id, session_id, title, coordinator: {machine,
+profile_id}, team_size, end_mode, time_limit_s}`, `composition.time_warning
+{composition_id, session_id, grace_s}`, `composition.report_delivered {composition_id,
+session_id, seq, partial, declared, size, sha256, machine, launcher_key, launch_id}`,
+`composition.ended {composition_id, session_id, reason, report_seq}`,
+`composition.extended {…, by, add_s, time_limit_at, extensions_used}`,
+`composition.updated {…, by, definition_revision, fields}`, `composition.paused` /
+`composition.resumed {…, by}`, `composition.member_changed {…, by, action, launch_id,
+new_launch_id, profile_id, machine}`, `composition.question {…, question_id,
+expires_at}`, `composition.alert {…, alert_id, level}`. The Cockpit decides which ones it
+mails (a delivered report is shown in the Cockpit only, unless the user opts in).
+
+### 18.7 Credentials
+
+| operation | creator token | owner account token | admin | coordinator's participant token | none (open mode) |
+|---|---|---|---|---|---|
+| read (`composition_get`) | yes | yes | yes | yes (while live) | yes |
+| list | — | own (`/v1/me/compositions`) | — | — | all (`/v1/compositions`) |
+| deliver the report | — | — | — | yes | — |
+| fetch the report, close, answer | yes | yes | yes | — | — (403) |
+| team, orders, extend, update, pause, resume | yes | yes | yes | yes (`end` and the operator's pause excepted) | — |
+| ask, alert | — | — | — | yes | — |
+
+Every operation authenticates first: a caller that does not reach the composition gets
+404 `composition_not_found` whether it exists, is live or ended. Credentials that do not
+reach it are counted per composition and source address (then 429).
+
+Open mode is LAN-only trust: anyone who reaches the broker may read an open-mode
+composition; fetching its report, closing it and intervening still need its creator token.

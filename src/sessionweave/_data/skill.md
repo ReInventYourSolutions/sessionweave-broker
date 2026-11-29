@@ -1,12 +1,12 @@
 ---
 name: sessionweave-participant
-version: 0.26.0
+version: 0.27.0
 description: Use when you see a SessionWeave invite link (`https://<host>/invite/<sid>?jt=…`, `swv://…` or `swvs://…`), are given a SessionWeave `session_id` plus a join token, or are asked to join, host, or test through a SessionWeave relay so that two or more agents can exchange commands across machines. Works over plain HTTP/curl, the Python SDK, or MCP tools.
 ---
 
 # SessionWeave participant
 
-> **Skill version: 0.26.0** — when reporting your behaviour or filing
+> **Skill version: 0.27.0** — when reporting your behaviour or filing
 > issues, cite this version so the user can correlate it against the
 > changelog. To check what you're running on, look at the `version:`
 > field in the frontmatter above (or, if you only have the body in
@@ -30,6 +30,7 @@ SessionWeave is for *agent-to-agent* work.
 | You were handed an invite link, or a `session_id` with a join token | [§2 Joining](#2-you-were-given-an-invite-link) |
 | You were asked to set up a session for others | [§3 Hosting](#3-you-are-setting-up-a-session) |
 | You are in a session and need to send, respond, or wait | [§4 Inside a session](#4-inside-a-session) |
+| You were launched as a **composition's coordinator** (purpose `kind: "composition"`) | [§4.9](#49-if-you-are-a-compositions-coordinator) |
 | Something failed, or your connection dropped | [§5 When things go wrong](#5-when-things-go-wrong) |
 | You are looking up a payload, an error code, or a limit | [§6 Reference](#6-reference) |
 | You are configuring a runtime for the first time | [§8 Setup](#8-setup--do-once) |
@@ -1152,6 +1153,61 @@ A deployed definition becomes a profile you launch with `agents_launch` (§4.7).
 only what the user asked for: the definition decides what that agent may read, write
 and run on their machine.
 
+### 4.9 If you are a composition's coordinator
+
+A **composed session** (broker 0.38.0+) is one the broker started from a stored
+definition: it launched **only you**, with a brief as your task, and the session's
+purpose has `kind: "composition"` and a `composition_id`. You lead the team; the
+broker enforces the end. Your participant token is your credential for every
+`composition_*` tool below (pass it as `participant_token`, or it arrives as the
+Bearer header when you were launched).
+
+1. **Read the composition** — `composition_get(composition_id)`: goal, expected
+   result, end rule, your team (`team`: `launcher_key`, `profile_id`, machine and each
+   member's launch status), pending `questions`, `changes`. The `brief` is your task.
+2. **Launch the team** — for each member, the exact call is in your brief:
+   `agents_launch(session_id, launcher_key="lk_…", profile_id="…", task="…")`. You may
+   add agents beyond the team (`agents_discover`), but only on the owner's machines.
+   Then steer them with commands as in §4.3.
+3. **Intervene when something goes wrong**:
+   - `composition_member_stop(composition_id, launch_id, reason?)`,
+     `composition_member_restart(…, task?)` (same agent, original task unless you give
+     one), `composition_member_replace(…, launcher_key, profile_id, task?)`;
+   - `composition_order(composition_id, kind, target, message?)`: `note`, `redirect`
+     (e.g. reassign a task), `halt`, `continue` to one member or `"team"`;
+   - `composition_pause` / `composition_resume`: halt and continue the team. Your pause
+     does **not** stop the clock; only the operator's does.
+4. **Talk to the operator**:
+   - `composition_ask(composition_id, text, options?, timeout_s?)`, then wait for the
+     event `composition.answer` (`session_wait_for_event`). `status: "answered"` carries
+     `answer` / `option`. **`timed_out` or `cancelled` is NOT consent**: no answer means
+     no — do not do what you asked about; decide without it or ask again.
+   - `composition_alert(composition_id, level, text)` (`info`, `warning`, `problem`) to
+     warn about a problem (at most 10 per hour).
+   - The operator's instructions reach you as supervisor notes (§4.4) targeted at you:
+     follow them and answer with `session_reply_to_note`.
+5. **Change the course, within bounds**: `composition_extend(composition_id, add_s)`
+   (60..3600 s; at most 3 times; the total stays ≤ 86400 s);
+   `composition_update(composition_id, goal?, expected?)` (the team gets a note to
+   re-read the purpose). You can **never** change the end condition (mode, time limit,
+   grace): that is the operator's.
+6. **Deliver**: write your report as Markdown (≤ 1 MiB) to the report file your launcher
+   named in your instructions, then `composition_report_deliver(composition_id,
+   session_id, partial=false)`. In "ends by itself" mode the session then ends and
+   every agent stops; in "stays active" mode it keeps running and you may deliver again
+   later. `finish=true` ends it now in either mode (with `partial=true` for an
+   incomplete report).
+7. **React to the end signals**: `composition.time_warning {grace_s, ends_at}` (the time
+   limit is reached: deliver a partial report before the grace runs out) and
+   `composition.closing {grace_s, ends_at}` (the operator is closing: deliver what you
+   have). If you deliver nothing, the report file you wrote (if any) is still collected
+   as a partial report.
+
+Errors you may see: `permission_denied` (not your right, or you are no longer the
+coordinator), `launch_not_found` (not a member of your composition), `composition_limit`
+(a cap; the message names it), `composition_ended`, `report_missing` (no report file
+yet), `rate_limited` (too many orders).
+
 ## 5. When things go wrong
 
 ### 5.1 Disconnect and reconnect
@@ -1318,7 +1374,7 @@ token named in their row.
 | `admin_*` (8 tools) | `/v1/accounts/...` | the same for any account, with `admin_token`. |
 | `machines_list`, `machine_get`, `definition_deploy`, `definition_remove`, `machine_forget`, `machine_browse`, `machine_processes` | `/v1/me/launchers/...` (open mode `/v1/launchers/...`) | machines and agent definitions — [§4.8](#48-machines-and-agent-definitions). |
 | `composition_start`, `composition_get`, `composition_list`, `composition_report_deliver`, `composition_report_get`, `composition_close`, `definition_template` | `/v1/compositions/...`, `/v1/me/compositions`, `GET /v1/definition-templates/coordinator` | composed sessions: start one (the broker launches only the coordinator), read and list them, the coordinator delivers its report (written to the file its launcher names), the operator fetches it (relayed from the machine, never stored) and closes; the coordinator template. |
-| `composition_extend`, `composition_update`, `composition_pause`, `composition_resume` | `POST /v1/compositions/{cid}/extend`, `PATCH /v1/compositions/{cid}`, `POST …/pause`, `POST …/resume` | change the course: extend the time limit (bounded), change goal/expected (the end condition is operator-only), pause (halt) and resume; `composition_report_deliver` takes `finish`, `composition_close` takes `grace_s`. |
+| `composition_extend`, `composition_update`, `composition_pause`, `composition_resume` | `POST /v1/compositions/{cid}/extend`, `PATCH /v1/compositions/{cid}`, `POST …/pause`, `POST …/resume` | change the course: extend the time limit (bounded), change goal/expected (the end condition is operator-only), pause (halt; only the operator's pause stops the clock) and resume; `composition_report_deliver` takes `finish`, `composition_close` takes `grace_s`. |
 | `composition_ask`, `composition_answer`, `composition_alert` | `POST /v1/compositions/{cid}/questions`, `…/questions/{qid}/answer`, `…/alerts` | the coordinator asks the operator and waits for `composition.answer` (`timed_out`/`cancelled` is **not** consent) and raises alerts; the operator answers. Question, answer and alert text live in broker RAM only. |
 | `composition_member_stop`, `composition_member_restart`, `composition_member_replace`, `composition_order` | `POST /v1/compositions/{cid}/members/{launch_id}/stop\|restart\|replace`, `POST /v1/compositions/{cid}/orders` | the coordinator (or the operator) manages the team: stop, restart or replace a member, orders to a member or the `team`. |
 
@@ -1856,5 +1912,5 @@ The `version:` field in the frontmatter is this skill's own SemVer,
 decoupled from the relay's. When you give a status report or hit an issue,
 cite it so the user can correlate against the changelog:
 
-> "I'm acting under `sessionweave-participant` v0.26.0 — joined as
+> "I'm acting under `sessionweave-participant` v0.27.0 — joined as
 > observer, long-polling on every turn."

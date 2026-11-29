@@ -5,6 +5,61 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+## [0.38.0]
+
+Composed sessions: a user composes a session from the agent registry (coordinator, team,
+goal, expected result, end condition, optional time limit) and the broker starts it,
+launches only the coordinator, and enforces the end. The coordinator and the operator can
+intervene while it runs. Everything is REST, MCP tools and CLI, sharing one code path.
+See the guide's new §18.
+
+- **Compositions** (`POST /v1/compositions`, `GET /v1/compositions/{cid}` with long-poll,
+  `GET /v1/me/compositions`, open-mode `GET /v1/compositions`; MCP `composition_start`,
+  `composition_get`, `composition_list`). The definition and metadata are stored in the
+  persistence DB (migration 009); without one, `capabilities.compositions` is false and
+  the routes answer 503 `compositions_unavailable`. Every refusal at start (an agent
+  offline or not on the owner's machines, busy agents, a coordinator that is not
+  coordinator-capable or whose launcher lacks the `composition` feature, the per-owner
+  live cap) happens before anything is created.
+- **Broker-enforced end**: report delivered (ends by itself), time limit with
+  `composition.time_warning` and a grace period, coordinator failed or gone, operator
+  close (optionally with a grace period: `composition.closing`), `finish` for an early
+  end, session ended elsewhere, broker restart. One end, exactly once; every launched
+  agent stops. An undelivered report file is recorded as a partial report at the end.
+- **Reports stay on the coordinator's machine**: `composition_report_deliver` records
+  size and sha256 (`report_info`); `GET /v1/compositions/{cid}/report` /
+  `composition_report_get` relays the text from the machine (`report_read`, checked
+  against the sha256). Report text is never written to the DB, logs or events.
+- **Interventions** (coordinator and/or operator, audited in `changes` with ids and
+  numbers only): stop, restart, replace team members, orders to a member or the team,
+  questions to the operator with fail-safe answers (`timed_out` / `cancelled` are never
+  consent), alerts, bounded time-limit extensions, goal/expected updates (the end
+  condition is the operator's only), pause/resume (only the operator's pause stops the
+  clock). Questions and alerts live in broker RAM only. 11 more MCP tools (66 in all).
+- **Account events** `composition.*` with whitelisted metadata only.
+- **Launchers**: hello `features` (`composition`), the `launcher_key` selector for
+  `agents_launch` (survives reconnects; discovery items carry `launcher_key`),
+  coordinator launch orders (`coordinator: true`, `composition_id`), machine listing
+  `features` and per-agent `coordinator_capable`. In a composed session, discovery and
+  launches are limited to the owner's machines.
+- **Coordinator template**: `GET /v1/definition-templates/coordinator`, MCP
+  `definition_template`, CLI `definition-template coordinator` — a coordinator-capable
+  observer with no writes, commands or network (`run_as` for root launchers).
+- **CLI**: `compositions`, `composition-start`, `composition-show`, `composition-report`,
+  `composition-close`, `composition-answer`, `composition-extend`, `composition-update`,
+  `composition-pause`, `composition-resume`, `composition-member`, `composition-order`,
+  `definition-template`.
+- **Session purpose cap** now counts UTF-8 bytes of the compact JSON (not
+  `\uXXXX` escapes), so non-ASCII purposes fit up to 16 KiB as documented.
+- New error codes: `composition_not_found`, `compositions_unavailable`,
+  `composition_ended`, `report_not_delivered`, `report_missing`, `report_changed`,
+  `question_not_found`, `composition_limit`. New settings:
+  `SW_COMPOSITION_MAX_ACTIVE`, `SW_COMPOSITION_RETENTION_DAYS`,
+  `SW_COMPOSITION_MIN_TIME_LIMIT_S`, `SW_COMPOSITION_MIN_GRACE_S`,
+  `SW_COMPOSITION_MIN_QUESTION_S`, `SW_COMPOSITION_MAX_EXTENSIONS`.
+- Skill 0.27.0: "If you are a composition's coordinator". SDK range widened to
+  `sessionweave-sdk>=0.13.0,<0.16`.
+
 ## [0.37.0]
 
 Account self-service and MCP parity: users mint, list, replace and revoke their own
