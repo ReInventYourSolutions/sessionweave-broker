@@ -193,3 +193,54 @@ def test_definition_template_prints_definition(
     assert d["kind"] == "observer" and d["runtime"] == "opencode" and d["run_as"] == "coord"
     rc, _, err = _cli(["definition-template", "coordinator", "--workdir", "rel"], capsys)
     assert rc == 1 and "invalid_request" in err
+
+
+EVIL = "# Report\x1b]0;pwned\x07 \x1b[31mred\x9b\nline\ttab\n".encode()
+
+
+def test_report_on_a_terminal_escapes_control_chars_raw_otherwise(
+        app: TestClient, capsys: pytest.CaptureFixture[str], tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    monkeypatch.setattr(sys.modules[__name__], "REPORT", EVIL)
+    with _composed(app, capsys, tmp_path) as (token, out, joined, lnc), \
+            ThreadPoolExecutor(1) as pool:
+        cid = out["composition_id"]
+        _while(pool, lambda: app.post(
+            f"/v1/compositions/{cid}/report",
+            headers={"Authorization": f"Bearer {joined['participant_token']}"},
+            json={"session_id": out["session_id"]}), lambda: lnc.answer("report_info"))
+        # not a terminal: the raw bytes
+        rc = _while(pool, lambda: accounts_cli.main(["--token", token, "composition-report",
+                                                     cid]), lambda: lnc.answer("report_read"))
+        assert rc == 0 and capsys.readouterr().out == EVIL.decode("utf-8", errors="replace")
+        # a terminal: control characters escaped, newlines and tabs kept
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+        rc = _while(pool, lambda: accounts_cli.main(["--token", token, "composition-report",
+                                                     cid]), lambda: lnc.answer("report_read"))
+        shown = capsys.readouterr().out
+        assert rc == 0 and "\x1b" not in shown and "\x07" not in shown
+        assert "\\x1b]0;pwned\\x07" in shown and "\nline\ttab\n" in shown
+        # --out keeps the exact bytes, terminal or not
+        target = tmp_path / "r.md"
+        rc = _while(pool, lambda: accounts_cli.main(["--token", token, "composition-report",
+                                                     cid, "--out", str(target)]),
+                    lambda: lnc.answer("report_read"))
+        assert rc == 0 and target.read_bytes() == EVIL
+
+
+def test_show_escapes_agent_text_in_json(
+        app: TestClient, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    with _composed(app, capsys, tmp_path) as (token, out, joined, _lnc):
+        cid = out["composition_id"]
+        coord = {"Authorization": f"Bearer {joined['participant_token']}"}
+        app.post(f"/v1/compositions/{cid}/alerts", headers=coord,
+                 json={"level": "problem", "text": "boom \x1b[2J\x9b gone"})
+        app.post(f"/v1/compositions/{cid}/questions", headers=coord,
+                 json={"text": "q \x1b]0;x\x07?"})
+        accounts_cli.main(["--token", token, "composition-show", cid])
+        raw = capsys.readouterr().out
+        assert "\x1b" not in raw and "\x07" not in raw and "\x9b" not in raw
+        shown = json.loads(raw)
+        assert shown["alerts"][0]["text"] == "boom \x1b[2J\x9b gone"

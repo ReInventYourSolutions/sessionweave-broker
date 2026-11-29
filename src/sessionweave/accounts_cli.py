@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -535,14 +536,35 @@ def _finish(resp: httpx.Response) -> int:
     return 0
 
 
+# C0 and C1 control characters other than newline and tab (ESC included): an
+# agent-written report must not drive the operator's terminal.
+_CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def terminal_safe(text: str) -> str:
+    """``text`` with control characters (except newline and tab) shown as
+    ``\\xNN`` escapes, for printing agent-written text on a terminal."""
+    return _CONTROL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
 def _write_report(resp: httpx.Response, out: str | None) -> int:
-    """The report text only: to ``out``, or to stdout with nothing added."""
+    """The report text only: raw bytes to ``out`` or to a stdout that is not a
+    terminal; on a terminal, with its control characters escaped."""
     if out:
         with open(out, "wb") as f:
             f.write(resp.content)
         return 0
-    sys.stdout.write(resp.content.decode("utf-8", errors="replace"))
-    sys.stdout.flush()
+    if sys.stdout.isatty():
+        sys.stdout.write(terminal_safe(resp.content.decode("utf-8", errors="replace")))
+        sys.stdout.flush()
+        return 0
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(resp.content)
+        buffer.flush()
+    else:
+        sys.stdout.write(resp.content.decode("utf-8", errors="replace"))
+        sys.stdout.flush()
     return 0
 
 

@@ -1392,6 +1392,12 @@ sessionweave-accounts composition-close cmp_... --grace 120
 sessionweave-accounts composition-report cmp_... --out report.md     # the text only
 ```
 
+`composition-report` prints only the report text. The report is written by an agent: on
+a terminal its control characters (escape sequences included; newlines and tabs kept)
+are shown as `\xNN`, so it cannot drive your terminal; piped or with `--out FILE` you get
+the exact bytes. JSON output (for example questions and alerts in `composition-show`)
+escapes them anyway.
+
 ### 16.2 Administration (admin token)
 
 ```bash
