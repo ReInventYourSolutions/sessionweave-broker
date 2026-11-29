@@ -36,3 +36,16 @@ def test_new_error_codes_have_http_status_mapping() -> None:
     assert _STATUS_BY_CODE[ErrorCode.WAIT_ALREADY_IN_FLIGHT] == 409
     assert _STATUS_BY_CODE[ErrorCode.PARTICIPANT_EVICTED] == 409
     assert _STATUS_BY_CODE[ErrorCode.TOO_MANY_WAITS] == 429
+
+
+def test_composition_error_codes_have_http_status_mapping() -> None:
+    from sessionweave.errors import ErrorCode
+    from sessionweave.http_api import _STATUS_BY_CODE
+
+    expected = {
+        "composition_not_found": 404, "compositions_unavailable": 503,
+        "composition_ended": 409, "report_not_delivered": 404, "report_missing": 409,
+        "report_changed": 409, "question_not_found": 404, "composition_limit": 409,
+    }
+    for value, status in expected.items():
+        assert _STATUS_BY_CODE[ErrorCode(value)] == status, value
