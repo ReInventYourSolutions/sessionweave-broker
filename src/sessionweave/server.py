@@ -2270,9 +2270,11 @@ def _build_fastmcp(
     ) -> dict[str, Any]:
         """Restart a stuck or misbehaving team member: stop it, launch the same agent again.
 
+    Waits until the machine confirmed the stop (its slot is free) before
+    relaunching: member_still_stopping (retry) if it does not in time.
     Returns {"stopped": launch_id, "launch": {launch_id, status, ...}}. A
-    refused new launch (no_free_slot, launcher offline) is reported after
-    the stop, which is not undone. Same as REST POST
+    refused new launch (no_free_slot, launcher_offline, launch_failed) is
+    reported after the stop, which is not undone. Same as REST POST
     /v1/compositions/{cid}/members/{launch_id}/restart.
     """
         return await actions.member_restart(

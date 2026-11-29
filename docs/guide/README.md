@@ -297,6 +297,7 @@ template is in [`.env.example`](../../.env.example).
 | `SW_COMPOSITION_MIN_TIME_LIMIT_S` | `60` | the smallest composition time limit (1..60; lower it only for tests and demos) |
 | `SW_COMPOSITION_MIN_GRACE_S` | `30` | the smallest grace period (1..30; tests and demos) |
 | `SW_COMPOSITION_MIN_QUESTION_S` | `60` | the shortest deadline of a coordinator's question (1..60; tests and demos) |
+| `SW_COMPOSITION_RELAUNCH_WAIT_S` | `20` | how long a member restart/replace waits for the old agent to stop on its machine (then 409 `member_still_stopping`) and for the new launch's first answer (1..120) |
 | `SW_COMPOSITION_MAX_EXTENSIONS` | `3` | time-limit extensions a coordinator may make per composition (0..20); the operator's are bounded only by the 86400 s total |
 
 ### 4.3 MCP transport and rate limits
@@ -1246,6 +1247,8 @@ On failure the credential is invalidated and the slot released.
 | `report_missing` | 409 | delivery: the report file is missing, larger than 1 MiB or unsafe (not a regular file) |
 | `report_changed` | 409 | fetching: the file on the machine no longer matches the recorded size and sha256 |
 | `question_not_found` | 404 | answering a question that is unknown, answered, timed out or cancelled |
+| `member_still_stopping` | 409 | restart/replace: the member was stopped but its machine has not confirmed it within `SW_COMPOSITION_RELAUNCH_WAIT_S`; nothing was relaunched — retry |
+| `launch_failed` | 409 | restart/replace: the member was stopped but its machine refused the new launch (the message names the launcher's error; `no_free_slot` and `launcher_offline` keep their own codes) |
 
 Reused: `launcher_offline` (409; the coordinator's machine is not connected),
 `launcher_capability_missing` (409; its launcher lacks the `composition` feature),
@@ -2608,9 +2611,11 @@ Credential: the coordinator's `participant_token`, or the operator's `token` (cr
 
 Restart a stuck or misbehaving team member: stop it, launch the same agent again.
 
+Waits until the machine confirmed the stop (its slot is free) before
+relaunching: member_still_stopping (retry) if it does not in time.
 Returns {"stopped": launch_id, "launch": {launch_id, status, ...}}. A
-refused new launch (no_free_slot, launcher offline) is reported after
-the stop, which is not undone. Same as REST POST
+refused new launch (no_free_slot, launcher_offline, launch_failed) is
+reported after the stop, which is not undone. Same as REST POST
 /v1/compositions/{cid}/members/{launch_id}/restart.
 
 #### `composition_member_stop`
@@ -2978,8 +2983,13 @@ never message, question, answer or alert text) and announced as an account event
 
 C = the coordinator, O = the operator. A member is addressed by its `launch_id` (from
 `team`) or participant id; the coordinator itself is `launch_not_found`. A restart or
-replace whose new launch is refused (`no_free_slot`, offline) reports that error after the
-stop, which is not undone.
+replace stops the member, **waits until its machine confirms the stop** (the launcher's
+`stopped`, so the agent's slot is free there; at most `SW_COMPOSITION_RELAUNCH_WAIT_S`,
+default 20 s), then launches and waits as long for the launcher's first answer. If the
+machine does not confirm in time the answer is 409 `member_still_stopping` (retry; only the
+stop is recorded). If the new launch is refused — by the broker or by the launcher
+(`no_free_slot`, offline, a start failure) — that error is the answer and the `changes`
+entry carries the new launch id and the `error`; the stop is not undone.
 
 **The coordinator can never change how the session completes.** The end condition (mode,
 time limit, grace) is the operator's: an `end` in the coordinator's `composition_update`

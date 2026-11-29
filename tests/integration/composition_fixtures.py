@@ -46,7 +46,14 @@ class CompLauncher:
         # Answer report_read with this many extra bytes (a misbehaving launcher).
         self.extra_bytes = 0
         self.close_on_launch = False
+        # Like the Runner: confirm a stop with ``stopped`` (after this delay;
+        # None: never), and optionally answer launch orders ``started``.
+        self.stop_ack_delay: float | None = 0.0
+        self.auto_start = False
+        # Refuse launch orders of these profiles (launch_result failed no_free_slot).
+        self.refuse: set[str] = set()
         self.frames: list[dict[str, Any]] = []
+        self._acks: set[asyncio.Task[None]] = set()
         self.inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._reader = asyncio.create_task(self._read())
 
@@ -80,7 +87,21 @@ class CompLauncher:
                     await self._answer(msg)
                 if msg.get("type") == "launch" and self.close_on_launch:
                     await self.ws.close()
+                if msg.get("type") == "launch" and msg.get("profile_id") in self.refuse:
+                    await self.send({"type": "launch_result", "launch_id": msg["launch_id"],
+                                     "status": "failed", "error": "no_free_slot"})
+                elif msg.get("type") == "launch" and self.auto_start:
+                    await self.send({"type": "launch_result", "launch_id": msg["launch_id"],
+                                     "status": "started"})
+                if msg.get("type") == "stop" and self.stop_ack_delay is not None:
+                    self._acks.add(asyncio.create_task(self._ack_stop(msg, self.stop_ack_delay)))
                 await self.inbox.put(msg)
+
+    async def _ack_stop(self, msg: dict[str, Any], delay: float) -> None:
+        await asyncio.sleep(delay)
+        with contextlib.suppress(Exception):
+            await self.send({"type": "stopped", "launch_id": msg["launch_id"],
+                             "reason": msg.get("reason", "stopped")})
 
     async def expect(self, kind: str, timeout: float = 5.0) -> dict[str, Any]:
         while True:
@@ -110,6 +131,8 @@ class CompLauncher:
         return out
 
     async def close(self) -> None:
+        for task in self._acks:
+            task.cancel()
         with contextlib.suppress(Exception):
             await self.ws.close()
         self._reader.cancel()

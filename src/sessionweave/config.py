@@ -335,6 +335,7 @@ class CompositionSettings:
     min_grace_s: int = 30
     min_question_s: int = 60
     max_extensions: int = 3
+    relaunch_wait_s: int = 20
 
 
 def composition_settings(env: Mapping[str, str]) -> CompositionSettings:
@@ -345,7 +346,10 @@ def composition_settings(env: Mapping[str, str]) -> CompositionSettings:
     (the smallest grace period, 1..30, default 30), ``SW_COMPOSITION_MIN_QUESTION_S``
     (the shortest question deadline, 1..60, default 60) and
     ``SW_COMPOSITION_MAX_EXTENSIONS`` (time-limit extensions the coordinator may
-    make, 0..20, default 3). The minimums exist for tests and demos. Invalid
+    make, 0..20, default 3) and ``SW_COMPOSITION_RELAUNCH_WAIT_S`` (how long a
+    member restart/replace waits for the old agent to stop on its machine, and
+    for the new launch's first answer, 1..120, default 20). The minimums exist
+    for tests and demos. Invalid
     values fall back to the default."""
 
     def read(name: str, default: int, lo: int, hi: int) -> int:
@@ -363,4 +367,5 @@ def composition_settings(env: Mapping[str, str]) -> CompositionSettings:
         min_grace_s=read("SW_COMPOSITION_MIN_GRACE_S", 30, 1, 30),
         min_question_s=read("SW_COMPOSITION_MIN_QUESTION_S", 60, 1, 60),
         max_extensions=read("SW_COMPOSITION_MAX_EXTENSIONS", 3, 0, 20),
+        relaunch_wait_s=read("SW_COMPOSITION_RELAUNCH_WAIT_S", 20, 1, 120),
     )

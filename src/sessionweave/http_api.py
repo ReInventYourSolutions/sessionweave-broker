@@ -150,6 +150,8 @@ _STATUS_BY_CODE: dict[ErrorCode, int] = {
     ErrorCode.REPORT_CHANGED: 409,
     ErrorCode.QUESTION_NOT_FOUND: 404,
     ErrorCode.COMPOSITION_LIMIT: 409,
+    ErrorCode.MEMBER_STILL_STOPPING: 409,
+    ErrorCode.LAUNCH_FAILED: 409,
 }
 
 

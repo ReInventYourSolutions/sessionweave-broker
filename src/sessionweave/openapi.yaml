@@ -554,6 +554,8 @@ components:
                 - report_changed
                 - question_not_found
                 - composition_limit
+                - member_still_stopping
+                - launch_failed
             message:
               type: string
     AgentRef:
@@ -2254,7 +2256,7 @@ paths:
         '200': { description: "Restarted", content: { application/json: { schema: { type: object, properties: { stopped: { type: string }, launch: { $ref: '#/components/schemas/Launch' } } } } } }
         '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "composition_not_found, launch_not_found, profile_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '409': { description: "composition_ended, no_free_slot, launch_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended, no_free_slot, launch_limit, member_still_stopping (the machine has not confirmed the old agent's stop: retry), launch_failed (the launcher refused the new launch)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/compositions/{cid}/members/{launch_id}/replace:
     post:
@@ -2284,7 +2286,7 @@ paths:
         '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "composition_not_found, launch_not_found, profile_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '409': { description: "composition_ended, no_free_slot", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "composition_ended, no_free_slot, member_still_stopping, launch_failed", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/compositions/{cid}/orders:
     post:

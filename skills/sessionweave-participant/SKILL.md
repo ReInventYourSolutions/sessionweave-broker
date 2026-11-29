@@ -1172,7 +1172,10 @@ Bearer header when you were launched).
 3. **Intervene when something goes wrong**:
    - `composition_member_stop(composition_id, launch_id, reason?)`,
      `composition_member_restart(…, task?)` (same agent, original task unless you give
-     one), `composition_member_replace(…, launcher_key, profile_id, task?)`;
+     one), `composition_member_replace(…, launcher_key, profile_id, task?)`. A restart
+     waits until the machine has really stopped the old agent; `member_still_stopping`
+     means retry in a few seconds, and a refused new launch is reported as an error
+     (the member then stays stopped);
    - `composition_order(composition_id, kind, target, message?)`: `note`, `redirect`
      (e.g. reassign a task), `halt`, `continue` to one member or `"team"`;
    - `composition_pause` / `composition_resume`: halt and continue the team. Your pause

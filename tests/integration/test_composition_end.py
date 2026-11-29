@@ -114,6 +114,7 @@ async def running(tmp_path: Path, *, team: bool = True, env: dict[str, str] | No
             assert r.status_code == 202, r.text
             member = await lb.join(c, await lb.expect("launch"))
             run.team_lid, run.team_token = r.json()["launch_id"], member["participant_token"]
+        la.auto_start = lb.auto_start = True
         yield run
 
 

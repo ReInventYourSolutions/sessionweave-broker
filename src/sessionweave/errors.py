@@ -67,6 +67,8 @@ class ErrorCode(StrEnum):
     REPORT_CHANGED = "report_changed"
     QUESTION_NOT_FOUND = "question_not_found"
     COMPOSITION_LIMIT = "composition_limit"
+    MEMBER_STILL_STOPPING = "member_still_stopping"
+    LAUNCH_FAILED = "launch_failed"
 
 
 @dataclass(slots=True)

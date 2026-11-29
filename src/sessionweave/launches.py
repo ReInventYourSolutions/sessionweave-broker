@@ -15,6 +15,7 @@ a final one is kept for an hour so its result stays readable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import logging
 import os
@@ -112,6 +113,11 @@ class Launch:
     composition_id: str | None = None
     # A stop asked while the agent was joining: applied once the join ends.
     stop_requested: str | None = None
+    # Set when the launcher confirms a stop the broker sent to a joined agent
+    # (its ``stopped`` frame: the agent is gone and its slot free on the machine).
+    stop_ack: asyncio.Event | None = field(default=None, repr=False)
+    # Set once the launch leaves ``pending`` (started, joined or final).
+    settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     def public(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -351,6 +357,7 @@ class LaunchManager:
         lch.joining = False
         lch.participant_id = participant_id
         lch.status = "joined"
+        lch.settled.set()
         self._cancel_timer(lch)
         self._drop_credential(lch, sess)
         if self._launchers.get_conn(lch.launcher_id) is None:
@@ -398,6 +405,27 @@ class LaunchManager:
         return lch
 
     @staticmethod
+    async def wait_stopped(lch: Launch, timeout: float) -> bool:
+        """Wait (at most ``timeout`` s) until the launcher confirmed the stop
+        of ``lch`` (its slot is free on the machine). True at once when no
+        confirmation is expected (it never joined, or no stop was sent)."""
+        if lch.stop_ack is None:
+            return True
+        try:
+            await asyncio.wait_for(lch.stop_ack.wait(), timeout)
+        except TimeoutError:
+            return False
+        return True
+
+    @staticmethod
+    async def wait_settled(lch: Launch, timeout: float) -> str:
+        """Wait (at most ``timeout`` s) until ``lch`` leaves ``pending``;
+        returns its status."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(lch.settled.wait(), timeout)
+        return lch.status
+
+    @staticmethod
     def join_metadata(lch: Launch) -> dict[str, Any]:
         return {
             "launch_id": lch.launch_id,
@@ -422,6 +450,7 @@ class LaunchManager:
             return
         if msg.get("status") == "started" and lch.status == "pending":
             lch.status = "started"
+            lch.settled.set()
         elif msg.get("status") == "failed" and lch.status in ("pending", "started"):
             if not lch.joining:
                 lch.message = _short_text(msg.get("message"), "", 300) or None
@@ -429,6 +458,8 @@ class LaunchManager:
 
     def on_stopped(self, launcher_id: str, msg: dict[str, Any]) -> None:
         lch = self._own(launcher_id, msg)
+        if lch is not None and lch.stop_ack is not None:
+            lch.stop_ack.set()  # the launcher confirmed the stop we sent
         if lch is None or lch.status not in _ACTIVE:
             return
         reason = _short_text(msg.get("reason"), "stopped", 64)
@@ -462,6 +493,8 @@ class LaunchManager:
             if lch.launcher_id != launcher_id:
                 continue
             lch.slot_held = False  # the launcher and its slot count are gone
+            if lch.stop_ack is not None:
+                lch.stop_ack.set()  # nothing on that connection holds a slot any more
             if lch.status in ("pending", "started") and not lch.joining:
                 self._fail(lch, "launcher_offline")
             elif lch.status == "joined" and lch.lost_timer is None:
@@ -608,6 +641,7 @@ class LaunchManager:
         lch.error = error
         lch.reason = reason
         lch.ended_at = time.monotonic()
+        lch.settled.set()
         self._cancel_timer(lch)
         self._release_slot(lch)
         sess = self._deps.registry.get(lch.session_id)
@@ -646,6 +680,9 @@ class LaunchManager:
         if conn is None:
             return
         msg = {"type": "stop", "launch_id": lch.launch_id, "reason": reason}
+        if lch.participant_id is not None and lch.stop_ack is None:
+            # A joined agent: its launcher answers with ``stopped`` once it is gone.
+            lch.stop_ack = asyncio.Event()
 
         async def _send() -> None:
             try:

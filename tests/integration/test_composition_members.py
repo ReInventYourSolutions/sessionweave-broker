@@ -201,3 +201,45 @@ async def test_operator_powers_end_and_moved_coordinator(tmp_path: Path) -> None
         r = await _post(run, f"/members/{new['launch_id']}/restart", run.creator)
         assert code(r) == (409, "composition_ended")
         assert await run.lb.no_frame("launch", wait=1.0)
+
+
+async def test_restart_waits_for_the_machine_to_free_the_slot(tmp_path: Path) -> None:
+    import asyncio
+
+    async with running(tmp_path) as run:
+        run.lb.stop_ack_delay = 1.5  # the launcher frees the slot late
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        r = await _post(run, f"/members/{run.team_lid}/restart", run.coord_token)
+        assert r.status_code == 200, r.text
+        assert loop.time() - t0 >= 1.4
+        stop_at = next(i for i, f in enumerate(run.lb.frames)
+                       if f["type"] == "stop" and f["launch_id"] == run.team_lid)
+        launch_at = next(i for i, f in enumerate(run.lb.frames)
+                         if f["type"] == "launch" and f["launch_id"] == r.json()["launch"][
+                             "launch_id"])
+        assert stop_at < launch_at
+        assert r.json()["launch"]["status"] == "started"
+        last = (await get_comp(run.c, run.cid, run.alice))["changes"][-1]
+        assert last["kind"] == "member_restart" and "error" not in last["data"]
+
+
+async def test_restart_refused_when_the_member_never_stops(tmp_path: Path) -> None:
+    async with running(tmp_path, env={"SW_COMPOSITION_RELAUNCH_WAIT_S": "2"}) as run:
+        run.lb.stop_ack_delay = None  # never confirms
+        r = await _post(run, f"/members/{run.team_lid}/restart", run.coord_token)
+        assert code(r) == (409, "member_still_stopping")
+        launches = [f for f in run.lb.frames if f["type"] == "launch"]
+        assert len(launches) == 1  # only the original member's
+        last = (await get_comp(run.c, run.cid, run.alice))["changes"][-1]
+        assert last["kind"] == "member_stop" and last["data"] == {"launch_id": run.team_lid}
+
+
+async def test_restart_refused_by_the_launcher_is_reported(tmp_path: Path) -> None:
+    async with running(tmp_path) as run:
+        run.lb.refuse = {"obs"}
+        r = await _post(run, f"/members/{run.team_lid}/restart", run.creator)
+        assert code(r) == (409, "no_free_slot")
+        last = (await get_comp(run.c, run.cid, run.alice))["changes"][-1]
+        assert last["kind"] == "member_restart"
+        assert last["data"]["error"] == "no_free_slot" and last["data"]["new_launch_id"]

@@ -145,14 +145,20 @@ async def _stop(mgr: CompositionManager, c: Composition, lch: Launch, actor: Act
     return lch.status
 
 
+_ERROR_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+
 async def _member_changed(
     mgr: CompositionManager, c: Composition, actor: Actor, action: str, old: Launch,
     new_launch_id: str | None, profile_id: str, machine: str | None,
+    error: str | None = None,
 ) -> None:
     data: dict[str, Any] = {"launch_id": old.launch_id}
     if action != "stop":
         data["new_launch_id"] = new_launch_id
         data["profile_id"] = profile_id
+    if error is not None:
+        data["error"] = error if _ERROR_RE.match(error) else "launch_failed"
     await mgr.record(c, actor, f"member_{action}", data)
     await mgr.event(c, "composition.member_changed", {
         "composition_id": c.composition_id, "session_id": c.session_id, "by": _who(actor),
@@ -201,23 +207,54 @@ async def member_stop(mgr: CompositionManager, cid: str, launch_id: str, token: 
 
 async def _relaunch(mgr: CompositionManager, c: Composition, actor: Actor, lch: Launch,
                     action: str, body: dict[str, Any]) -> dict[str, Any]:
-    """Stop ``lch`` then launch ``body`` (as the session's creator, so the
-    usual slot and owner-machine rules apply). A refused launch is reported
-    after the stop, which is not undone."""
+    """Stop ``lch``, wait (``relaunch_wait_s``) until its machine confirmed
+    the stop (so its slot is free there), then launch ``body`` (as the
+    session's creator: the usual slot and owner-machine rules apply) and wait
+    as long for the launcher's first answer.
+
+    - The old agent still stopping after the wait: 409 ``member_still_stopping``
+      (retryable); only the stop is recorded, no relaunch is sent.
+    - The new launch refused (by the broker, or by the launcher with
+      ``launch_result failed``): that error is answered and recorded with the
+      new launch id; the stop is not undone.
+    """
     from sessionweave.tools import _owner_name
 
+    profile_id = str(body["profile_id"])
     await _stop(mgr, c, lch, actor, None)
+    launches = mgr._deps.launches
+    if not await launches.wait_stopped(lch, mgr.relaunch_wait_s):
+        await _member_changed(mgr, c, actor, "stop", lch, None, lch.profile_id, lch.machine)
+        await mgr.save(c)
+        raise ToolError(ErrorCode.MEMBER_STILL_STOPPING,
+                        "the member was stopped but its machine has not confirmed it yet;"
+                        " nothing was relaunched: retry in a few seconds")
     sess = _session(mgr, c)
     try:
-        out = await mgr._deps.launches.launch(
+        out = await launches.launch(
             sess, Principal("creator"), body, broker_url=mgr.broker_url,
             owner_name=await _owner_name(mgr._deps, sess))
-    except ToolError:
-        await _member_changed(mgr, c, actor, action, lch, None, str(body["profile_id"]), None)
+    except ToolError as exc:
+        await _member_changed(mgr, c, actor, action, lch, None, profile_id, None,
+                              error=exc.code.value)
         await mgr.save(c)
         raise
-    await _member_changed(mgr, c, actor, action, lch, out["launch_id"],
-                          str(body["profile_id"]), out.get("machine"))
+    new = launches.get(out["launch_id"])
+    status = out["status"]
+    if new is not None:
+        status = await launches.wait_settled(new, mgr.relaunch_wait_s)
+    if status == "failed":
+        error = (new.error if new is not None else None) or "launch_failed"
+        await _member_changed(mgr, c, actor, action, lch, out["launch_id"], profile_id,
+                              out.get("machine"), error=error)
+        await mgr.save(c)
+        code = ErrorCode.NO_FREE_SLOT if error == "no_free_slot" else (
+            ErrorCode.LAUNCHER_OFFLINE if error == "launcher_offline"
+            else ErrorCode.LAUNCH_FAILED)
+        raise ToolError(code, f"the member was stopped but its new launch failed ({error})")
+    out = launches.status(c.session_id, out["launch_id"]) if new is not None else out
+    await _member_changed(mgr, c, actor, action, lch, out["launch_id"], profile_id,
+                          out.get("machine"))
     await mgr.save(c)
     return {"stopped": lch.launch_id, "launch": out}
 

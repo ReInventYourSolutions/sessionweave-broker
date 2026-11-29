@@ -37,7 +37,9 @@ See the guide's new §18.
   condition is the operator's only), pause/resume (only the operator's pause stops the
   clock). Questions (3 pending, 20 per hour) and alerts (10 per hour) live in broker RAM
   only. The coordinator's orders, member actions, updates, pauses and resumes share one
-  rate limit. 11 more MCP tools (66 in all).
+  rate limit. A member restart/replace waits until the machine confirmed the old
+  agent's stop (`SW_COMPOSITION_RELAUNCH_WAIT_S`; 409 `member_still_stopping`) and
+  reports a refused new launch as an error. 11 more MCP tools (66 in all).
 - **Account events** `composition.*` with whitelisted metadata only.
 - **Launchers**: hello `features` (`composition`), the `launcher_key` selector for
   `agents_launch` (survives reconnects; discovery items carry `launcher_key`),
@@ -55,10 +57,12 @@ See the guide's new §18.
   `\uXXXX` escapes), so non-ASCII purposes fit up to 16 KiB as documented.
 - New error codes: `composition_not_found`, `compositions_unavailable`,
   `composition_ended`, `report_not_delivered`, `report_missing`, `report_changed`,
-  `question_not_found`, `composition_limit`. New settings:
+  `question_not_found`, `composition_limit`, `member_still_stopping`, `launch_failed`.
+  New settings:
   `SW_COMPOSITION_MAX_ACTIVE`, `SW_COMPOSITION_RETENTION_DAYS`,
   `SW_COMPOSITION_MIN_TIME_LIMIT_S`, `SW_COMPOSITION_MIN_GRACE_S`,
-  `SW_COMPOSITION_MIN_QUESTION_S`, `SW_COMPOSITION_MAX_EXTENSIONS`.
+  `SW_COMPOSITION_MIN_QUESTION_S`, `SW_COMPOSITION_MAX_EXTENSIONS`,
+  `SW_COMPOSITION_RELAUNCH_WAIT_S`.
 - Skill 0.27.0: "If you are a composition's coordinator". SDK range widened to
   `sessionweave-sdk>=0.13.0,<0.16`.
 

@@ -171,6 +171,7 @@ class CompositionManager:
         self._dialogues: dict[str, Dialogue] = {}
         self.min_question_s = settings.min_question_s
         self.max_extensions = settings.max_extensions
+        self.relaunch_wait_s: float = settings.relaunch_wait_s
         # The per-session order budget (shared with the supervisor notes).
         self.order_limiter = NoteRateLimiter(per_minute=30, per_hour=200)
         # The configured public URL (SW_PUBLIC_BASE_URL) for launch orders.
