@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -51,6 +52,17 @@ COORDINATOR_REMOVED_HALT_MESSAGE = "removed by the coordinator"
 LAUNCH_METADATA_KEYS = frozenset(
     {"launch_id", "launcher_id", "launcher_machine", "profile_id", "launched_by"}
 )
+
+
+_COMPOSITION_ID_RE = re.compile(r"^cmp_[0-9a-f]{16}$")
+
+
+def composition_id_of(purpose: dict[str, Any] | None) -> str | None:
+    """The composition id a composed session's purpose carries, else None."""
+    if not isinstance(purpose, dict) or purpose.get("kind") != "composition":
+        return None
+    cid = purpose.get("composition_id")
+    return cid if isinstance(cid, str) and _COMPOSITION_ID_RE.match(cid) else None
 
 
 class LaunchHooks(Protocol):
@@ -141,6 +153,7 @@ class Session:
         "_subscribers",
         "_wait_in_flight",
         "auth",
+        "composition_id",
         "config",
         "coordinator_id",
         "launch_hooks",
@@ -195,6 +208,10 @@ class Session:
         self._connections = connections
         self._metrics = metrics
         self.purpose: dict[str, Any] | None = purpose
+        # The composition this session was composed for (its purpose's
+        # composition_id when the purpose kind is "composition"), fixed at
+        # creation: a composed session launches only on the owner's machines.
+        self.composition_id: str | None = composition_id_of(purpose)
         # The one participant allowed to discover and launch agents (or None).
         self.coordinator_id: str | None = None
         self._coordinator_dirty = False

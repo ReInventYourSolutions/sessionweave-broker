@@ -430,6 +430,7 @@ components:
       description: A profile a launcher can start (never its workdir or start prompt).
       properties:
         launcher_id: { type: string, example: lnc_0123456789abcdef }
+        launcher_key: { type: string, nullable: true, description: "The machine's stable key (null for a keyless v1 launcher); agents_launch accepts it with profile_id" }
         machine: { type: string, description: "Chosen by the launcher's owner: not proof of whose machine it is (see owner / own)" }
         owner: { type: string, nullable: true, description: "The launcher owner's account name (null in open mode)" }
         own: { type: boolean, description: "True when the launcher belongs to the session owner's account (always true in open mode). Discovery lists own launchers first; prefer them — a foreign launcher receives the task and its agent reads the session." }
@@ -450,9 +451,10 @@ components:
     LaunchRequest:
       type: object
       required: [task]
-      description: Give `launcher_id` + `profile_id`, or `domain` + `role` (the broker picks the first online launcher with a free slot).
+      description: Give exactly one of `launcher_id` + `profile_id`, `launcher_key` + `profile_id` (the session owner's machines; survives launcher reconnects) or `domain` + `role` (the broker picks the first online launcher with a free slot). In a composed session only the owner's machines can be used (another account's launcher is refused `profile_not_found`).
       properties:
         launcher_id: { type: string }
+        launcher_key: { type: string, pattern: '^lk_[0-9a-f]{32}$' }
         profile_id: { type: string }
         domain: { type: string }
         role: { type: string }
@@ -565,6 +567,7 @@ components:
         runtime: { type: string, nullable: true }
         model: { type: string, nullable: true }
         max_instances: { type: integer, nullable: true }
+        coordinator_capable: { type: boolean, description: "The profile can coordinate a session (be a composition's coordinator)" }
         running: { type: integer }
         status: { type: string, enum: [idle, in_session, offline, not_deployed] }
         approval_policy: { type: string, enum: [auto, listed, always], nullable: true }
@@ -585,6 +588,7 @@ components:
         run_as: { type: boolean }
         platform: { type: string, description: "The launcher's platform (empty when it reported none)" }
         capabilities: { type: array, items: { type: string, enum: [definitions, browse, processes] } }
+        features: { type: array, items: { type: string, enum: [composition] }, description: "Launcher features (hello `features`) while it is connected; [] offline. `composition`: it can host a composition's coordinator" }
         prereqs: { type: array, items: { $ref: '#/components/schemas/Prereq' } }
         last_seen: { type: integer, format: int64, nullable: true, description: Unix epoch milliseconds }
         agents: { type: array, items: { $ref: '#/components/schemas/MachineAgent' } }
@@ -1487,7 +1491,8 @@ paths:
         `local`, `/` in `root`, null in `config`), `"capabilities"`
         (`definitions`, `browse`, `processes`; unknown names dropped; ignored
         in `config` mode and on an open-mode broker without a persistence DB),
-        `"sandbox"` (`bwrap`, or `none`/null), `"run_as"` (root mode only), `"platform"` and `"prereqs"`
+        `"sandbox"` (`bwrap`, or `none`/null), `"run_as"` (root mode only), `"platform"`,
+        `"features"` (`composition`; unknown names dropped; kept in every mode) and `"prereqs"`
         (at most 32 `{name, state: ok|installed|missing|wrong_version|not_logged_in,
         version, required, needed_by, command, path}`) and `"key_secret"`. The first
         registration of a launcher key (per owner) gets a secret in
@@ -1541,7 +1546,9 @@ paths:
         launching coordinator, else the session's coordinator, or null;
         `session_owner`: the session owner's account name, null in open mode,
         for the launcher's own visibility check; `broker_url` only when `SW_PUBLIC_BASE_URL` is configured — never from
-        request headers; otherwise the launcher uses the URL it connected to)
+        request headers; otherwise the launcher uses the URL it connected to;
+        a composition's coordinator launch adds `"coordinator": true` and
+        `"composition_id"` — only to a launcher with the `composition` feature)
         and `{"type":"stop","launch_id","reason"}` with reason `removed`, `left`,
         `evicted`, `session_ended`, `session_cold`, `join_timeout`,
         `launcher_lost` or `unknown_launch`. `welcome` carries `resume_secret` (only its hash is

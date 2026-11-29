@@ -545,3 +545,26 @@ def test_prereq_path_kept_and_validated() -> None:
     for bad in ("/x\x00y", "/x\ny", "/" + "x" * 300, 3):
         with pytest.raises(HelloError, match="path"):
             parse_hello_v2({**V2, "prereqs": [{**p, "path": bad}]}, deploy_allowed=True)
+
+
+def test_hello_features_kept_in_config_mode_and_unknown_dropped() -> None:
+    from sessionweave.launchers import KNOWN_FEATURES
+
+    assert frozenset({"composition"}) == KNOWN_FEATURES
+    v2 = parse_hello_v2({"type": "hello", "machine": "m", "protocol": 2, "launcher_key": KEY,
+                         "mode": "config", "features": ["composition", "teleport"]},
+                        deploy_allowed=False)
+    assert v2.features == frozenset({"composition"}) and v2.capabilities == frozenset()
+
+
+def test_hello_without_features_is_empty() -> None:
+    assert parse_hello_v2({"type": "hello", "machine": "m"}, deploy_allowed=True).features == (
+        frozenset())
+    assert parse_hello_v2({**V2}, deploy_allowed=True).features == frozenset()
+
+
+@pytest.mark.parametrize("bad", [{"features": "composition"}, {"features": ["x"] * 33},
+                                 {"features": [1]}, {"features": ["x" * 65]}])
+def test_hello_features_rejects(bad: dict[str, Any]) -> None:
+    with pytest.raises(HelloError):
+        parse_hello_v2({"type": "hello", "machine": "m", **V2, **bad}, deploy_allowed=True)

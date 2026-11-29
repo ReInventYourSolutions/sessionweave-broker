@@ -22,7 +22,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from sessionweave.access import Principal, hash_token, is_coordinator
 from sessionweave.errors import ErrorCode, ToolError
@@ -101,6 +101,15 @@ class Launch:
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     # Armed while a joined agent's launcher is disconnected.
     lost_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    # The order's task (RAM only, dropped with the record; never logged), so a
+    # composition can restart the member with it.
+    task: str = field(default="", repr=False)
+    # The launcher's stable key (v2), None for a v1 launcher.
+    launcher_key: str | None = None
+    # A composition's coordinator launch: joining makes the agent the session's
+    # coordinator (when there is none yet).
+    as_coordinator: bool = False
+    composition_id: str | None = None
 
     def public(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -133,28 +142,47 @@ class Launch:
         }
 
 
+_SELECTOR_KEYS = ("launcher_id", "launcher_key", "profile_id", "domain", "role")
+_SELECTOR_MESSAGE = (
+    "give exactly one of: launcher_id and profile_id, launcher_key and profile_id, "
+    "or domain and role"
+)
+
+
 def _parse_body(body: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    """The task and the selector: ``launcher_id`` + ``profile_id``,
+    ``launcher_key`` + ``profile_id`` or ``domain`` + ``role`` (exactly one)."""
     task = body.get("task")
     if not isinstance(task, str) or not task.strip():
         raise ToolError(ErrorCode.INVALID_REQUEST, "task must be a non-empty string")
     if len(task.encode("utf-8", "surrogatepass")) > TASK_MAX_BYTES:
         raise ToolError(ErrorCode.INVALID_REQUEST, "task must be at most 16 KiB")
     sel: dict[str, str] = {}
-    for key in ("launcher_id", "profile_id", "domain", "role"):
+    for key in _SELECTOR_KEYS:
         v = body.get(key)
         if v is None or v == "":
             continue
         if not isinstance(v, str) or len(v) > 200:
             raise ToolError(ErrorCode.INVALID_REQUEST, f"{key} must be a string")
         sel[key] = v
-    explicit = "launcher_id" in sel and "profile_id" in sel
-    by_role = "domain" in sel and "role" in sel
-    if explicit == by_role:
-        raise ToolError(
-            ErrorCode.INVALID_REQUEST,
-            "give either launcher_id and profile_id, or domain and role",
-        )
+    named = [k for k in ("launcher_id", "launcher_key") if k in sel]
+    by_role = "domain" in sel or "role" in sel
+    if by_role:
+        ok = "domain" in sel and "role" in sel and not named and "profile_id" not in sel
+    else:
+        ok = len(named) == 1 and "profile_id" in sel
+    if not ok:
+        raise ToolError(ErrorCode.INVALID_REQUEST, _SELECTOR_MESSAGE)
     return task, sel
+
+
+class LaunchObserver(Protocol):
+    """Told when a launch joins and when it reaches a final status (failed or
+    stopped). Called synchronously; must not raise (failures are logged)."""
+
+    def on_launch_joined(self, lch: Launch, participant_id: str) -> None: ...
+
+    def on_launch_final(self, lch: Launch) -> None: ...
 
 
 class LaunchManager:
@@ -167,6 +195,8 @@ class LaunchManager:
         self._tasks: set[asyncio.Task[None]] = set()
         self.join_timeout_s = join_timeout_from_env()
         self.reconnect_grace_s = reconnect_grace_from_env()
+        # Told of joins and final statuses (the composition manager).
+        self.observer: LaunchObserver | None = None
 
     # --- queries ---
 
@@ -178,6 +208,10 @@ class LaunchManager:
             1 for lch in self._launches.values()
             if lch.session_id == session_id and lch.status in _ACTIVE
         )
+
+    def launches_for(self, session_id: str) -> list[Launch]:
+        """Every launch record of the session still kept (oldest first)."""
+        return [lch for lch in self._launches.values() if lch.session_id == session_id]
 
     def status(self, session_id: str, launch_id: str) -> dict[str, Any]:
         lch = self._launches.get(launch_id)
@@ -195,9 +229,13 @@ class LaunchManager:
         *,
         broker_url: str | None,
         owner_name: str | None,
+        coordinator_of: str | None = None,
     ) -> dict[str, Any]:
         """Reserve a slot, mint the credential and send the order (the caller
-        has checked the coordinator right)."""
+        has checked the coordinator right). ``coordinator_of``: the launch of a
+        composition's coordinator (the order says so; joining makes the agent
+        the session's coordinator). In a composed session only the owner's
+        machines are candidates."""
         task, sel = _parse_body(body)
         self._prune()
         sid = sess.session_id
@@ -217,6 +255,8 @@ class LaunchManager:
             sess, owner_name,
             launcher_id=sel.get("launcher_id"), profile_id=sel.get("profile_id"),
             domain=sel.get("domain"), role=sel.get("role"),
+            launcher_key=sel.get("launcher_key"),
+            owner_only=sess.composition_id is not None,
         )
         lnc.running[prof["id"]] = lnc.running.get(prof["id"], 0) + 1
         launch_id = "lch_" + secrets.token_hex(8)
@@ -234,6 +274,8 @@ class LaunchManager:
             resume_hash=lnc.resume_hash,
             launched_by=principal.participant_id if is_coordinator(sess, principal) else None,
             accounts=accounts, token_id=issued.token_id,
+            task=task, launcher_key=lnc.v2.launcher_key,
+            as_coordinator=coordinator_of is not None, composition_id=coordinator_of,
             **self._launchers.owner_fields(lnc.owner_account_id, lnc.owner_name, sess),
         )
         self._launches[launch_id] = lch
@@ -260,6 +302,9 @@ class LaunchManager:
         # Without it the launcher uses the URL it connected to.
         if broker_url:
             order["broker_url"] = broker_url
+        if coordinator_of is not None:
+            order["coordinator"] = True
+            order["composition_id"] = coordinator_of
         try:
             await lnc.conn.send_json(order)
         except asyncio.CancelledError:
@@ -308,6 +353,24 @@ class LaunchManager:
             lch.lost_timer = asyncio.get_running_loop().call_later(
                 self.reconnect_grace_s, self._on_lost, lch.launch_id
             )
+        if self.observer is not None:
+            try:
+                self.observer.on_launch_joined(lch, participant_id)
+            except Exception:
+                log.exception("launch observer failed for %s", lch.launch_id)
+
+    def stop(self, session_id: str, launch_id: str, reason: str) -> Launch:
+        """Stop a launch of ``session_id`` not yet joined: it fails with
+        ``reason`` and its launcher gets a ``stop`` frame. A joined launch is
+        left to the caller (``Session.remove_participant`` stops it); a final
+        one is returned unchanged. Raises LAUNCH_NOT_FOUND."""
+        lch = self._launches.get(launch_id)
+        if lch is None or lch.session_id != session_id:
+            raise ToolError(ErrorCode.LAUNCH_NOT_FOUND, "no such launch in this session")
+        if lch.status in ("pending", "started") and not lch.joining:
+            self._fail(lch, reason)
+            self._send_stop(lch, reason)
+        return lch
 
     @staticmethod
     def join_metadata(lch: Launch) -> dict[str, Any]:
@@ -525,6 +588,11 @@ class LaunchManager:
             self._drop_credential(lch, sess)
         else:
             lch.token_id = None  # the session left RAM; its credentials went with it
+        if self.observer is not None:
+            try:
+                self.observer.on_launch_final(lch)
+            except Exception:
+                log.exception("launch observer failed for %s", lch.launch_id)
 
     def _release_slot(self, lch: Launch) -> None:
         if not lch.slot_held:

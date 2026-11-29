@@ -1210,7 +1210,12 @@ def _build_fastmcp(
             "Launcher of the profile to start (from agents_discover); use with profile_id."
         )] = None,
         profile_id: Annotated[str | None, Field(description=
-            "Profile to start on launcher_id."
+            "Profile to start on launcher_id or launcher_key."
+        )] = None,
+        launcher_key: Annotated[str | None, Field(description=
+            "Instead of launcher_id: the machine's stable launcher_key (lk_ and 32 hex "
+            "characters, from agents_discover or a composition brief), among the session "
+            "owner's machines; survives launcher reconnects. Use with profile_id."
         )] = None,
         domain: Annotated[str | None, Field(description=
             "Instead of launcher_id + profile_id: the domain, with role, letting the "
@@ -1230,7 +1235,9 @@ def _build_fastmcp(
 
     Only the session's coordinator (or the creator/admin) may call this;
     anyone else gets permission_denied and should ask the coordinator. Give
-    launcher_id + profile_id, or domain + role. Returns {"launch_id",
+    launcher_id + profile_id, launcher_key + profile_id (the session owner's
+    machines), or domain + role. In a composed session only the owner's
+    machines can be used. Returns {"launch_id",
     "status": "pending"}; the agent then joins by itself and you see a normal
     participant.joined. When the task is done the agent sends its result
     with session_send to the coordinator that launched it (else the
@@ -1243,7 +1250,7 @@ def _build_fastmcp(
     when done.
     """
         body = {"task": task, "launcher_id": launcher_id, "profile_id": profile_id,
-                "domain": domain, "role": role}
+                "launcher_key": launcher_key, "domain": domain, "role": role}
         return await agents_launch(
             deps, session_id, _creator_cred(participant_token, ctx), body,
             # Only the configured public URL, never one derived from headers.

@@ -1887,7 +1887,8 @@ Credential: `participant_token`: the session coordinator's participant token, or
 | `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
 | `task` | string | yes | What the new agent should do (at most 16 KiB); added to the profile's start prompt. |
 | `launcher_id` | string | no | Launcher of the profile to start (from agents_discover); use with profile_id. |
-| `profile_id` | string | no | Profile to start on launcher_id. |
+| `profile_id` | string | no | Profile to start on launcher_id or launcher_key. |
+| `launcher_key` | string | no | Instead of launcher_id: the machine's stable launcher_key (lk_ and 32 hex characters, from agents_discover or a composition brief), among the session owner's machines; survives launcher reconnects. Use with profile_id. |
 | `domain` | string | no | Instead of launcher_id + profile_id: the domain, with role, letting the broker pick the first online launcher with a free slot. |
 | `role` | string | no | The profile role to start, with domain. |
 | `participant_token` | string | no | The coordinator's participant token, or the creator token / owning account's token / admin token acting for the session. May be omitted when it arrives as the MCP Authorization: Bearer header. |
@@ -1896,7 +1897,9 @@ Start an agent profile in this session through its launcher.
 
 Only the session's coordinator (or the creator/admin) may call this;
 anyone else gets permission_denied and should ask the coordinator. Give
-launcher_id + profile_id, or domain + role. Returns {"launch_id",
+launcher_id + profile_id, launcher_key + profile_id (the session owner's
+machines), or domain + role. In a composed session only the owner's
+machines can be used. Returns {"launch_id",
 "status": "pending"}; the agent then joins by itself and you see a normal
 participant.joined. When the task is done the agent sends its result
 with session_send to the coordinator that launched it (else the

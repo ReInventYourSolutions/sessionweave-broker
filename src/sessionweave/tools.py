@@ -529,7 +529,10 @@ async def session_join(
             # coordinator, if none is set (an existing one is never replaced).
             # Supervisor tokens cannot join, and the firehose / supervisor notes /
             # Cockpit monitoring never join, so observers never become coordinator.
-            as_coordinator=principal.role in ("creator", "admin"),
+            # A composition's coordinator launch too (same rule: never a
+            # replacement for an existing coordinator).
+            as_coordinator=principal.role in ("creator", "admin")
+            or (launch is not None and launch.as_coordinator),
         )
     except BaseException:
         if launch is not None:
@@ -1092,10 +1095,13 @@ async def agents_discover(
     """
     sess, _principal = await _coordinator_session(deps, sid, token, source_ip)
     owner_name = await _owner_name(deps, sess)
+    # A composed session launches only on the owner's machines.
+    owner_only = sess.composition_id is not None
     if domain is None:
-        return {"domains": deps.launchers.domains_for(sess, owner_name=owner_name)}
+        return {"domains": deps.launchers.domains_for(
+            sess, owner_name=owner_name, owner_only=owner_only)}
     return {
         "agents": deps.launchers.profiles_for(
-            sess, domain, role, capability, owner_name=owner_name
+            sess, domain, role, capability, owner_name=owner_name, owner_only=owner_only
         )
     }

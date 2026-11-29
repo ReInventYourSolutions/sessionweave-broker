@@ -1103,3 +1103,49 @@ async def test_ownerless_session_sees_only_profiles_open_to_everyone(
             # no own launcher: a domain + role launch auto-picks nothing
             r = await _launch(c, sid, s.coord_token, domain="backend", role="analyst")
             assert r.status_code == 404, r.text
+
+
+V2_KEY = "lk_" + "5a" * 16
+
+
+async def test_launch_by_launcher_key_survives_reconnect() -> None:
+    async with relay_subprocess() as base, httpx.AsyncClient(base_url=base) as c:
+        s = await _setup(c)
+        v2: dict[str, Any] = {"protocol": 2, "launcher_key": V2_KEY, "features": ["composition"]}
+        async with launcher(base, [_prof()], **v2) as fl1:
+            secret = fl1.welcome["key_secret"]
+            r = await _launch(c, s.sid, s.coord_token, launcher_key=V2_KEY, profile_id="p1")
+            assert r.status_code == 202, r.text
+            assert r.json()["launcher_id"] == fl1.launcher_id
+            assert (await fl1.expect("launch"))["profile_id"] == "p1"
+        async with launcher(base, [_prof()], key_secret=secret, **v2) as fl2:
+            assert fl2.launcher_id != fl1.launcher_id
+            r = await _launch(c, s.sid, s.coord_token, launcher_key=V2_KEY, profile_id="p1")
+            assert r.status_code == 202, r.text
+            order = await fl2.expect("launch")
+            assert order["profile_id"] == "p1" and r.json()["launcher_id"] == fl2.launcher_id
+            assert "coordinator" not in order and "composition_id" not in order
+            # both selectors at once, or a key without a profile: 400
+            for bad in ({"launcher_key": V2_KEY},
+                        {"launcher_key": V2_KEY, "launcher_id": fl2.launcher_id,
+                         "profile_id": "p1"}):
+                r = await _launch(c, s.sid, s.coord_token, **bad)
+                assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_request")
+            # an unknown key: profile_not_found, the key is not echoed
+            other = "lk_" + "0" * 32
+            r = await _launch(c, s.sid, s.coord_token, launcher_key=other, profile_id="p1")
+            assert (r.status_code, r.json()["error"]["code"]) == (404, "profile_not_found")
+            assert other not in r.text
+
+
+async def test_machine_listing_shows_features_and_coordinator_capable() -> None:
+    async with relay_subprocess() as base, httpx.AsyncClient(base_url=base) as c:
+        profiles = [_prof("coord", coordinator_capable=True), _prof("obs")]
+        async with launcher(base, profiles, protocol=2, launcher_key=V2_KEY,
+                            features=["composition", "teleport"]):
+            r = await c.get("/v1/launchers")
+            assert r.status_code == 200, r.text
+            (m,) = r.json()["launchers"]
+            assert m["features"] == ["composition"]
+            assert {a["profile_id"]: a["coordinator_capable"] for a in m["agents"]} == {
+                "coord": True, "obs": False}
