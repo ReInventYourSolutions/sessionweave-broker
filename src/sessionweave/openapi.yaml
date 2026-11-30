@@ -10,7 +10,7 @@ info:
     This document describes the **REST surface** at `/v1/...` plus the
     WebSocket events stream. The relay also exposes an MCP catalogue
     at `/mcp` that mirrors every endpoint here as a tool — see the
-    repo README for the MCP-side contract.
+    broker guide (docs/guide/README.md, §17) for the MCP-side contract.
 
     **Auth:** every credential is a 256-bit secret sent as
     `Authorization: Bearer <token>` (or `?token=…` on a WebSocket upgrade).
@@ -1118,8 +1118,8 @@ paths:
                       apply. ``scoped-tokens-v1`` means join tokens
                       (15 minutes, multi-use), a secret per-participant
                       token distinct from ``participant_id``, and
-                      creator / supervisor / admin tokens (see Threat
-                      Model in README).
+                      creator / supervisor / admin tokens (see the threat
+                      model in docs/security.md).
                     enum: [scoped-tokens-v1]
                   relay_epoch:
                     type: integer
