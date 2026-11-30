@@ -4,9 +4,9 @@ Standard release: bump `version` in `pyproject.toml`, tag `vX.Y.Z`, push — `re
 runs the checks, then publishes `sessionweave-broker` to PyPI (trusted publishing,
 environment `pypi`), pushes `ghcr.io/reinventyoursolutions/sessionweave-broker:vX.Y.Z` and
 `:latest`, and creates the GitHub Release with the wheel and sdist. When the release
-changes the wire protocol, also run the cross-module e2e
-(`ReInventYourSolutions/sessionweave-e2e`, `repository_dispatch` event `module-release`,
-which the release workflow sends when the `E2E_DISPATCH_TOKEN` secret is set).
+changes the wire protocol, also run the cross-module e2e by hand
+(`ReInventYourSolutions/sessionweave-e2e`, workflow `distributed-e2e`, input `broker_ref`):
+releases no longer start it, to save Actions minutes.
 
 ## Python SDK dependency
 
