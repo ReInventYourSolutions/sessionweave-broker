@@ -23,7 +23,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
-from sessionweave import __version__, accounts_api, machines_api
+from sessionweave import __version__, accounts_api, compositions_api, machines_api
+from sessionweave import composition_actions as actions
 from sessionweave.access import AuthFailureLimiter, admin_matches
 from sessionweave.account_events import (
     EventLog,
@@ -34,6 +35,9 @@ from sessionweave.account_events import (
 from sessionweave.accounts import TOKEN_PREFIX as ACCOUNT_TOKEN_PREFIX
 from sessionweave.accounts import AccountStore, session_creation_mode
 from sessionweave.brief import BriefUpgrades
+from sessionweave.composer import PRUNE_INTERVAL_MS as COMPOSITION_PRUNE_INTERVAL_MS
+from sessionweave.compositions import CompositionStore
+from sessionweave.compositions_api import routes as compositions_routes
 from sessionweave.config import load_deployment_defaults
 from sessionweave.connections import ConnectionManager
 from sessionweave.cors import CORSConfig
@@ -383,6 +387,27 @@ PurposeArg = Annotated[dict[str, Any] | None, Field(
                 "echoed to everyone who joins. Recognised keys: kind, "
                 "your_role, your_capabilities, available_roles, instructions, "
                 "delivery_mode. 16 KiB cap.")]
+
+
+CompositionIdArg = Annotated[str, Field(
+    description="The composition_id (cmp_ followed by 16 hex characters).")]
+CompositionTokenArg = Annotated[str | None, Field(
+    description="The composition's creator_token (returned once by composition_start), "
+                "the owning account's token, the relay admin token, or (to read only) "
+                "the coordinator's participant_token. May be omitted when it arrives as "
+                "the MCP Authorization: Bearer header, and on an open-mode broker to "
+                "read. Keep it secret.")]
+OperatorTokenArg = Annotated[str | None, Field(
+    description="The operator's credential: the composition's creator_token, the owning "
+                "account's token or the relay admin token. Omit when acting as the "
+                "coordinator (participant_token). Keep it secret.")]
+MemberLaunchArg = Annotated[str, Field(
+    description="The team member: its launch_id (from composition_get team) or its "
+                "participant_id.")]
+CoordinatorTokenArg = Annotated[str | None, Field(
+    description="The coordinator's participant_token (the composition's coordinator "
+                "only). May be omitted when it arrives as the MCP Authorization: Bearer "
+                "header (as for a launched coordinator). Keep it secret.")]
 
 
 def _note_rate_limiter() -> NoteRateLimiter:
@@ -1210,7 +1235,12 @@ def _build_fastmcp(
             "Launcher of the profile to start (from agents_discover); use with profile_id."
         )] = None,
         profile_id: Annotated[str | None, Field(description=
-            "Profile to start on launcher_id."
+            "Profile to start on launcher_id or launcher_key."
+        )] = None,
+        launcher_key: Annotated[str | None, Field(description=
+            "Instead of launcher_id: the machine's stable launcher_key (lk_ and 32 hex "
+            "characters, from agents_discover or a composition brief), among the session "
+            "owner's machines; survives launcher reconnects. Use with profile_id."
         )] = None,
         domain: Annotated[str | None, Field(description=
             "Instead of launcher_id + profile_id: the domain, with role, letting the "
@@ -1230,7 +1260,9 @@ def _build_fastmcp(
 
     Only the session's coordinator (or the creator/admin) may call this;
     anyone else gets permission_denied and should ask the coordinator. Give
-    launcher_id + profile_id, or domain + role. Returns {"launch_id",
+    launcher_id + profile_id, launcher_key + profile_id (the session owner's
+    machines), or domain + role. In a composed session only the owner's
+    machines can be used. Returns {"launch_id",
     "status": "pending"}; the agent then joins by itself and you see a normal
     participant.joined. When the task is done the agent sends its result
     with session_send to the coordinator that launched it (else the
@@ -1243,7 +1275,7 @@ def _build_fastmcp(
     when done.
     """
         body = {"task": task, "launcher_id": launcher_id, "profile_id": profile_id,
-                "domain": domain, "role": role}
+                "launcher_key": launcher_key, "domain": domain, "role": role}
         return await agents_launch(
             deps, session_id, _creator_cred(participant_token, ctx), body,
             # Only the configured public URL, never one derived from headers.
@@ -1983,6 +2015,491 @@ def _build_fastmcp(
         params = _query_params(cursor=cursor, limit=limit, q=query)
         return await machines_api.processes(deps, owner, key, params, client=_client_ip(ctx))
 
+    # ---------- compositions (composed sessions) ----------
+    #
+    # The same CompositionManager methods as /v1/compositions... (REST).
+
+    @_tool("composition_start")
+    async def composition_start_tool(
+        definition: Annotated[dict[str, Any], Field(description=
+            'The session definition: {"title", "coordinator": {"launcher_key", '
+            '"profile_id"}, "team": [{"launcher_key", "profile_id"}], "goal", "expected", '
+            '"end": {"mode": "ends_by_itself"|"stays_active", "time_limit_s": null|60..86400, '
+            '"grace_s": 30..3600}, "session_config"?}. Agents are on your own machines '
+            "(see machines_list); at most 64 KiB."
+        )],
+        account_token: Annotated[str | None, Field(description=
+            "Account API token authorising the session (as session_create). Used only when "
+            "the MCP HTTP request carries no Authorization: Bearer header. Required in "
+            "account mode; omit on open relays."
+        )] = None,
+        owner_account_id: Annotated[str | None, Field(description=
+            "With the relay admin token (as Bearer) only: the account that owns the session."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Start a composed session: the broker creates it and launches only the coordinator.
+
+    The coordinator gets a brief (goal, expected result, the team with the exact
+    agents_launch call for each member, the end rule) and launches the team
+    itself. Every agent must be on the owner's machines, online and with a free
+    slot; the coordinator coordinator-capable on a launcher with the composition
+    feature. Refusals create nothing. Returns composition_id, session_id, state
+    (starting), coordinator_launch_id, creator_token (returned once: keep it, it
+    reads, closes and fetches the report), supervisor_token, supervisor_token_id,
+    owner_account_id, expires_at. Same as REST POST /v1/compositions. Errors:
+    invalid_request, payload_too_large, profile_not_found, no_free_slot (names
+    the busy agents), launcher_offline, launcher_capability_missing,
+    composition_limit, compositions_unavailable, account_token_required.
+    """
+        return await deps.compositions.start(
+            {"definition": definition, "owner_account_id": owner_account_id},
+            bearer=_bearer_of(ctx) or account_token or None,
+            origin=current_origin(_client_ip(ctx)),
+            public_base_url=_public_base_url(ctx),
+            broker_url=os.environ.get("SW_PUBLIC_BASE_URL", "").rstrip("/") or None,
+        )
+
+    @_tool("composition_get")
+    async def composition_get_tool(
+        composition_id: CompositionIdArg,
+        token: CompositionTokenArg = None,
+        wait: Annotated[float, Field(description=
+            "With since: wait up to this many seconds (0..30) for a newer version."
+        )] = 0,
+        since: Annotated[int | None, Field(description=
+            "A version you already have: return when the composition changes past it."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read a composition: state, definition, brief, coordinator, team, report metadata.
+
+    Also questions and alerts (operator and coordinator only, while live) and
+    the last 100 changes. state is starting, running, report_delivered or
+    ended (with ended_reason). Same as REST GET /v1/compositions/{cid}.
+    Errors: composition_not_found (unknown, or a credential that does not
+    reach it), invalid_request, rate_limited, compositions_unavailable.
+    """
+        return await deps.compositions.get(
+            composition_id, token or _bearer_of(ctx), current_origin(_client_ip(ctx)),
+            wait=wait, since=since,
+        )
+
+    @_tool("composition_list")
+    async def composition_list_tool(
+        state: Annotated[Literal["live", "ended", "all"], Field(description=
+            "live (default), ended or all."
+        )] = "live",
+        account_token: MachinesTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List compositions, newest first: your account's, or every one of an open broker.
+
+    With an account token: your account's compositions. On an open-mode
+    broker without a token: every composition (in account mode, no token is
+    permission_denied). Returns {"compositions": [...]}. Same as REST GET
+    /v1/me/compositions (or /v1/compositions).
+    """
+        token = account_token
+        if not token:
+            bearer = _bearer_of(ctx)
+            if bearer and bearer.startswith(ACCOUNT_TOKEN_PREFIX):
+                token = bearer
+        if token:
+            owner = await machines_api.account_owner(
+                deps, token, current_origin(_client_ip(ctx)))
+            deps.compositions._require_store()
+            return await deps.compositions.list(owner, state)
+        if deps.session_creation == "account":
+            deps.compositions._require_store()
+            raise ToolError(
+                ErrorCode.PERMISSION_DENIED,
+                "this broker is in account mode: pass account_token (one of your account's "
+                "tokens) or send it as the Authorization: Bearer header",
+            )
+        return await deps.compositions.list(OPEN_OWNER, state, role="open")
+
+    @_tool("composition_report_deliver")
+    async def composition_report_deliver_tool(
+        composition_id: CompositionIdArg,
+        session_id: SessionIdArg,
+        partial: Annotated[bool, Field(description=
+            "true for an incomplete report (e.g. at the time limit)."
+        )] = False,
+        participant_token: CoordinatorTokenArg = None,
+        finish: Annotated[bool, Field(description=
+            "true to end the composition now (completed) in either end mode, e.g. an "
+            "early end with a partial report."
+        )] = False,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Deliver your report as the composition's coordinator.
+
+    First write the report as Markdown (at most 1 MiB) to the report file your
+    launcher named; the broker records its size and sha256 (never the text).
+    An ends-by-itself composition then ends and every launched agent stops; a
+    stays-active one keeps running (deliver again later for a new revision).
+    finish=true ends it in either mode. During an operator's close with a
+    grace period the delivery ends it (closed).
+    Returns {"state", "report"}. Same as REST POST /v1/compositions/{cid}/report.
+    Errors: permission_denied (not the coordinator), composition_ended,
+    report_missing (no file, too large, unsafe), launcher_offline.
+    """
+        return await deps.compositions.deliver_report(
+            composition_id, session_id, participant_token or _bearer_of(ctx),
+            partial=partial, origin=current_origin(_client_ip(ctx)), finish=finish,
+        )
+
+    @_tool("composition_report_get")
+    async def composition_report_get_tool(
+        composition_id: CompositionIdArg,
+        token: Annotated[str | None, Field(description=
+            "The composition's creator_token, the owning account's token or the relay "
+            "admin token. May be omitted when it arrives as the MCP Authorization: Bearer "
+            "header. Keep it secret."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Fetch the last delivered report, relayed from the coordinator's machine.
+
+    The broker never stores the text: it reads it from the machine and checks
+    it against the recorded sha256. Returns text, seq, partial, declared, size
+    and sha256. Same as REST GET /v1/compositions/{cid}/report. Errors:
+    report_not_delivered, report_changed, launcher_offline (the machine is
+    not connected), permission_denied, composition_not_found.
+    """
+        body = await deps.compositions.read_report(
+            composition_id, token or _bearer_of(ctx), current_origin(_client_ip(ctx)))
+        return body.answer()
+
+    @_tool("composition_close")
+    async def composition_close_tool(
+        composition_id: CompositionIdArg,
+        token: Annotated[str | None, Field(description=
+            "The composition's creator_token, the owning account's token or the relay "
+            "admin token. May be omitted when it arrives as the MCP Authorization: Bearer "
+            "header. Keep it secret."
+        )] = None,
+        grace_s: Annotated[int | None, Field(description=
+            "Optional 30..3600 s: ask the coordinator for a partial report "
+            "(composition.closing) and end on its delivery or after the grace period."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Close a composition: its session ends and every launched agent stops.
+
+    The coordinator's report file, if any, is recorded as an undeclared
+    partial report. Idempotent: an ended composition is returned unchanged.
+    Returns the composition. Same as REST POST /v1/compositions/{cid}/close.
+    """
+        return await deps.compositions.close(
+            composition_id, token or _bearer_of(ctx), current_origin(_client_ip(ctx)),
+            grace_s=grace_s)
+
+    @_tool("definition_template")
+    async def definition_template_tool(
+        name: Annotated[Literal["coordinator"], Field(description=
+            "The template: coordinator (a coordinator-capable observer that runs no "
+            "commands and has no network)."
+        )],
+        workdir: Annotated[str, Field(description=
+            "Absolute folder on the machine for the agent (inside its ceiling)."
+        )],
+        runtime: Annotated[Literal["claude", "opencode", "cline"], Field(description=
+            "The agent runtime."
+        )] = "claude",
+        model: Annotated[str | None, Field(description=
+            "Optional model for the runtime."
+        )] = None,
+        run_as: Annotated[str | None, Field(description=
+            "The machine user to run as: needed on a --root launcher running as root "
+            "(machines_list mode root, run_as true), where an observer needs one."
+        )] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Get the coordinator template definition, ready for definition_deploy.
+
+    Deploy it on one of your machines (definition_deploy with definition_id
+    "coordinator") to get a default coordinator. Returns {"definition"}. Same
+    as REST GET /v1/definition-templates/coordinator. No credential.
+    """
+        del ctx
+        return compositions_api.template(name, workdir, runtime, model, run_as)
+
+    # Interventions: the coordinator (participant_token, or the Bearer header)
+    # and/or the operator (token: creator, owning account or admin).
+
+    def _intervener(participant_token: str | None, token: str | None,
+                    ctx: Context | None) -> str | None:
+        return participant_token or token or _bearer_of(ctx)
+
+    @_tool("composition_member_stop")
+    async def composition_member_stop_tool(
+        composition_id: CompositionIdArg,
+        launch_id: MemberLaunchArg,
+        reason: Annotated[str | None, Field(description=
+            "Why (at most 200 characters); told to the member, never stored."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Stop a team member of a composition (coordinator or operator).
+
+    A joined member is removed from the session (its agent stops); a launch
+    not yet joined is cancelled. The coordinator itself is not a member.
+    Returns {"launch_id", "status"}. Same as REST POST
+    /v1/compositions/{cid}/members/{launch_id}/stop. Errors: launch_not_found,
+    permission_denied, composition_ended, composition_not_found.
+    """
+        return await actions.member_stop(
+            deps.compositions, composition_id, launch_id,
+            _intervener(participant_token, token, ctx), current_origin(_client_ip(ctx)),
+            reason=reason)
+
+    @_tool("composition_member_restart")
+    async def composition_member_restart_tool(
+        composition_id: CompositionIdArg,
+        launch_id: MemberLaunchArg,
+        task: Annotated[str | None, Field(description=
+            "A new task (at most 16 KiB); omit to give it its original task again."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Restart a stuck or misbehaving team member: stop it, launch the same agent again.
+
+    Waits until the machine confirmed the stop (its slot is free) before
+    relaunching: member_still_stopping (retry) if it does not in time.
+    Returns {"stopped": launch_id, "launch": {launch_id, status, ...}}. A
+    refused new launch (no_free_slot, launcher_offline, launch_failed) is
+    reported after the stop, which is not undone. Same as REST POST
+    /v1/compositions/{cid}/members/{launch_id}/restart.
+    """
+        return await actions.member_restart(
+            deps.compositions, composition_id, launch_id,
+            _intervener(participant_token, token, ctx), current_origin(_client_ip(ctx)),
+            task=task)
+
+    @_tool("composition_member_replace")
+    async def composition_member_replace_tool(
+        composition_id: CompositionIdArg,
+        launch_id: MemberLaunchArg,
+        launcher_key: MachineKeyArg,
+        profile_id: Annotated[str, Field(description=
+            "The agent (profile id) to launch instead, on that machine."
+        )],
+        task: Annotated[str | None, Field(description=
+            "Its task (at most 16 KiB); omit to give it the replaced member's task."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Replace a team member with another agent of the owner's machines.
+
+    Stops the member, then launches launcher_key/profile_id (only the owner's
+    machines; max_instances apply). Returns {"stopped", "launch"}. Same as
+    REST POST /v1/compositions/{cid}/members/{launch_id}/replace.
+    """
+        return await actions.member_replace(
+            deps.compositions, composition_id, launch_id,
+            _intervener(participant_token, token, ctx), current_origin(_client_ip(ctx)),
+            launcher_key=launcher_key, profile_id=profile_id, task=task)
+
+    @_tool("composition_order")
+    async def composition_order_tool(
+        composition_id: CompositionIdArg,
+        kind: Annotated[Literal["note", "redirect", "halt", "continue"], Field(description=
+            "note: guidance; redirect: follow the new instructions in message (e.g. a "
+            "reassigned task); halt: stop and wait; continue: resume."
+        )],
+        target: Annotated[str, Field(description=
+            "A member's launch_id or participant_id, or \"team\" for every joined member "
+            "(never the coordinator)."
+        )],
+        message: Annotated[str | None, Field(description=
+            "The order's text, at most 2048 bytes; required for note and redirect."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Send an order to one team member or the whole team (coordinator or operator).
+
+    Members receive it as a supervisor.note. Rate-limited like supervisor
+    orders. Returns {"notes": [{"participant_id", "note_id"}]}. Same as REST
+    POST /v1/compositions/{cid}/orders.
+    """
+        body: dict[str, Any] = {"kind": kind, "target": target}
+        if message is not None:
+            body["message"] = message
+        return await actions.order(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)), body)
+
+    @_tool("composition_ask")
+    async def composition_ask_tool(
+        composition_id: CompositionIdArg,
+        text: Annotated[str, Field(description=
+            "The question or decision for the operator, at most 4 KiB."
+        )],
+        options: Annotated[list[str] | None, Field(description=
+            "Up to 8 answer choices (at most 200 characters each); the operator may also "
+            "answer in free text."
+        )] = None,
+        timeout_s: Annotated[int | None, Field(description=
+            "How long to wait for the answer, 60..86400 s (default 3600)."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Ask the operator a question as the composition's coordinator, then wait for the answer.
+
+    The operator sees it in the Cockpit (and gets an email); the reply arrives
+    as the session event composition.answer {question_id, status, answer,
+    option}. status "timed_out" (deadline passed) or "cancelled" (the
+    composition ended) carries no answer: it is NEVER consent — do not act
+    as if the operator agreed. At most 3 pending and 20 per hour. Returns
+    {"question_id", "expires_at"}. Same as REST POST
+    /v1/compositions/{cid}/questions.
+    """
+        return await actions.ask(
+            deps.compositions, composition_id, participant_token or _bearer_of(ctx),
+            current_origin(_client_ip(ctx)), text=text, options=options, timeout_s=timeout_s)
+
+    @_tool("composition_answer")
+    async def composition_answer_tool(
+        composition_id: CompositionIdArg,
+        question_id: Annotated[str, Field(description=
+            "The pending question's question_id (from composition_get questions)."
+        )],
+        answer: Annotated[str | None, Field(description=
+            "Free-text answer, at most 4 KiB."
+        )] = None,
+        option: Annotated[int | None, Field(description=
+            "The index (0-based) of the chosen option."
+        )] = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Answer the coordinator's pending question, as the composition's operator.
+
+    Give answer, option or both. The coordinator gets composition.answer.
+    Returns {"question_id", "status": "answered"}. Same as REST POST
+    /v1/compositions/{cid}/questions/{qid}/answer. Errors:
+    question_not_found (unknown, answered, timed out or cancelled),
+    permission_denied (not the operator).
+    """
+        return await actions.answer(
+            deps.compositions, composition_id, question_id, token or _bearer_of(ctx),
+            current_origin(_client_ip(ctx)), answer=answer, option=option)
+
+    @_tool("composition_alert")
+    async def composition_alert_tool(
+        composition_id: CompositionIdArg,
+        level: Annotated[Literal["info", "warning", "problem"], Field(description=
+            "info, warning, or problem (problem is emailed to the operator at once)."
+        )],
+        text: Annotated[str, Field(description="What happened, at most 2 KiB.")],
+        participant_token: CoordinatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Warn the operator about a problem, as the composition's coordinator.
+
+    At most 10 alerts per hour; the operator sees the last 20 in the
+    Cockpit (composition_get alerts). Returns {"alert_id"}. Same as REST POST
+    /v1/compositions/{cid}/alerts.
+    """
+        return await actions.alert(
+            deps.compositions, composition_id, participant_token or _bearer_of(ctx),
+            current_origin(_client_ip(ctx)), level=level, text=text)
+
+    @_tool("composition_extend")
+    async def composition_extend_tool(
+        composition_id: CompositionIdArg,
+        add_s: Annotated[int, Field(description="Seconds to add, 60..3600.")],
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Extend the composition's time limit (coordinator or operator).
+
+    Only with a time limit; the total stays at most 86400 s; the coordinator
+    may extend at most 3 times (SW_COMPOSITION_MAX_EXTENSIONS; extensions_used
+    counts its extensions only). An extension during the grace period cancels
+    the pending end (a new warning comes at the new limit). Returns the
+    composition. Same as REST POST /v1/compositions/{cid}/extend. Errors:
+    invalid_request, composition_limit (the message names the limit).
+    """
+        return await actions.extend(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)), add_s=add_s)
+
+    @_tool("composition_update")
+    async def composition_update_tool(
+        composition_id: CompositionIdArg,
+        goal: Annotated[str | None, Field(description="A new goal (at most 6 KiB).")] = None,
+        expected: Annotated[str | None, Field(description=
+            "A new expected result (at most 3 KiB)."
+        )] = None,
+        end: Annotated[dict[str, Any] | None, Field(description=
+            'Operator only: a new end condition {"mode", "time_limit_s", "grace_s"}. The '
+            "coordinator can never change how the session completes (permission_denied)."
+        )] = None,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Change the goal or expected result (coordinator, operator) or the end (operator).
+
+    Bumps definition_revision; the session purpose is updated and every team
+    member gets a note to read it. Returns the composition. Same as REST
+    PATCH /v1/compositions/{cid}.
+    """
+        changes: dict[str, Any] = {k: v for k, v in (
+            ("goal", goal), ("expected", expected), ("end", end)) if v is not None}
+        return await actions.update(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)), changes)
+
+    @_tool("composition_pause")
+    async def composition_pause_tool(
+        composition_id: CompositionIdArg,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Pause a composition: halt the team (the operator's pause halts the coordinator too).
+
+    Only the operator's pause stops the time-limit clock; the coordinator's
+    own pause never moves the deadline. The coordinator's pause and resume
+    count against its order budget. Returns the composition. Same as REST
+    POST /v1/compositions/{cid}/pause.
+    """
+        return await actions.pause(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)))
+
+    @_tool("composition_resume")
+    async def composition_resume_tool(
+        composition_id: CompositionIdArg,
+        participant_token: CoordinatorTokenArg = None,
+        token: OperatorTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Resume a paused composition (the coordinator resumes only its own pause).
+
+    The halted agents get continue; after the operator's pause the time
+    limit moves by the paused duration (a pending grace period restarts in
+    full). Returns the
+    composition. Same as REST POST /v1/compositions/{cid}/resume.
+    """
+        return await actions.resume(
+            deps.compositions, composition_id, _intervener(participant_token, token, ctx),
+            current_origin(_client_ip(ctx)))
+
     return mcp
 
 
@@ -2026,6 +2543,8 @@ def build_app() -> Starlette:
     tool_deps.account_max_tokens = account_max_tokens()
 
     note_limiter = _note_rate_limiter()
+    # Composition orders draw on the same per-session order budget.
+    tool_deps.compositions.order_limiter = note_limiter
     mcp = _build_fastmcp(
         tool_deps, handles, connections=connections, registry=registry,
         note_limiter=note_limiter, firehose=firehose,
@@ -2079,6 +2598,8 @@ def build_app() -> Starlette:
                     "agent_definitions": tool_deps.machines is not None,
                     "open_deploy": creation_mode == "open" and tool_deps.machines is not None,
                     "launcher_protocol": PROTOCOL_VERSION,
+                    # Composed sessions (they need the persistence DB).
+                    "compositions": tool_deps.compositions.available,
                 },
             }
         )
@@ -2167,12 +2688,20 @@ def build_app() -> Starlette:
             machines = MachineStore(store)
             tool_deps.machines = machines
             tool_deps.deploys.store = machines
+            tool_deps.compositions.store = CompositionStore(store)
+            # Composed sessions are ephemeral: the restart ended them.
+            await tool_deps.compositions.recover_on_startup()
             registry.events = events
             retention_days = account_events_retention_days()
             machines_retention_days = open_machines_retention_days()
 
+            last_composition_prune = [0]
+
             async def _prune_events(now_ms: int) -> None:
                 await events.prune(now_ms, retention_days)
+                if now_ms - last_composition_prune[0] >= COMPOSITION_PRUNE_INTERVAL_MS:
+                    last_composition_prune[0] = now_ms
+                    await tool_deps.compositions.prune()
                 online = {
                     lnc.v2.launcher_key
                     for lnc in tool_deps.launchers.for_account(OPEN_OWNER)
@@ -2198,6 +2727,7 @@ def build_app() -> Starlette:
             try:
                 yield
             finally:
+                tool_deps.compositions.cancel_timers()
                 if sweep_task is not None:
                     sweep_task.cancel()
                     try:
@@ -2219,6 +2749,7 @@ def build_app() -> Starlette:
             *events_ws_routes(),
             *launcher_routes(),
             *machines_routes(),
+            *compositions_routes(),
             Mount("/", app=McpNewSessionLimitMiddleware(mcp_app)),
         ],
         middleware=[

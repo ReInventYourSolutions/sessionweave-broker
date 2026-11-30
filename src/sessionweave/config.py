@@ -323,3 +323,49 @@ def load_deployment_defaults(env: Mapping[str, str]) -> DeploymentDefaults:
     _validate(defaults, bounds, overridden=None)
 
     return DeploymentDefaults(defaults=defaults, bounds=bounds)
+
+
+@dataclass(frozen=True)
+class CompositionSettings:
+    """Composition limits from the environment (each clamped to its range)."""
+
+    max_active: int = 10
+    retention_days: int = 30
+    min_time_limit_s: int = 60
+    min_grace_s: int = 30
+    min_question_s: int = 60
+    max_extensions: int = 3
+    relaunch_wait_s: int = 20
+
+
+def composition_settings(env: Mapping[str, str]) -> CompositionSettings:
+    """``SW_COMPOSITION_MAX_ACTIVE`` (live compositions per owner, 1..100,
+    default 10), ``SW_COMPOSITION_RETENTION_DAYS`` (days an ended composition
+    is kept, 1..3650, default 30), ``SW_COMPOSITION_MIN_TIME_LIMIT_S`` (the
+    smallest time limit, 1..60, default 60) and ``SW_COMPOSITION_MIN_GRACE_S``
+    (the smallest grace period, 1..30, default 30), ``SW_COMPOSITION_MIN_QUESTION_S``
+    (the shortest question deadline, 1..60, default 60) and
+    ``SW_COMPOSITION_MAX_EXTENSIONS`` (time-limit extensions the coordinator may
+    make, 0..20, default 3) and ``SW_COMPOSITION_RELAUNCH_WAIT_S`` (how long a
+    member restart/replace waits for the old agent to stop on its machine, and
+    for the new launch's first answer, 1..120, default 20). The minimums exist
+    for tests and demos. Invalid
+    values fall back to the default."""
+
+    def read(name: str, default: int, lo: int, hi: int) -> int:
+        raw = env.get(name, "").strip()
+        try:
+            value = int(raw) if raw else default
+        except ValueError:
+            value = default
+        return min(max(value, lo), hi)
+
+    return CompositionSettings(
+        max_active=read("SW_COMPOSITION_MAX_ACTIVE", 10, 1, 100),
+        retention_days=read("SW_COMPOSITION_RETENTION_DAYS", 30, 1, 3650),
+        min_time_limit_s=read("SW_COMPOSITION_MIN_TIME_LIMIT_S", 60, 1, 60),
+        min_grace_s=read("SW_COMPOSITION_MIN_GRACE_S", 30, 1, 30),
+        min_question_s=read("SW_COMPOSITION_MIN_QUESTION_S", 60, 1, 60),
+        max_extensions=read("SW_COMPOSITION_MAX_EXTENSIONS", 3, 0, 20),
+        relaunch_wait_s=read("SW_COMPOSITION_RELAUNCH_WAIT_S", 20, 1, 120),
+    )

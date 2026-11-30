@@ -999,3 +999,61 @@ def validate_definition(raw: Any, machine: Machine) -> dict[str, Any]:
     if len(json.dumps(out).encode()) > DEFINITION_MAX_BYTES:
         raise DefinitionError("definition must be at most 64 KiB of JSON (with its defaults)")
     return out
+
+
+# The coordinator template: the agent definition the Cockpit, MCP
+# (``definition_template``) and the CLI deploy as a user's default coordinator.
+# An observer: it never writes files (the report file is granted by the
+# launcher separately), runs no commands and has no network; its coordination
+# tools (composition_*, agents_*) are broker MCP tools.
+COORDINATOR_TEMPLATE_ID = "coordinator"
+COORDINATOR_INSTRUCTIONS = (
+    "You are a SessionWeave coordinator. In a composed session the broker launches"
+    " only you and hands you the team in your task: launch each member with"
+    " agents_launch, give it its work, follow its results and intervene when"
+    " something goes wrong (stop, restart or replace a member, send orders, ask the"
+    " operator with composition_ask and wait for composition.answer: a timed_out or"
+    " cancelled answer is not consent). You do not act on the machine yourself: you"
+    " coordinate. When the expected result is reached, write the report as Markdown"
+    " to the report file your launcher names and call composition_report_deliver."
+)
+
+
+def coordinator_template(
+    *, workdir: str, runtime: str = "claude", model: str | None = None,
+    run_as: str | None = None,
+) -> dict[str, Any]:
+    """The coordinator template definition: id ``coordinator``, domain
+    ``sessionweave``, role ``coordinator``, kind ``observer``,
+    ``coordinator_capable``, no file writes, network ``none``, commands
+    ``none``, approval ``auto``, ``max_instances`` 4. ``workdir`` must be an
+    absolute path (``DefinitionError``); the machine's ceiling is checked when
+    it is deployed. ``run_as``: the machine user the coordinator runs as, needed
+    on a ``--root`` launcher running as root (an observer there needs one);
+    checked like a definition's ``run_as``."""
+    if not isinstance(workdir, str) or not workdir.startswith("/") or (
+            posixpath.normpath(workdir) != workdir and workdir != "/"):
+        raise DefinitionError("workdir must be a normalised absolute path")
+    if runtime not in _RUNTIMES:
+        raise DefinitionError(f"runtime must be one of {sorted(_RUNTIMES)}")
+    out: dict[str, Any] = {
+        "id": COORDINATOR_TEMPLATE_ID, "domain": "sessionweave", "role": "coordinator",
+        "capabilities": ["coordination"],
+        "description": "Coordinates a composed session: launches and steers the team,"
+                       " talks to the operator, delivers the report.",
+        "runtime": runtime, "kind": "observer", "coordinator_capable": True,
+        "workdir": workdir,
+        "access": {"files": {"read": [], "write": [], "deny": []}, "network": "none",
+                   "commands": {"mode": "none", "allow": [], "privileged": []}},
+        "approval": {"policy": "auto", "patterns": []},
+        "instructions": COORDINATOR_INSTRUCTIONS, "max_instances": 4,
+    }
+    if model:
+        out["model"] = _model(model, runtime)
+    if run_as is not None:
+        if not isinstance(run_as, str) or not _RUN_AS_RE.fullmatch(run_as):
+            raise DefinitionError("run_as must be a machine user name ([a-z_][a-z0-9_-]{0,31})")
+        if run_as in RESERVED_RUN_AS:
+            raise DefinitionError(f"run_as {run_as!r} is reserved; choose a non-root machine user")
+        out["run_as"] = run_as
+    return out

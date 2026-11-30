@@ -59,6 +59,16 @@ class ErrorCode(StrEnum):
     LAUNCHER_TIMEOUT = "launcher_timeout"
     LAUNCHER_BAD_REPLY = "launcher_bad_reply"
     PATH_NOT_FOUND = "path_not_found"
+    COMPOSITION_NOT_FOUND = "composition_not_found"
+    COMPOSITIONS_UNAVAILABLE = "compositions_unavailable"
+    COMPOSITION_ENDED = "composition_ended"
+    REPORT_NOT_DELIVERED = "report_not_delivered"
+    REPORT_MISSING = "report_missing"
+    REPORT_CHANGED = "report_changed"
+    QUESTION_NOT_FOUND = "question_not_found"
+    COMPOSITION_LIMIT = "composition_limit"
+    MEMBER_STILL_STOPPING = "member_still_stopping"
+    LAUNCH_FAILED = "launch_failed"
 
 
 @dataclass(slots=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -43,6 +44,13 @@ logger = logging.getLogger(__name__)
 _UNSET: Any = object()
 MAX_PURPOSE_BYTES = 16 * 1024  # 16 KiB JSON cap for the session purpose blob
 _MAX_PURPOSE_BYTES = MAX_PURPOSE_BYTES  # internal alias used in this module
+
+
+def purpose_size(purpose: Any) -> int:
+    """Bytes of a purpose as compact UTF-8 JSON (non-ASCII text counts its UTF-8
+    bytes, not its ``\\uXXXX`` escapes): what the 16 KiB cap measures."""
+    text = json.dumps(purpose, separators=(",", ":"), ensure_ascii=False)
+    return len(text.encode("utf-8", "surrogatepass"))
 # The halt note a participant receives just before the creator removes it.
 REMOVED_HALT_MESSAGE = "removed by the session creator"
 COORDINATOR_REMOVED_HALT_MESSAGE = "removed by the coordinator"
@@ -51,6 +59,17 @@ COORDINATOR_REMOVED_HALT_MESSAGE = "removed by the coordinator"
 LAUNCH_METADATA_KEYS = frozenset(
     {"launch_id", "launcher_id", "launcher_machine", "profile_id", "launched_by"}
 )
+
+
+_COMPOSITION_ID_RE = re.compile(r"^cmp_[0-9a-f]{16}$")
+
+
+def composition_id_of(purpose: dict[str, Any] | None) -> str | None:
+    """The composition id a composed session's purpose carries, else None."""
+    if not isinstance(purpose, dict) or purpose.get("kind") != "composition":
+        return None
+    cid = purpose.get("composition_id")
+    return cid if isinstance(cid, str) and _COMPOSITION_ID_RE.match(cid) else None
 
 
 class LaunchHooks(Protocol):
@@ -141,6 +160,7 @@ class Session:
         "_subscribers",
         "_wait_in_flight",
         "auth",
+        "composition_id",
         "config",
         "coordinator_id",
         "launch_hooks",
@@ -195,6 +215,10 @@ class Session:
         self._connections = connections
         self._metrics = metrics
         self.purpose: dict[str, Any] | None = purpose
+        # The composition this session was composed for (its purpose's
+        # composition_id when the purpose kind is "composition"), fixed at
+        # creation: a composed session launches only on the owner's machines.
+        self.composition_id: str | None = composition_id_of(purpose)
         # The one participant allowed to discover and launch agents (or None).
         self.coordinator_id: str | None = None
         self._coordinator_dirty = False
@@ -904,9 +928,7 @@ class Session:
             if requester_id is not None and requester_id not in self._participants:
                 raise ToolError(ErrorCode.NOT_IN_SESSION, "participant not in session")
             if new_purpose is not None:
-                size = len(
-                    json.dumps(new_purpose, separators=(",", ":")).encode("utf-8")
-                )
+                size = purpose_size(new_purpose)
                 if size > _MAX_PURPOSE_BYTES:
                     raise ToolError(
                         ErrorCode.INVALID_CONFIG,

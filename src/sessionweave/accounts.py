@@ -309,11 +309,18 @@ class AccountStore:
 
     async def delete(self, account_id: str) -> None:
         """Delete an account; its tokens go with it (ON DELETE CASCADE), and
-        its machines and deployed agent definitions are deleted too."""
+        its machines, deployed agent definitions and compositions (with their
+        audit) are deleted too."""
         conn = self._write_conn()
         async with self._store._write_tx_lock:
             await conn.execute("BEGIN IMMEDIATE")
             try:
+                await conn.execute(
+                    "DELETE FROM composition_changes WHERE composition_id IN"
+                    " (SELECT composition_id FROM compositions WHERE owner = ?)",
+                    (account_id,),
+                )
+                await conn.execute("DELETE FROM compositions WHERE owner = ?", (account_id,))
                 for table in (
                     "agent_definitions", "agent_definition_revisions",
                     "launcher_machines", "accounts",

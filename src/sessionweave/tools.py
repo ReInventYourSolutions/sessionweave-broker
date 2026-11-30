@@ -86,6 +86,7 @@ class ToolDeps:
         "admin_token",
         "auth_limiter",
         "bounds",
+        "compositions",
         "deploys",
         "events",
         "launchers",
@@ -137,6 +138,11 @@ class ToolDeps:
         # Deployed agent definitions; its store is set with ``machines``.
         self.deploys = DeployManager(self.launchers, None, self)
         registry.launch_hooks = self.launches
+        from sessionweave.composer import CompositionManager
+        # Composed sessions; its store is set with the persistence DB (without
+        # one every call answers compositions_unavailable).
+        self.compositions = CompositionManager(self, None)
+        self.launches.observer = self.compositions
         self.session_creation: Literal["open", "account"] = "open"
         # Per-account caps (SW_ACCOUNT_MAX_SESSIONS / SW_ACCOUNT_MAX_TOKENS).
         self.account_max_sessions: int = 100
@@ -488,6 +494,7 @@ async def session_describe(
         persistence=_persistence_public_for(sess),
         suspended=sess.suspended,
         coordinator_id=sess.coordinator_id,
+        composition_id=sess.composition_id,
     ).model_dump()
 
 
@@ -529,7 +536,14 @@ async def session_join(
             # coordinator, if none is set (an existing one is never replaced).
             # Supervisor tokens cannot join, and the firehose / supervisor notes /
             # Cockpit monitoring never join, so observers never become coordinator.
-            as_coordinator=principal.role in ("creator", "admin"),
+            # A composition's coordinator launch too (same rule: never a
+            # replacement for an existing coordinator). In a composed session
+            # only that launch: an operator joining with the creator or admin
+            # credential never takes the role from the composition's coordinator
+            # (the operator can still move it explicitly).
+            as_coordinator=(principal.role in ("creator", "admin")
+                            and sess.composition_id is None)
+            or (launch is not None and launch.as_coordinator),
         )
     except BaseException:
         if launch is not None:
@@ -551,6 +565,7 @@ async def session_join(
         relay_epoch=deps.relay_epoch,
         persistence=_persistence_public_for(sess),
         coordinator_id=sess.coordinator_id,
+        composition_id=sess.composition_id,
     ).model_dump()
 
 
@@ -578,6 +593,7 @@ async def session_resume(
         purpose=sess.purpose,
         relay_epoch=deps.relay_epoch,
         coordinator_id=sess.coordinator_id,
+        composition_id=sess.composition_id,
     ).model_dump()
 
 
@@ -1092,10 +1108,13 @@ async def agents_discover(
     """
     sess, _principal = await _coordinator_session(deps, sid, token, source_ip)
     owner_name = await _owner_name(deps, sess)
+    # A composed session launches only on the owner's machines.
+    owner_only = sess.composition_id is not None
     if domain is None:
-        return {"domains": deps.launchers.domains_for(sess, owner_name=owner_name)}
+        return {"domains": deps.launchers.domains_for(
+            sess, owner_name=owner_name, owner_only=owner_only)}
     return {
         "agents": deps.launchers.profiles_for(
-            sess, domain, role, capability, owner_name=owner_name
+            sess, domain, role, capability, owner_name=owner_name, owner_only=owner_only
         )
     }

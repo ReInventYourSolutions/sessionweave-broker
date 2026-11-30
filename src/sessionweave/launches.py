@@ -15,6 +15,7 @@ a final one is kept for an hour so its result stays readable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import logging
 import os
@@ -22,7 +23,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from sessionweave.access import Principal, hash_token, is_coordinator
 from sessionweave.errors import ErrorCode, ToolError
@@ -101,6 +102,22 @@ class Launch:
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     # Armed while a joined agent's launcher is disconnected.
     lost_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    # The order's task (RAM only, dropped with the record; never logged), so a
+    # composition can restart the member with it.
+    task: str = field(default="", repr=False)
+    # The launcher's stable key (v2), None for a v1 launcher.
+    launcher_key: str | None = None
+    # A composition's coordinator launch: joining makes the agent the session's
+    # coordinator (when there is none yet).
+    as_coordinator: bool = False
+    composition_id: str | None = None
+    # A stop asked while the agent was joining: applied once the join ends.
+    stop_requested: str | None = None
+    # Set when the launcher confirms a stop the broker sent to a joined agent
+    # (its ``stopped`` frame: the agent is gone and its slot free on the machine).
+    stop_ack: asyncio.Event | None = field(default=None, repr=False)
+    # Set once the launch leaves ``pending`` (started, joined or final).
+    settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     def public(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -133,28 +150,47 @@ class Launch:
         }
 
 
+_SELECTOR_KEYS = ("launcher_id", "launcher_key", "profile_id", "domain", "role")
+_SELECTOR_MESSAGE = (
+    "give exactly one of: launcher_id and profile_id, launcher_key and profile_id, "
+    "or domain and role"
+)
+
+
 def _parse_body(body: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    """The task and the selector: ``launcher_id`` + ``profile_id``,
+    ``launcher_key`` + ``profile_id`` or ``domain`` + ``role`` (exactly one)."""
     task = body.get("task")
     if not isinstance(task, str) or not task.strip():
         raise ToolError(ErrorCode.INVALID_REQUEST, "task must be a non-empty string")
     if len(task.encode("utf-8", "surrogatepass")) > TASK_MAX_BYTES:
         raise ToolError(ErrorCode.INVALID_REQUEST, "task must be at most 16 KiB")
     sel: dict[str, str] = {}
-    for key in ("launcher_id", "profile_id", "domain", "role"):
+    for key in _SELECTOR_KEYS:
         v = body.get(key)
         if v is None or v == "":
             continue
         if not isinstance(v, str) or len(v) > 200:
             raise ToolError(ErrorCode.INVALID_REQUEST, f"{key} must be a string")
         sel[key] = v
-    explicit = "launcher_id" in sel and "profile_id" in sel
-    by_role = "domain" in sel and "role" in sel
-    if explicit == by_role:
-        raise ToolError(
-            ErrorCode.INVALID_REQUEST,
-            "give either launcher_id and profile_id, or domain and role",
-        )
+    named = [k for k in ("launcher_id", "launcher_key") if k in sel]
+    by_role = "domain" in sel or "role" in sel
+    if by_role:
+        ok = "domain" in sel and "role" in sel and not named and "profile_id" not in sel
+    else:
+        ok = len(named) == 1 and "profile_id" in sel
+    if not ok:
+        raise ToolError(ErrorCode.INVALID_REQUEST, _SELECTOR_MESSAGE)
     return task, sel
+
+
+class LaunchObserver(Protocol):
+    """Told when a launch joins and when it reaches a final status (failed or
+    stopped). Called synchronously; must not raise (failures are logged)."""
+
+    def on_launch_joined(self, lch: Launch, participant_id: str) -> None: ...
+
+    def on_launch_final(self, lch: Launch) -> None: ...
 
 
 class LaunchManager:
@@ -167,6 +203,8 @@ class LaunchManager:
         self._tasks: set[asyncio.Task[None]] = set()
         self.join_timeout_s = join_timeout_from_env()
         self.reconnect_grace_s = reconnect_grace_from_env()
+        # Told of joins and final statuses (the composition manager).
+        self.observer: LaunchObserver | None = None
 
     # --- queries ---
 
@@ -178,6 +216,10 @@ class LaunchManager:
             1 for lch in self._launches.values()
             if lch.session_id == session_id and lch.status in _ACTIVE
         )
+
+    def launches_for(self, session_id: str) -> list[Launch]:
+        """Every launch record of the session still kept (oldest first)."""
+        return [lch for lch in self._launches.values() if lch.session_id == session_id]
 
     def status(self, session_id: str, launch_id: str) -> dict[str, Any]:
         lch = self._launches.get(launch_id)
@@ -195,9 +237,13 @@ class LaunchManager:
         *,
         broker_url: str | None,
         owner_name: str | None,
+        coordinator_of: str | None = None,
     ) -> dict[str, Any]:
         """Reserve a slot, mint the credential and send the order (the caller
-        has checked the coordinator right)."""
+        has checked the coordinator right). ``coordinator_of``: the launch of a
+        composition's coordinator (the order says so; joining makes the agent
+        the session's coordinator). In a composed session only the owner's
+        machines are candidates."""
         task, sel = _parse_body(body)
         self._prune()
         sid = sess.session_id
@@ -217,6 +263,8 @@ class LaunchManager:
             sess, owner_name,
             launcher_id=sel.get("launcher_id"), profile_id=sel.get("profile_id"),
             domain=sel.get("domain"), role=sel.get("role"),
+            launcher_key=sel.get("launcher_key"),
+            owner_only=sess.composition_id is not None,
         )
         lnc.running[prof["id"]] = lnc.running.get(prof["id"], 0) + 1
         launch_id = "lch_" + secrets.token_hex(8)
@@ -234,6 +282,8 @@ class LaunchManager:
             resume_hash=lnc.resume_hash,
             launched_by=principal.participant_id if is_coordinator(sess, principal) else None,
             accounts=accounts, token_id=issued.token_id,
+            task=task, launcher_key=lnc.v2.launcher_key,
+            as_coordinator=coordinator_of is not None, composition_id=coordinator_of,
             **self._launchers.owner_fields(lnc.owner_account_id, lnc.owner_name, sess),
         )
         self._launches[launch_id] = lch
@@ -260,6 +310,9 @@ class LaunchManager:
         # Without it the launcher uses the URL it connected to.
         if broker_url:
             order["broker_url"] = broker_url
+        if coordinator_of is not None:
+            order["coordinator"] = True
+            order["composition_id"] = coordinator_of
         try:
             await lnc.conn.send_json(order)
         except asyncio.CancelledError:
@@ -295,11 +348,16 @@ class LaunchManager:
         lch.joining = False
         if lch.token_id is not None:
             sess.auth.unconsume_launch(lch.token_id)
+        if lch.stop_requested is not None and lch.status in ("pending", "started"):
+            reason = lch.stop_requested
+            self._fail(lch, reason)
+            self._send_stop(lch, reason)
 
     def joined(self, sess: Session, lch: Launch, participant_id: str) -> None:
         lch.joining = False
         lch.participant_id = participant_id
         lch.status = "joined"
+        lch.settled.set()
         self._cancel_timer(lch)
         self._drop_credential(lch, sess)
         if self._launchers.get_conn(lch.launcher_id) is None:
@@ -308,6 +366,64 @@ class LaunchManager:
             lch.lost_timer = asyncio.get_running_loop().call_later(
                 self.reconnect_grace_s, self._on_lost, lch.launch_id
             )
+        if self.observer is not None:
+            try:
+                self.observer.on_launch_joined(lch, participant_id)
+            except Exception:
+                log.exception("launch observer failed for %s", lch.launch_id)
+        if lch.stop_requested is not None:
+            # Stopped while it was joining: remove it now (its launch stops with
+            # it), so a restart never leaves the old agent running.
+            self._spawn(self._remove_requested(lch, lch.stop_requested))
+
+    async def _remove_requested(self, lch: Launch, reason: str) -> None:
+        sess = self._deps.registry.get(lch.session_id)
+        if sess is None or lch.participant_id is None:
+            return
+        try:
+            await sess.remove_participant(
+                lch.participant_id, halt_message=reason.replace("_", " "))
+        except ToolError:
+            pass  # already gone
+
+    def stop(self, session_id: str, launch_id: str, reason: str) -> Launch:
+        """Stop a launch of ``session_id`` not yet joined: it fails with
+        ``reason`` and its launcher gets a ``stop`` frame. A joined launch is
+        left to the caller (``Session.remove_participant`` stops it); a final
+        one is returned unchanged. A launch whose agent is joining right now
+        is stopped when the join ends (removed once joined, else failed).
+        Raises LAUNCH_NOT_FOUND."""
+        lch = self._launches.get(launch_id)
+        if lch is None or lch.session_id != session_id:
+            raise ToolError(ErrorCode.LAUNCH_NOT_FOUND, "no such launch in this session")
+        if lch.status in ("pending", "started"):
+            if lch.joining:
+                lch.stop_requested = reason
+            else:
+                self._fail(lch, reason)
+                self._send_stop(lch, reason)
+        return lch
+
+    @staticmethod
+    async def wait_stopped(lch: Launch, timeout: float) -> bool:
+        """Wait (at most ``timeout`` s) until the launcher confirmed the stop
+        of ``lch`` (its slot is free on the machine). True at once when no
+        confirmation is expected (it never joined, or no stop was sent)."""
+        if lch.stop_ack is None:
+            return True
+        try:
+            await asyncio.wait_for(lch.stop_ack.wait(), timeout)
+        except TimeoutError:
+            return False
+        return True
+
+    @staticmethod
+    async def wait_settled(lch: Launch, timeout: float) -> str:
+        """Wait (at most ``timeout`` s) until ``lch`` leaves ``pending``;
+        returns its status."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(lch.settled.wait(), timeout)
+        return lch.status
 
     @staticmethod
     def join_metadata(lch: Launch) -> dict[str, Any]:
@@ -334,6 +450,7 @@ class LaunchManager:
             return
         if msg.get("status") == "started" and lch.status == "pending":
             lch.status = "started"
+            lch.settled.set()
         elif msg.get("status") == "failed" and lch.status in ("pending", "started"):
             if not lch.joining:
                 lch.message = _short_text(msg.get("message"), "", 300) or None
@@ -341,15 +458,23 @@ class LaunchManager:
 
     def on_stopped(self, launcher_id: str, msg: dict[str, Any]) -> None:
         lch = self._own(launcher_id, msg)
+        if lch is not None and lch.stop_ack is not None:
+            lch.stop_ack.set()  # the launcher confirmed the stop we sent
         if lch is None or lch.status not in _ACTIVE:
             return
         reason = _short_text(msg.get("reason"), "stopped", 64)
+        # The launcher's optional explanation (e.g. why the runtime failed):
+        # bounded and printable, as the message of a failed launch_result.
+        message = _short_text(msg.get("message"), "", 300) or None
         if lch.status != "joined":
             if not lch.joining:
+                lch.message = message or lch.message
                 self._fail(lch, reason)
             return
+        lch.message = message or lch.message
         self._finish(lch, "stopped", reason=reason)
-        self._account_event(lch, "agent.stopped", reason=reason)
+        extra = {"message": lch.message} if lch.message is not None else {}
+        self._account_event(lch, "agent.stopped", reason=reason, **extra)
         self._spawn(self._remove_stopped(lch, reason, f"stopped by its launcher: {reason}"))
 
     async def _remove_stopped(self, lch: Launch, reason: str, halt_message: str) -> None:
@@ -363,10 +488,11 @@ class LaunchManager:
             await sess.remove_participant(pid, halt_message=halt_message)
         except ToolError:
             pass  # already gone
-        await sess.emit_event(
-            "agent.stopped",
-            {"participant_id": pid, "launch_id": lch.launch_id, "reason": reason},
-        )
+        payload: dict[str, Any] = {"participant_id": pid, "launch_id": lch.launch_id,
+                                   "reason": reason}
+        if lch.message is not None:
+            payload["message"] = lch.message
+        await sess.emit_event("agent.stopped", payload)
 
     def launcher_gone(self, launcher_id: str) -> None:
         """The launcher's socket closed: launches not yet joined fail."""
@@ -374,6 +500,8 @@ class LaunchManager:
             if lch.launcher_id != launcher_id:
                 continue
             lch.slot_held = False  # the launcher and its slot count are gone
+            if lch.stop_ack is not None:
+                lch.stop_ack.set()  # nothing on that connection holds a slot any more
             if lch.status in ("pending", "started") and not lch.joining:
                 self._fail(lch, "launcher_offline")
             elif lch.status == "joined" and lch.lost_timer is None:
@@ -464,11 +592,13 @@ class LaunchManager:
         # Records stay (final) until pruned, so a reconnecting launcher that
         # still reports one is told session_ended.
         self._stop_session(session_id, "session_ended")
+        self._deps.compositions.on_session_ended(session_id, reason)
 
     def session_cold(self, session_id: str) -> None:
         """A persisted session left RAM (idle TTL): it can be resumed, but its
         launched agents are stopped rather than left running unsupervised."""
         self._stop_session(session_id, "session_cold")
+        self._deps.compositions.on_session_ended(session_id, "session_cold")
 
     def _stop_session(self, session_id: str, reason: str) -> None:
         for lch in list(self._launches.values()):
@@ -518,6 +648,7 @@ class LaunchManager:
         lch.error = error
         lch.reason = reason
         lch.ended_at = time.monotonic()
+        lch.settled.set()
         self._cancel_timer(lch)
         self._release_slot(lch)
         sess = self._deps.registry.get(lch.session_id)
@@ -525,6 +656,11 @@ class LaunchManager:
             self._drop_credential(lch, sess)
         else:
             lch.token_id = None  # the session left RAM; its credentials went with it
+        if self.observer is not None:
+            try:
+                self.observer.on_launch_final(lch)
+            except Exception:
+                log.exception("launch observer failed for %s", lch.launch_id)
 
     def _release_slot(self, lch: Launch) -> None:
         if not lch.slot_held:
@@ -551,6 +687,9 @@ class LaunchManager:
         if conn is None:
             return
         msg = {"type": "stop", "launch_id": lch.launch_id, "reason": reason}
+        if lch.participant_id is not None and lch.stop_ack is None:
+            # A joined agent: its launcher answers with ``stopped`` once it is gone.
+            lch.stop_ack = asyncio.Event()
 
         async def _send() -> None:
             try:

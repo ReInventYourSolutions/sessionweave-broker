@@ -473,6 +473,7 @@ class DeployManager:
                 "machine": lnc.machine, "online": True, "mode": v2.mode,
                 "ceiling": v2.ceiling, "sandbox": v2.sandbox, "run_as": v2.run_as,
                 "platform": v2.platform, "capabilities": sorted(v2.capabilities),
+                "features": sorted(v2.features),
                 "prereqs": [dict(p) for p in v2.prereqs],
                 "last_seen": None if stored is None else stored.last_seen,
             }
@@ -484,6 +485,8 @@ class DeployManager:
                 "ceiling": stored.ceiling, "sandbox": stored.sandbox,
                 "run_as": stored.run_as, "platform": stored.platform,
                 "capabilities": sorted(stored.capabilities),
+                # Features are known only while the launcher is connected.
+                "features": [],
                 "prereqs": list(stored.prereqs), "last_seen": stored.last_seen,
             }
         profiles = {} if lnc is None else lnc.profiles
@@ -509,6 +512,7 @@ class DeployManager:
                 "domain": src.get("domain"), "role": src.get("role"),
                 "runtime": src.get("runtime"), "model": src.get("model"),
                 "max_instances": src.get("max_instances"),
+                "coordinator_capable": src.get("coordinator_capable") is True,
                 "running": running, "status": status,
                 "approval_policy": (body.get("approval") or {}).get("policy"),
                 # Who the agent runs as (a TOML profile has no stored definition:

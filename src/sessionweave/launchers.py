@@ -84,6 +84,11 @@ MAX_MACHINES_PER_ACCOUNT = 20
 MAX_MACHINES_OPEN = 100
 # Remote capabilities a launcher may advertise; unknown names are dropped.
 KNOWN_CAPABILITIES = frozenset({"definitions", "browse", "processes"})
+# Launcher features (hello ``features``; unknown names are dropped). Unlike the
+# capabilities they are kept in config mode and without a persistence DB.
+# ``composition``: honours ``coordinator: true`` launch orders (coordinator
+# tools for the agent) and serves ``report_info`` / ``report_read``.
+KNOWN_FEATURES = frozenset({"composition"})
 # Owner key of open-mode (ownerless) launchers, machines and definitions.
 OPEN_OWNER = ""
 # Requests relayed to a launcher (remote browse, process list): how long the
@@ -94,7 +99,12 @@ MAX_INFLIGHT = 8
 BROWSE_MAX_LIMIT = 300
 PROCESSES_MAX_LIMIT = 200
 # The reply frame type of each relayed request kind.
-_REPLY_TYPES = {"browse": "browse_result", "processes": "processes_result"}
+_REPLY_TYPES = {
+    "browse": "browse_result", "processes": "processes_result",
+    "report_info": "report_info_result", "report_read": "report_read_result",
+}
+# Reply frames a launcher sends to relayed requests.
+REPLY_FRAMES = frozenset(_REPLY_TYPES.values())
 
 _MODES = {"config", "local", "root"}
 _KEY_RE = re.compile(r"^lk_[0-9a-f]{32}$")
@@ -167,6 +177,7 @@ class HelloV2:
     run_as: bool
     platform: str
     prereqs: tuple[dict[str, Any], ...]
+    features: frozenset[str] = frozenset()
 
 
 LEGACY_HELLO = HelloV2(1, None, "config", None, frozenset(), None, False, "", ())
@@ -266,6 +277,14 @@ def parse_hello_v2(hello: dict[str, Any], *, deploy_allowed: bool) -> HelloV2:
     caps = frozenset(caps_raw) & KNOWN_CAPABILITIES
     if mode == "config" or not deploy_allowed:
         caps = frozenset()
+    feats_raw = hello.get("features", [])
+    if (
+        not isinstance(feats_raw, list)
+        or len(feats_raw) > _MAX_CAPABILITY_NAMES
+        or not all(isinstance(f, str) and len(f) <= 64 for f in feats_raw)
+    ):
+        raise HelloError("features must be a list of names")
+    features = frozenset(feats_raw) & KNOWN_FEATURES
     sandbox = hello.get("sandbox")
     if sandbox == "none":
         sandbox = None
@@ -283,7 +302,9 @@ def parse_hello_v2(hello: dict[str, Any], *, deploy_allowed: bool) -> HelloV2:
         prereqs = parse_prereqs(hello.get("prereqs", []))
     except ValueError as exc:
         raise HelloError(str(exc)) from exc
-    return HelloV2(protocol, key, mode, ceiling, caps, sandbox, run_as, platform, prereqs)
+    return HelloV2(
+        protocol, key, mode, ceiling, caps, sandbox, run_as, platform, prereqs, features
+    )
 
 
 def _is_int(v: Any) -> bool:
@@ -769,17 +790,39 @@ class LauncherRegistry:
         profile_id: str | None = None,
         domain: str | None = None,
         role: str | None = None,
+        launcher_key: str | None = None,
+        owner_only: bool = False,
     ) -> tuple[_Launcher, dict[str, Any]]:
-        """The launcher and profile to launch: the named one, or the first
-        online launcher with a free slot for ``domain`` + ``role``.
+        """The launcher and profile to launch: the named one (by
+        ``launcher_id``, or by ``launcher_key`` among the session owner's
+        launchers, which survives reconnects), or the first online launcher
+        with a free slot for ``domain`` + ``role``.
 
         Without ``launcher_id`` only launchers of the session owner's account
         (or open-mode launchers) are candidates: another account's ``general``
-        launcher is used only when named explicitly.
+        launcher is used only when named explicitly. ``owner_only`` (a composed
+        session) refuses it even then: only the session owner's machines.
 
         Raises PROFILE_NOT_FOUND (nothing visible matches) or NO_FREE_SLOT.
         """
         session_owner = session.auth.owner_account_id
+        if launcher_key is not None:
+            by_key = self.by_key(session_owner or OPEN_OWNER, launcher_key)
+            if by_key is None:
+                raise ToolError(
+                    ErrorCode.PROFILE_NOT_FOUND,
+                    "no online launcher of the session owner has that launcher_key "
+                    "(see agents_discover)",
+                )
+            launcher_id = by_key.launcher_id
+        if owner_only and launcher_id is not None:
+            named = self._launchers.get(launcher_id)
+            if named is not None and not self.owned_by_session_owner(named, session):
+                raise ToolError(
+                    ErrorCode.PROFILE_NOT_FOUND,
+                    "that launcher is not one of the session owner's machines "
+                    "(a composed session launches only on the owner's machines)",
+                )
         matches: list[tuple[_Launcher, dict[str, Any]]] = []
         for lnc in self._launchers.values():
             if launcher_id is not None and lnc.launcher_id != launcher_id:
@@ -839,6 +882,12 @@ class LauncherRegistry:
                     await close(code=_CLOSE_FORBIDDEN, reason=reason[:100])
         return len(hits)
 
+    @staticmethod
+    def owned_by_session_owner(lnc: _Launcher, session: Session) -> bool:
+        """Whether ``lnc`` is one of the session owner's machines: its owner
+        account, or (open mode / an ownerless session) an ownerless launcher."""
+        return lnc.owner_account_id == session.auth.owner_account_id
+
     def get_conn(self, launcher_id: str) -> LauncherConn | None:
         lnc = self._launchers.get(launcher_id)
         return lnc.conn if lnc is not None else None
@@ -886,11 +935,15 @@ class LauncherRegistry:
         capability: str | None = None,
         *,
         owner_name: str | None = None,
+        owner_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Profiles of ``domain`` visible to ``session`` (``owner_name`` is the
-        session owner's account name, used for ``allowed_accounts``)."""
+        session owner's account name, used for ``allowed_accounts``);
+        ``owner_only``: only the session owner's machines (a composed session)."""
         out: list[dict[str, Any]] = []
         for lnc in self._launchers.values():
+            if owner_only and not self.owned_by_session_owner(lnc, session):
+                continue
             for p in lnc.profiles.values():
                 if p["domain"].casefold() != domain.casefold():
                     continue
@@ -904,6 +957,7 @@ class LauncherRegistry:
                     continue
                 out.append({
                     "launcher_id": lnc.launcher_id,
+                    "launcher_key": lnc.v2.launcher_key,
                     "machine": lnc.machine,
                     **self.owner_fields(lnc.owner_account_id, lnc.owner_name, session),
                     "profile_id": p["id"],
@@ -925,9 +979,13 @@ class LauncherRegistry:
         out.sort(key=lambda item: not item["own"])
         return out
 
-    def domains_for(self, session: Session, *, owner_name: str | None = None) -> list[str]:
+    def domains_for(
+        self, session: Session, *, owner_name: str | None = None, owner_only: bool = False,
+    ) -> list[str]:
         seen: dict[str, str] = {}
         for lnc in self._launchers.values():
+            if owner_only and not self.owned_by_session_owner(lnc, session):
+                continue
             for p in lnc.profiles.values():
                 if self._visible(lnc, session, owner_name, p):
                     seen.setdefault(p["domain"].casefold(), p["domain"])
@@ -1229,7 +1287,7 @@ async def _receive(websocket: WebSocket, launcher_id: str, deps: Any) -> None:
                     await deps.deploys.on_status(launcher_id, body)
                 except Exception:
                     log.exception("could not record a definition status")
-            elif kind in ("browse_result", "processes_result"):
+            elif kind in REPLY_FRAMES:
                 registry.on_reply(launcher_id, body)
             elif launches is None:
                 continue

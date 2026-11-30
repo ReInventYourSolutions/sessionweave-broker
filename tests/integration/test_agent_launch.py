@@ -1103,3 +1103,81 @@ async def test_ownerless_session_sees_only_profiles_open_to_everyone(
             # no own launcher: a domain + role launch auto-picks nothing
             r = await _launch(c, sid, s.coord_token, domain="backend", role="analyst")
             assert r.status_code == 404, r.text
+
+
+V2_KEY = "lk_" + "5a" * 16
+
+
+async def test_launch_by_launcher_key_survives_reconnect() -> None:
+    async with relay_subprocess() as base, httpx.AsyncClient(base_url=base) as c:
+        s = await _setup(c)
+        v2: dict[str, Any] = {"protocol": 2, "launcher_key": V2_KEY, "features": ["composition"]}
+        async with launcher(base, [_prof()], **v2) as fl1:
+            secret = fl1.welcome["key_secret"]
+            r = await _launch(c, s.sid, s.coord_token, launcher_key=V2_KEY, profile_id="p1")
+            assert r.status_code == 202, r.text
+            assert r.json()["launcher_id"] == fl1.launcher_id
+            assert (await fl1.expect("launch"))["profile_id"] == "p1"
+        async with launcher(base, [_prof()], key_secret=secret, **v2) as fl2:
+            assert fl2.launcher_id != fl1.launcher_id
+            r = await _launch(c, s.sid, s.coord_token, launcher_key=V2_KEY, profile_id="p1")
+            assert r.status_code == 202, r.text
+            order = await fl2.expect("launch")
+            assert order["profile_id"] == "p1" and r.json()["launcher_id"] == fl2.launcher_id
+            assert "coordinator" not in order and "composition_id" not in order
+            # both selectors at once, or a key without a profile: 400
+            for bad in ({"launcher_key": V2_KEY},
+                        {"launcher_key": V2_KEY, "launcher_id": fl2.launcher_id,
+                         "profile_id": "p1"}):
+                r = await _launch(c, s.sid, s.coord_token, **bad)
+                assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_request")
+            # an unknown key: profile_not_found, the key is not echoed
+            other = "lk_" + "0" * 32
+            r = await _launch(c, s.sid, s.coord_token, launcher_key=other, profile_id="p1")
+            assert (r.status_code, r.json()["error"]["code"]) == (404, "profile_not_found")
+            assert other not in r.text
+
+
+async def test_machine_listing_shows_features_and_coordinator_capable() -> None:
+    async with relay_subprocess() as base, httpx.AsyncClient(base_url=base) as c:
+        profiles = [_prof("coord", coordinator_capable=True), _prof("obs")]
+        async with launcher(base, profiles, protocol=2, launcher_key=V2_KEY,
+                            features=["composition", "teleport"]):
+            r = await c.get("/v1/launchers")
+            assert r.status_code == 200, r.text
+            (m,) = r.json()["launchers"]
+            assert m["features"] == ["composition"]
+            assert {a["profile_id"]: a["coordinator_capable"] for a in m["agents"]} == {
+                "coord": True, "obs": False}
+
+
+async def test_launcher_stop_message_is_bounded_and_exposed() -> None:
+    async with relay_subprocess() as base, httpx.AsyncClient(base_url=base) as c:
+        s = await _setup(c)
+        async with launcher(base, [_prof()]) as fl:
+            lid, _agent = await _launched_agent(c, s, fl)
+            await _drain(c, s.sid, s.coord_token)
+            raw = "opencode exited 1: \x1b[31mmodel not found\x07 " + "x" * 400
+            await fl.send({"type": "stopped", "launch_id": lid, "reason": "runtime_failed",
+                           "message": raw})
+            await _until(lambda: _is_status(c, s, lid, "stopped"))
+            st = await _status(c, s.sid, s.coord_token, lid)
+            assert st["reason"] == "runtime_failed"
+            msg = st["message"]
+            assert msg.startswith("opencode exited 1: ?[31mmodel not found? ")
+            assert len(msg) == 300 and "\x1b" not in msg
+
+            events: list[dict[str, Any]] = []
+
+            async def has_event() -> bool:
+                events.extend(await _drain(c, s.sid, s.coord_token))
+                return any(i["name"] == "agent.stopped" for i in events)
+
+            await _until(has_event)
+            stopped = next(i for i in events if i["name"] == "agent.stopped")
+            assert stopped["payload"]["message"] == msg
+            # an older launcher (no message): nothing added
+            lid2, _ = await _launched_agent(c, s, fl)
+            await fl.send({"type": "stopped", "launch_id": lid2, "reason": "max_idle_s"})
+            await _until(lambda: _is_status(c, s, lid2, "stopped"))
+            assert "message" not in await _status(c, s.sid, s.coord_token, lid2)
