@@ -4,7 +4,6 @@ name: release
 #     repository, workflow `release.yml`, environment `pypi`)
 #   - GitHub release with the wheel and sdist
 #   - ghcr.io/reinventyoursolutions/sessionweave-broker:<tag> and :latest
-#   - optional: repository_dispatch to sessionweave-e2e (secret E2E_DISPATCH_TOKEN)
 # No upload-artifact: Actions artifact storage shares the account quota with GHCR.
 on:
   push:
@@ -89,16 +88,3 @@ jobs:
           tags: |
             ghcr.io/reinventyoursolutions/sessionweave-broker:${{ github.ref_name }}
             ghcr.io/reinventyoursolutions/sessionweave-broker:latest
-
-  notify-e2e:
-    needs: [pypi-and-release, image]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Trigger the cross-module e2e (skipped without E2E_DISPATCH_TOKEN)
-        env:
-          GH_TOKEN: ${{ secrets.E2E_DISPATCH_TOKEN }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then echo "E2E_DISPATCH_TOKEN not set; skipping"; exit 0; fi
-          gh api repos/ReInventYourSolutions/sessionweave-e2e/dispatches \
-            -f event_type=module-release \
-            -f "client_payload[module]=broker" -f "client_payload[ref]=$GITHUB_REF_NAME"
