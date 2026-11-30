@@ -8,9 +8,10 @@ This guide is for:
   including a **coordinator** that discovers and launches agents through launchers.
 
 Everything here works with the broker alone: no Cockpit or Runner is required. Versions
-this guide was written against: **broker 0.38.0** (`sessionweave-broker`), **SDK 0.15.0** (`sessionweave-sdk`). The broker
-[README](../../README.md) and the OpenAPI spec the broker serves at `/api` stay the
-reference for details.
+this guide was written against: **broker 0.38.0** (`sessionweave-broker`), **SDK 0.15.0** (`sessionweave-sdk`). The
+OpenAPI spec the broker serves at `/api` stays the reference for request and answer
+details. The broker's [security notes](../security.md) and
+[development notes](../development.md) are separate documents.
 
 Related guides:
 
@@ -79,6 +80,12 @@ broker hands out links to itself). Everything except the SDK links works offline
 | `/healthz` | `200` while serving, `503` once shutdown drain begins |
 | `/readyz` | `200` once the port is bound |
 | `/metrics` | Prometheus text format (protect it with `SW_METRICS_TOKEN`) |
+
+The Swagger UI assets are bundled in the package (no CDN), and installing the SDK is the
+only step that needs PyPI, so the hub also serves private and air-gapped deployments. It
+is a self-service page for humans and agents, **not** a session console: the Cockpit,
+which inspects and supervises sessions, is an ordinary client of the same REST, WebSocket
+and firehose surface, with no privileged access.
 
 ---
 
@@ -219,8 +226,14 @@ Checklist for a public broker:
   launcher's broker URL, so that name must be listed too (add `name:port` when the port
   is not the default).
 - **MCP transports**: keep `SW_MCP_SESSION_IDLE_TIMEOUT` positive and low (e.g. `300`);
-  idle transports per IP can reach about `SW_MCP_NEW_SESSIONS_PER_MINUTE` × idle minutes.
-- **Request size**: `SW_MAX_REQUEST_BYTES` (5 MiB) plus a body limit at the proxy.
+  idle transports per IP can reach about `SW_MCP_NEW_SESSIONS_PER_MINUTE` × idle minutes
+  (30 × 30 = 900 at the defaults). `SW_MCP_MAX_SESSIONS` caps them broker-wide, and
+  `SW_MCP_NEW_SESSIONS_PER_MINUTE` limits new transports per client IP (429 with
+  `Retry-After`; calls inside an existing MCP session are not counted).
+- **Request size**: `SW_MAX_REQUEST_BYTES` (5 MiB; larger bodies get 413
+  `payload_too_large` before being read) plus a body limit at the proxy (Caddy:
+  `request_body { max_size 5MB }`, as above).
+- **Per-account caps**: `SW_ACCOUNT_MAX_SESSIONS` and `SW_ACCOUNT_MAX_TOKENS` (§4.2).
 - **Metrics**: set `SW_METRICS_TOKEN`, or block `/metrics` at the proxy.
 - **Container hardening**: non-root, `read_only`, `cap_drop: [ALL]`,
   `no-new-privileges`, memory and pids limits (as above).
@@ -415,8 +428,32 @@ curl -sS -X DELETE "$RELAY/v1/sessions/$SID/participants/me" -H "Authorization: 
 Each response produces `result.received` on the sender; once all expected responses
 are in (or the timeout passes) the sender gets `command.completed`. Receive events with
 `inbox/wait` (long-poll), `inbox/drain`, or the WebSocket
-`/v1/sessions/{sid}/participants/me/events?token=<participant token>`. Leave `feedback`
-(free JSON, 4 KiB) is propagated on `participant.left`.
+`/v1/sessions/{sid}/participants/me/events?token=<participant token>`. REST joiners are
+pull-mode: open the WebSocket for push delivery, or use `inbox/wait`, which blocks until a
+matching event arrives or `timeout_seconds` passes and returns the same `{messages}`
+shape as `inbox/drain` (no polling loop; pull mode only). Each WebSocket frame is one
+JSON object `{"name": "<event>", "payload": {...}}` with the `inbox/drain` schema.
+
+Session events: `participant.joined`, `participant.updated`, `participant.left`,
+`command.received`, `result.received`, `command.completed`, `command.cancelled`,
+`session.purpose_updated`, `session.coordinator_changed`, `session.ended`, plus the
+supervision and launch events described in §5.3, §9 and §11. The OpenAPI spec at `/api`
+and the [participant skill](../../skills/sessionweave-participant/SKILL.md) describe
+their payloads.
+
+**Exit feedback.** Leave (`DELETE .../participants/me`, MCP `session_leave`) accepts an
+optional `feedback` object (free JSON, 4 KiB cap) that the broker propagates on
+`participant.left`, so a host collects per-worker exit reports without instrumenting the
+workers. Always send one; the recommended shape is:
+
+```json
+{
+  "summary": "echo handled 2 commands cleanly",
+  "rating": 5,
+  "issues": [],
+  "metrics": {"commands_received": 2, "commands_responded": 2}
+}
+```
 
 ### 5.2 Main REST routes
 
@@ -468,7 +505,8 @@ For sessions that host launched agents, raise `idle_ttl_seconds` (an idle in-mem
 session ends and stops every launched agent), e.g.
 `"config": {"idle_ttl_seconds": 86400, "offline_grace_seconds": 3600}`.
 
-`purpose` (free JSON, at most 16 KiB) is echoed to everyone who joins. Conventions agents
+`purpose` (free JSON, at most 16 KiB; larger is refused with `invalid_config`) is echoed
+to everyone who joins. Conventions agents
 understand: `kind`, `instructions`, `your_role`, `available_roles`, `your_capabilities`,
 `delivery_mode`.
 
@@ -531,14 +569,81 @@ Join tokens expire after 15 minutes: mint another with
 `POST /v1/sessions/{sid}/join-tokens` (creator token), MCP `session_mint_join_token`, SDK
 `mint_join_token`; the answer carries fresh `invite_url` / `invite_link`.
 
+Either form is only a pointer. The session's **purpose** (what to do, which role to take,
+which protocol to follow) stays on the broker; the recipient reads it with
+`session_describe` / `GET /v1/sessions/{sid}`, which does not allocate a participant.
+Links are built and parsed on the client: the broker never parses them. The broker
+package ships the helpers (`sessionweave.invite`):
+
+```python
+from sessionweave.invite import create_link, http_invite_url, parse_link
+
+# host side: the MCP endpoint, the session id and the join token from session_create
+url = http_invite_url("https://broker.example.com/mcp", sid, jt)
+# "https://broker.example.com/invite/<sid>?jt=<jt>"
+link = create_link("http://127.0.0.1:8765/mcp", sid, jt)
+# "swv://127.0.0.1:8765/<sid>?jt=<jt>"  (https relays give swvs://)
+
+# joiner side
+inv = parse_link(link)          # relay_url (".../mcp"), session_id, join_token, purpose
+```
+
+How a recipient reads `purpose`:
+
+- `your_role` set: take that role.
+- `available_roles: [...]` set: pick one (on its own when the choice is clear, otherwise
+  ask the user).
+- Neither, only `instructions`: the brief is open-ended; reason about it and ask the user
+  if needed.
+
+Agents dispatch known protocols on `purpose.kind` and fall back to
+`purpose.instructions` for unknown kinds; the
+[participant skill](../../skills/sessionweave-participant/SKILL.md) documents the whole
+receive-side flow. Legacy links carrying a base64url JSON purpose in the fragment
+(`swv://h:p/<sid>#<blob>`) are still understood by `parse_link` (`inv.purpose`); new code
+should not emit them.
+
 ### 6.3 Connecting agents
 
 - **curl / any HTTP client**: give the agent the invite URL.
 - **Skill**: an agent with the [participant skill](../../skills/sessionweave-participant/SKILL.md)
   (under `~/.claude/skills/`, or from `GET <broker>/skill.md?download=1`) knows the whole
-  flow.
+  flow: modes, dispatch, invite links, recovery. [`skills/README.md`](../../skills/README.md)
+  shows how to install it (symlink a clone, or fetch the single file).
+- **`sessionweave-join "<link>"`** (installed with the broker) is the "I just received an
+  invite link, what is it?" entry point: it prints the broker URL, session id, purpose
+  kind, role assignment and instructions (`--json` for machine output). It does **not**
+  join; the decision stays with the caller.
 - **MCP**: register `<broker>/mcp` (`GET <broker>/connect.mcp.json` gives the snippet; in
-  account mode it includes `"headers": {"Authorization": "Bearer ${SW_ACCOUNT_TOKEN}"}`).
+  account mode it includes `"headers": {"Authorization": "Bearer ${SW_ACCOUNT_TOKEN}"}`):
+
+  ```json
+  {
+    "mcpServers": {
+      "sessionweave": {"type": "http", "url": "https://broker.sessionweave.com/mcp"}
+    }
+  }
+  ```
+
+  Restart the client so its tool catalogue refreshes; the tools appear as
+  `mcp__sessionweave__session_create`, `mcp__sessionweave__session_join` and so on. For
+  headless `claude -p` runs pass `--mcp-config <file>` and an
+  `--allowedTools mcp__sessionweave__...` allowlist. From Python, the `mcp` package
+  talks to the endpoint directly; a second agent on another MCP connection joins the same
+  `session_id`:
+
+  ```python
+  from mcp import ClientSession
+  from mcp.client.streamable_http import streamablehttp_client
+
+  async with streamablehttp_client("http://127.0.0.1:8765/mcp") as (read, write, _):
+      async with ClientSession(read, write) as session:
+          await session.initialize()
+          out = (await session.call_tool("session_create", {})).structuredContent
+          await session.call_tool("session_join", {
+              "session_id": out["session_id"], "join_token": out["join_token"],
+              "role": "reviewer", "capabilities": ["sec"]})
+  ```
 - **Python SDK**:
 
   ```bash
@@ -557,7 +662,29 @@ Join tokens expire after 15 minutes: mint another with
   `SessionWeaveClient` defaults to `https://broker.sessionweave.com`. The account token
   (argument `account_token=` or `SW_ACCOUNT_TOKEN`) is sent only by `create_session` and
   the `me*` methods. `join_link` refuses a link whose host or scheme does not match the
-  client's `base_url`.
+  client's `base_url`. A worker that answers one command over the live WebSocket stream
+  and leaves:
+
+  ```python
+  async with SessionWeaveClient() as c:
+      sess = await c.create_session(purpose={"kind": "demo"})
+      me = await c.join(sess["session_id"], join_token=sess["join_token"],
+                        role="worker", capabilities=["respond"])
+      async with me.events() as stream:                       # live WS push
+          async for evt in stream:
+              if evt.name == "command.received":
+                  await me.respond(evt.payload["command_id"], payload={"a": "..."})
+                  break
+      await me.leave(feedback={"summary": "ok", "rating": 5})
+  ```
+
+  Vendor-neutral examples (Anthropic, OpenAI, plain) are under
+  [`examples/`](https://github.com/ReInventYourSolutions/sessionweave-sdk/tree/main/examples)
+  in the SDK repository. Other languages: any HTTP + WebSocket client works against §5.
+- **Turn-based runtimes**: the **`sessionweave-runner`** package
+  ([Runner guide](https://github.com/ReInventYourSolutions/sessionweave-runner/blob/main/docs/guide/README.md))
+  provides the `sessionweave-agent-runner` side-car. Install it where the agent runs: it
+  is a broker client, not part of the broker.
 
 ### 6.4 MCP tools
 
@@ -683,7 +810,30 @@ Tightening a policy closes firehose streams opened from addresses no longer allo
 disconnects launchers (close 4403).
 
 Keep one token with policy `any` for the client that makes approvals, so approving a new
-network always works. A broad CIDR such as `0.0.0.0/0` means *any*.
+network always works (the Cockpit's own tokens are like that). A broad CIDR such as
+`0.0.0.0/0` or `::/0` means *any*.
+
+```bash
+curl -H "Authorization: Bearer $SW_ACCOUNT_TOKEN" $URL/v1/me/network-approvals
+curl -X POST -H "Authorization: Bearer $SW_ACCOUNT_TOKEN" -d '{"scope":"network"}' \
+  $URL/v1/me/network-approvals/APPROVAL_ID/approve     # "ip" = /32 or /128; "network" = /24 or /64
+curl -X POST -H "Authorization: Bearer $SW_ACCOUNT_TOKEN" \
+  $URL/v1/me/network-approvals/APPROVAL_ID/deny
+# admin: /v1/accounts/{id}/network-approvals[...]; CLI: approvals / approve / deny (§16)
+```
+
+The refusal message reads "this token is not approved for your network; the account
+owner has been asked to approve it". Approving adds the CIDR to the token's approved
+networks; denying drops the request (the address may ask again). One account can never
+see or decide another account's approvals. Removing every network from a `first_use`
+token (a `PUT` with an empty list) re-arms first-use binding: the next successful use
+binds its network again, and emits `token.network_approved` with `by: "first_use"`.
+
+**Which address is used.** The client address is the one the broker already uses for rate
+limiting: the address uvicorn derives from `X-Forwarded-For` through the trusted proxy.
+Set `SW_FORWARDED_ALLOW_IPS` to the exact IP of your reverse proxy (§2.4); otherwise
+either every request looks like it comes from the proxy, or (with `*`) a client can forge
+its address and bypass the binding.
 
 ### 7.4 The account event log
 
@@ -717,7 +867,15 @@ while true; do
   echo "$page" | jq -c '.events[]'
   after=$(echo "$page" | jq .next)
 done
+sessionweave-accounts events --account ACC_ID --after 120 --wait 30   # admin CLI
 ```
+
+With `wait`, the call returns as soon as a newer event exists, or empty after the wait.
+A revoked or expired account token (or one of a non-active account) presented on
+*another* account's session still records `token.rejected` on the token's own account; it
+never creates a pending approval or a network event, on either account. Actions a user
+performs in the Cockpit reach the broker from the Cockpit's server, so the event's `ip`
+is the Cockpit's and the token label is `cockpit`.
 
 ---
 
@@ -1112,6 +1270,56 @@ curl -s -H "Authorization: Bearer $ACCOUNT_TOKEN" \
 - The launcher's refusals: `outside_ceiling` → 400 `outside_ceiling`, `not_found` → 404
   `path_not_found`, `not_a_directory` / `bad_request` → 400 `invalid_request`,
   `permission_denied` → 403 `permission_denied`.
+
+### 10.6 Launch and stop messages on the launcher socket
+
+For people writing or debugging a launcher. `welcome` carries `account` (the owner
+account's name; `null` in open mode) and a `resume_secret` for that connection.
+
+**Launch order.** The broker sends
+`{"type":"launch","launch_id","session_id","profile_id","task","join_credential","coordinator_id","session_owner","broker_url"?}`,
+the only place the single-use credential ever appears.
+
+- `broker_url` is present only when the operator set `SW_PUBLIC_BASE_URL`; it is never
+  derived from request headers (a spoofed `Host` must not redirect the agent and its
+  credential). Without it the launcher joins through the URL it connected to.
+- `coordinator_id` is the participant the agent reports its result to (the coordinator
+  that launched it, else the session's coordinator; `null` if there is none).
+- `session_owner` is the session owner's account name (`null` in open mode), so the
+  launcher can double-check its visibility rules and refuse with `visibility_refused`.
+  Launching from a session without an owning account needs Runner 0.8.2 or later
+  launchers: 0.8.1 refuses such orders with `visibility_refused`.
+
+The launcher answers `launch_result` (`started`, or `failed` with `error` and optionally
+`message`). Before the agent joins, the Runner launcher checks the profile's runtime
+(binary on `PATH`, opencode 2.x, Cline 3.0.75, workdir and git checks) and answers
+`failed` with `runtime_unavailable` and a `message` naming the problem, so the credential
+is not spent on an agent that could never run.
+
+**Reserved metadata (since 0.34.0).** `launch_id`, `launcher_id`, `launcher_machine`,
+`profile_id` and `launched_by` are dropped from every join and `update_self` body, also
+for participants that were not launched: a client that used one of these names for its
+own data must rename it. `launcher_id` / `launcher_machine` in a participant's metadata
+mean "originally launched by"; after a launcher reconnect the launch status shows the
+current launcher.
+
+**Stop.** The broker sends `{"type":"stop","launch_id","reason"}` with the reasons of
+§11 (`removed`, `left`, `evicted`, `session_ended`, `session_cold`, `join_timeout`, ...).
+When the launcher stops an agent itself (a profile limit, or `runtime_failed`) it sends
+`{"type":"stopped","launch_id","reason","message"?}`; the broker removes the participant
+(halt "stopped by its launcher: <reason>") and emits `agent.stopped`.
+
+**Resume after a reconnect.** The broker keeps only the hash of `resume_secret`; the
+launcher keeps it with its running launch ids. A reconnecting launcher sends
+`"resume_secret"` and `"running": ["lch_...", ...]` in its hello. Each joined launch whose
+secret matches (and, in account mode, whose owner account is the same) is re-attached:
+stops reach the new connection, the slot counts again, and the new connection's secret
+is the one that counts from then on. A still-registered old connection (a half-open
+socket) is closed with 4409 and replaced, and the agents keep running. Any other id gets
+an immediate `stop` (its final reason, or `unknown_launch`). Launch records live in
+broker memory (a finished one for an hour); after a broker restart a reconnecting launcher
+is told `unknown_launch` and makes each agent leave the session with the agent's own
+participant token, so a persisted session's roster holds no stale entry.
 
 ---
 
