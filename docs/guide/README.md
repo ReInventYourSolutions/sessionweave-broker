@@ -42,6 +42,7 @@ Contents
 16. [Broker from the command line](#16-broker-from-the-command-line)
 17. [MCP tools reference](#17-mcp-tools-reference)
 18. [Composed sessions](#18-composed-sessions)
+19. [Approvals](#19-approvals)
 
 ---
 
@@ -707,6 +708,8 @@ should not emit them.
 | `account_me`, `account_tokens`, `account_token_create`, `account_token_revoke`, `account_token_networks`, `account_approvals`, `account_approve`, `account_deny` | your account's tokens, networks and approvals (§7) |
 | `admin_accounts`, `admin_account`, `admin_token_create`, `admin_token_revoke`, `admin_token_networks`, `admin_approvals`, `admin_approve`, `admin_deny` | administration with the admin token (§7) |
 | `machines_list`, `machine_get`, `definition_deploy`, `definition_remove`, `machine_forget`, `machine_browse`, `machine_processes` | machines and agent definitions (§10.4, §10.5) |
+| `approval_request`, `approval_wait` | a launched agent asks before an operation and waits for the answer (§19) |
+| `approval_list`, `approval_decide`, `approval_mode` | a decider lists, approves or denies, and switches a running agent's mode (§19) |
 
 Creator-level tools take the token as an argument (`creator_token`, `token` or
 `participant_token`, depending on the tool) or, when omitted, from the MCP connection's
@@ -1475,6 +1478,21 @@ Reused: `launcher_offline` (409; the coordinator's machine is not connected),
 `launch_not_found` (a member that is not one of the composition's launches, or the
 coordinator itself), `permission_denied`, `invalid_request`, `payload_too_large`.
 
+### 12.6 Approvals
+
+| code | HTTP | when |
+|---|---|---|
+| `approval_not_found` | 404 | unknown id, another session's id, pruned, or forgotten by a broker restart (the agent must treat it as "do not do it") |
+| `approval_decided` | 409 | approve or deny on a request that is not pending any more (the status is unchanged) |
+| `approval_forbidden` | 403 | a non-decider on a decider route; an agent reading another agent's request |
+| `approval_not_launched_agent` | 403 | asking by anyone but a participant whose joined launch is in the session |
+| `approval_pending_limit` | 429 | the agent already has `SW_APPROVAL_PENDING_MAX` pending requests, or sent more than 60 requests in a rolling 60 s |
+| `approval_invalid` | 400 | a bad type, description, reason, decision, mode, state, `wait` or body |
+
+Reused: `launch_not_found` (404; `approval-mode` for an unknown or not running launch),
+`launcher_capability_missing` (409; deploying `by_type` or `always` to a Runner without the
+`approvals` feature), `permission_denied`, `session_not_found`.
+
 ---
 
 ## 13. Troubleshooting
@@ -1557,6 +1575,7 @@ in `/mcp` is accepted). The command decides which credential it needs:
 |---|---|---|
 | admin | `--admin-token` / `SW_ADMIN_TOKEN` (the relay admin token) | `create`, `list`, `show`, `tokens`, `enable`, `disable`, `delete`, `token-create`, `token-revoke`, `token-networks`, `approvals`, `approve`, `deny`, `events` |
 | user | `--token` / `SW_ACCOUNT_TOKEN` (one of your account tokens, `swa_...`) | `me`, `my-tokens`, `my-token-create`, `my-token-revoke`, `my-token-networks`, `my-approvals`, `my-approve`, `my-deny`; composed sessions as their operator (§18): `compositions`, `composition-start`, `composition-show`, `composition-report`, `composition-close`, `composition-answer`, `composition-extend`, `composition-update`, `composition-pause`, `composition-resume`, `composition-member`, `composition-order` |
+| decider | `--token` / `SW_ACCOUNT_TOKEN`: the owner account's token, the session's creator token or a supervisor token; or `--admin-token` / `SW_ADMIN_TOKEN` | approvals of one session (§19): `session-approvals`, `session-approve`, `session-deny`, `session-approval-mode` |
 | none | — | `definition-template coordinator --workdir DIR [--runtime R] [--model M] [--run-as USER]` |
 
 Giving the wrong kind is a clear error (for example `me` with only the admin token, `list`
@@ -1622,6 +1641,19 @@ are shown as `\xNN`, so it cannot drive your terminal; piped or with `--out FILE
 the exact bytes. JSON output (for example questions and alerts in `composition-show`)
 escapes them anyway.
 
+Approvals ([§19](#19-approvals)): the decider's credential is the owner account's token, the
+session's creator token or a supervisor token (`--token`), or the admin token
+(`--admin-token`).
+
+```bash
+sessionweave-accounts session-approvals SID [--all]            # pending (or all kept) requests and agents' modes
+sessionweave-accounts session-approve SID agr_... --reason "ok"
+sessionweave-accounts session-deny SID agr_... --reason "not now"
+sessionweave-accounts session-approval-mode SID LAUNCH_ID always   # definition | auto | always
+```
+
+The request text is written by an agent: control characters in it are shown escaped.
+
 ### 16.2 Administration (admin token)
 
 ```bash
@@ -1681,7 +1713,7 @@ The reference below is generated from the tools the broker registers.
 
 <!-- mcp-tools-reference:begin (generated by tests/unit/test_guide_mcp_reference.py) -->
 
-The broker registers 66 tools. Errors come back as an MCP tool error whose text is `<code>: <message>`; the codes are listed in [§12](#12-error-codes).
+The broker registers 71 tools. Errors come back as an MCP tool error whose text is `<code>: <message>`; the codes are listed in [§12](#12-error-codes).
 
 ### Sessions
 
@@ -3012,6 +3044,103 @@ Deploy it on one of your machines (definition_deploy with definition_id
 "coordinator") to get a default coordinator. Returns {"definition"}. Same
 as REST GET /v1/definition-templates/coordinator. No credential.
 
+### Approvals
+
+#### `approval_decide`
+
+Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header).
+
+| input | type | required | description |
+|---|---|---|---|
+| `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
+| `request_id` | string | yes | The request_id (agr_ followed by 16 hex characters) from approval_request or approval_list. |
+| `decision` | "approve" \\| "deny" | yes | approve lets the agent go ahead; deny tells it not to. |
+| `reason` | string | no | Optional explanation shown to the agent, at most 500 characters. |
+| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+
+Approve or deny a pending approval request, as a decider.
+
+Returns the request. Errors: approval_not_found, approval_decided (already
+decided, expired or cancelled), approval_forbidden (not a decider). Same as
+REST POST /v1/sessions/{sid}/approvals/{rid}/approve or /deny.
+
+#### `approval_list`
+
+Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header).
+
+| input | type | required | description |
+|---|---|---|---|
+| `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
+| `state` | "pending" \\| "all" | no | pending (default): only requests waiting for a decision; all: every request the broker still keeps (final ones for an hour). |
+| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+
+List a session's approval requests and its agents' modes, as a decider.
+
+Returns {"requests": [...], "agents": [{"launch_id", "participant_id",
+"profile_id", "machine", "definition_mode", "types", "mode"}]} where mode is
+the runtime override (definition, auto or always). Same as REST GET
+/v1/sessions/{sid}/approvals. Errors: approval_forbidden (not a decider).
+
+#### `approval_mode`
+
+Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header).
+
+| input | type | required | description |
+|---|---|---|---|
+| `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
+| `launch_id` | string | yes | The running agent's launch_id (from approval_list agents). |
+| `mode` | "definition" \\| "auto" \\| "always" | yes | definition: follow the agent definition; auto: approve every request at once (and approve the pending ones); always: every operation needs a decision. |
+| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+
+Switch a running agent's approval mode at runtime, as a decider.
+
+Returns the agent entry. The agent's types never change. Switching to auto
+approves its pending requests (decided_by.role "mode"). Cooperative: an
+always override does not stop root commands of an auto definition. Same as
+REST PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode. Errors:
+launch_not_found (unknown or not running), approval_forbidden.
+
+#### `approval_request`
+
+Credential: `participant_token`: the launched agent's own participant token (or the Bearer header).
+
+| input | type | required | description |
+|---|---|---|---|
+| `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
+| `type` | string | yes | What kind of operation you are about to do: one of the types your launch instructions list (by_type), or a short label (always); 1..100 characters. |
+| `description` | string | yes | What you are about to do and why, at most 2000 characters. Never put secrets in it. |
+| `participant_token` | string | no | Your participant_token (the launched agent's own credential). May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+
+Ask the operator for approval before an operation, as a launched agent.
+
+Cooperative: nothing stops an operation you do not ask about. Returns the
+request {"request_id", "status", ...}: "approved" at once when your mode is
+auto, else "pending": call approval_wait until the status is not "pending".
+Only "approved" means go ahead; "denied", "expired", "cancelled" or any
+error (including approval_not_found after a broker restart) means do not do
+it. At most 5 pending (SW_APPROVAL_PENDING_MAX) and 60 requests a minute
+per agent (approval_pending_limit). Same as REST POST
+/v1/sessions/{sid}/approvals.
+
+#### `approval_wait`
+
+Credential: `participant_token`: the requesting agent's participant token, or a decider's credential (or the Bearer header).
+
+| input | type | required | description |
+|---|---|---|---|
+| `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
+| `request_id` | string | yes | The request_id (agr_ followed by 16 hex characters) from approval_request or approval_list. |
+| `wait_s` | number | no | How long to wait for the outcome, 0..30 seconds (default 30); longer values are cut to 30. |
+| `participant_token` | string | no | Your participant_token (the launched agent's own credential). May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+
+Read your approval request, waiting while it is pending.
+
+Returns the request; status "pending" after wait_s means ask again. Only
+"approved" means go ahead; "denied", "expired", "cancelled" or an error
+(approval_not_found: unknown, pruned or forgotten by a broker restart)
+means do not do it. A decider's credential reads any request of the
+session. Same as REST GET /v1/sessions/{sid}/approvals/{rid}?wait=.
+
 <!-- mcp-tools-reference:end -->
 
 ---
@@ -3270,3 +3399,81 @@ reach it are counted per composition and source address (then 429).
 
 Open mode is LAN-only trust: anyone who reaches the broker may read an open-mode
 composition; fetching its report, closing it and intervening still need its creator token.
+
+---
+
+## 19. Approvals
+
+A launched agent can be told to ask before it does certain things. The agent calls
+`approval_request`, an operator (or another decider) approves or denies, and the agent
+carries on or not. This is how an operator keeps a say in what an unattended agent does,
+without watching it.
+
+**Cooperative: the agent asks; nothing intercepts operations.** Approvals rely on the agent
+asking before it acts: an agent that misjudges or skips a request is not stopped. Only the
+limits (files, folders, network) are enforced.
+
+### 19.1 Modes
+
+The agent definition says when to ask: `approval: {"mode", "types"}`.
+
+| mode | the agent asks |
+|---|---|
+| `auto` | never: a request is approved at once |
+| `by_type` | before operations of the listed `types` (1..20 labels, fixed in the definition) |
+| `always` | before every operation it carries out |
+
+A decider can override the mode of a running agent: `definition` (follow the definition),
+`auto` or `always` (`PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode`, MCP
+`approval_mode`, CLI `session-approval-mode`). The types never change. Switching to `auto`
+approves the agent's pending requests (`decided_by.role` is `mode`).
+
+- The agent's mode comes from the stored definition's **latest saved revision**: a save not
+  yet applied on the launcher already changes the broker's answer.
+- A legacy definition with `approval.policy` `listed` or `always` is refused, or shown as
+  rejected: save it again with `approval.mode`. Deploying `by_type` or `always` to a Runner
+  without the `approvals` feature answers 409 `launcher_capability_missing`; queued ones
+  become rejected until re-deployed after the Runner upgrade.
+- Root commands (the `swv-root` privileged list) are refused while the definition's mode is
+  not `auto`. A runtime override to `always` does **not** stop root commands of an `auto`
+  definition: approvals are cooperative.
+
+### 19.2 The agent's side
+
+| step | REST | MCP |
+|---|---|---|
+| ask `{type, description}` (never secrets; secret-like values are redacted) | `POST /v1/sessions/{sid}/approvals` | `approval_request` |
+| wait (`wait` 0..30 s) until the status is not `pending` | `GET /v1/sessions/{sid}/approvals/{rid}?wait=30` | `approval_wait` |
+
+Only `approved` means go ahead. `denied`, `expired`, `cancelled` or any error means do not do
+it. That includes `approval_not_found`: requests live in broker RAM, so a restart forgets
+them. The agent also gets the session event `approval.decided` `{request_id, status}`.
+
+Limits: a request waits `SW_APPROVAL_TIMEOUT_S` (default 1800 s, 5..86400) and then expires;
+at most `SW_APPROVAL_PENDING_MAX` pending per agent (default 5, 1..50); at most 60 requests a
+minute per agent (429 `approval_pending_limit`). Final requests are kept for an hour, at most
+500 per session. Ending the agent's launch cancels its pending requests.
+
+### 19.3 The decider's side
+
+Deciders: the session's creator token, a supervisor token, the owner account's token and the
+admin token. A participant (the agent included) is `approval_forbidden`.
+
+| step | REST | MCP | CLI |
+|---|---|---|---|
+| list requests and agents | `GET /v1/sessions/{sid}/approvals?state=pending\|all` | `approval_list` | `session-approvals SID [--all]` |
+| approve or deny `{reason?}` | `POST …/approvals/{rid}/approve` or `/deny` | `approval_decide` | `session-approve`, `session-deny` |
+| switch a mode | `PUT …/launches/{launch_id}/approval-mode {"mode"}` | `approval_mode` | `session-approval-mode` |
+
+Racing decisions: exactly one wins, the other gets 409 `approval_decided`. `approval-mode`
+for an unknown or not running launch is the existing 404 `launch_not_found`. The list
+carries, per agent, `definition_mode`, `types` and the override `mode`.
+
+### 19.4 Events
+
+Account events to the session's owner (none in open mode): `approval.pending` `{session_id,
+request_id, launch_id, profile_id, machine, type, expires_at_ms}` (never the description),
+`approval.decided` `{session_id, request_id, status, by_role}` and `approval.mode`
+`{session_id, launch_id, mode, by_role}`. A request approved at once in `auto` mode emits no
+account event.
+

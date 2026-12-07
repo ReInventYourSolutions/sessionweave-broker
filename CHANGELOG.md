@@ -5,6 +5,29 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+Approvals (0.39.0): an agent asks before it acts, a decider answers. Cooperative: nothing
+intercepts operations; only the definition's limits (files, folders, network) are enforced.
+See the guide's new §19.
+
+- **Definition field `approval: {mode, types}`** with mode `auto`, `by_type` or `always`;
+  the old `{policy, patterns}` is accepted only for `auto` (`listed`/`always` are refused:
+  save again with `approval.mode`). Deploying `by_type`/`always` to a Runner without the
+  `approvals` feature is 409 `launcher_capability_missing`.
+- **Approval requests** (`ApprovalManager`, RAM only): `POST /v1/sessions/{sid}/approvals`,
+  `GET .../approvals[/{rid}?wait=]`, `POST .../approvals/{rid}/approve|deny`,
+  `PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode` (`definition`, `auto`,
+  `always`; `auto` approves the pending ones). Timeout `SW_APPROVAL_TIMEOUT_S` (1800 s),
+  pending max `SW_APPROVAL_PENDING_MAX` (5), 60 requests a minute per agent. Deciders:
+  creator, supervisor, owner account and admin tokens. New error codes `approval_decided`,
+  `approval_forbidden`, `approval_not_launched_agent`, `approval_pending_limit`,
+  `approval_invalid`.
+- **Events**: account `approval.pending` (no description), `approval.decided`,
+  `approval.mode`; session event `approval.decided` to the requesting agent.
+- **MCP tools** (66 to 71): `approval_request`, `approval_wait`, `approval_list`,
+  `approval_decide`, `approval_mode`.
+- **CLI**: `sessionweave-accounts session-approvals`, `session-approve`, `session-deny`,
+  `session-approval-mode`.
+
 ## [0.38.0]
 
 Composed sessions: a user composes a session from the agent registry (coordinator, team,

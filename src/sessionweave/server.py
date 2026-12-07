@@ -25,7 +25,7 @@ from starlette.routing import Mount, Route
 
 from sessionweave import __version__, accounts_api, compositions_api, machines_api
 from sessionweave import composition_actions as actions
-from sessionweave.access import AuthFailureLimiter, admin_matches
+from sessionweave.access import AuthFailureLimiter, admin_matches, resolve_principal
 from sessionweave.account_events import (
     EventLog,
     RequestClientMiddleware,
@@ -34,6 +34,7 @@ from sessionweave.account_events import (
 )
 from sessionweave.accounts import TOKEN_PREFIX as ACCOUNT_TOKEN_PREFIX
 from sessionweave.accounts import AccountStore, session_creation_mode
+from sessionweave.approvals_api import approval_actor_for_token
 from sessionweave.approvals_api import routes as approvals_routes
 from sessionweave.brief import BriefUpgrades
 from sessionweave.composer import PRUNE_INTERVAL_MS as COMPOSITION_PRUNE_INTERVAL_MS
@@ -409,6 +410,18 @@ CoordinatorTokenArg = Annotated[str | None, Field(
     description="The coordinator's participant_token (the composition's coordinator "
                 "only). May be omitted when it arrives as the MCP Authorization: Bearer "
                 "header (as for a launched coordinator). Keep it secret.")]
+
+ApprovalAgentTokenArg = Annotated[str | None, Field(
+    description="Your participant_token (the launched agent's own credential). May be "
+                "omitted when it arrives as the MCP Authorization: Bearer header. Keep it "
+                "secret.")]
+ApproverTokenArg = Annotated[str | None, Field(
+    description="The decider's credential: the session's creator_token, a supervisor token, "
+                "the owning account's token or the relay admin token. May be omitted when it "
+                "arrives as the MCP Authorization: Bearer header. Keep it secret.")]
+ApprovalRequestIdArg = Annotated[str, Field(
+    description="The request_id (agr_ followed by 16 hex characters) from approval_request "
+                "or approval_list.")]
 
 
 def _note_rate_limiter() -> NoteRateLimiter:
@@ -2416,6 +2429,132 @@ def _build_fastmcp(
         return await actions.alert(
             deps.compositions, composition_id, participant_token or _bearer_of(ctx),
             current_origin(_client_ip(ctx)), level=level, text=text)
+
+    @_tool("approval_request")
+    async def approval_request_tool(
+        session_id: SessionIdArg,
+        type: Annotated[str, Field(description=
+            "What kind of operation you are about to do: one of the types your launch "
+            "instructions list (by_type), or a short label (always); 1..100 characters."
+        )],
+        description: Annotated[str, Field(description=
+            "What you are about to do and why, at most 2000 characters. Never put secrets "
+            "in it."
+        )],
+        participant_token: ApprovalAgentTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Ask the operator for approval before an operation, as a launched agent.
+
+    Cooperative: nothing stops an operation you do not ask about. Returns the
+    request {"request_id", "status", ...}: "approved" at once when your mode is
+    auto, else "pending": call approval_wait until the status is not "pending".
+    Only "approved" means go ahead; "denied", "expired", "cancelled" or any
+    error (including approval_not_found after a broker restart) means do not do
+    it. At most 5 pending (SW_APPROVAL_PENDING_MAX) and 60 requests a minute
+    per agent (approval_pending_limit). Same as REST POST
+    /v1/sessions/{sid}/approvals.
+    """
+        sess = await deps.registry.get_or_raise(session_id)
+        principal = await resolve_principal(
+            deps, session_id, participant_token or _bearer_of(ctx),
+            source_ip=_client_ip(ctx))
+        return await deps.approvals.request(
+            sess, principal, type=type, description=description)
+
+    @_tool("approval_wait")
+    async def approval_wait_tool(
+        session_id: SessionIdArg,
+        request_id: ApprovalRequestIdArg,
+        wait_s: Annotated[float, Field(description=
+            "How long to wait for the outcome, 0..30 seconds (default 30); longer values "
+            "are cut to 30."
+        )] = 30.0,
+        participant_token: ApprovalAgentTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read your approval request, waiting while it is pending.
+
+    Returns the request; status "pending" after wait_s means ask again. Only
+    "approved" means go ahead; "denied", "expired", "cancelled" or an error
+    (approval_not_found: unknown, pruned or forgotten by a broker restart)
+    means do not do it. A decider's credential reads any request of the
+    session. Same as REST GET /v1/sessions/{sid}/approvals/{rid}?wait=.
+    """
+        sess = await deps.registry.get_or_raise(session_id)
+        principal = await resolve_principal(
+            deps, session_id, participant_token or _bearer_of(ctx),
+            source_ip=_client_ip(ctx))
+        return await deps.approvals.wait(sess, principal, request_id, wait_s)
+
+    @_tool("approval_list")
+    async def approval_list_tool(
+        session_id: SessionIdArg,
+        state: Annotated[Literal["pending", "all"], Field(description=
+            "pending (default): only requests waiting for a decision; all: every request "
+            "the broker still keeps (final ones for an hour)."
+        )] = "pending",
+        token: ApproverTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List a session's approval requests and its agents' modes, as a decider.
+
+    Returns {"requests": [...], "agents": [{"launch_id", "participant_id",
+    "profile_id", "machine", "definition_mode", "types", "mode"}]} where mode is
+    the runtime override (definition, auto or always). Same as REST GET
+    /v1/sessions/{sid}/approvals. Errors: approval_forbidden (not a decider).
+    """
+        sess, _actor = await approval_actor_for_token(
+            deps, session_id, token or _bearer_of(ctx), source_ip=_client_ip(ctx))
+        return deps.approvals.list(sess, state=state)
+
+    @_tool("approval_decide")
+    async def approval_decide_tool(
+        session_id: SessionIdArg,
+        request_id: ApprovalRequestIdArg,
+        decision: Annotated[Literal["approve", "deny"], Field(description=
+            "approve lets the agent go ahead; deny tells it not to."
+        )],
+        reason: Annotated[str | None, Field(description=
+            "Optional explanation shown to the agent, at most 500 characters."
+        )] = None,
+        token: ApproverTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Approve or deny a pending approval request, as a decider.
+
+    Returns the request. Errors: approval_not_found, approval_decided (already
+    decided, expired or cancelled), approval_forbidden (not a decider). Same as
+    REST POST /v1/sessions/{sid}/approvals/{rid}/approve or /deny.
+    """
+        sess, actor = await approval_actor_for_token(
+            deps, session_id, token or _bearer_of(ctx), source_ip=_client_ip(ctx))
+        return await deps.approvals.decide(sess, actor, request_id, decision, reason)
+
+    @_tool("approval_mode")
+    async def approval_mode_tool(
+        session_id: SessionIdArg,
+        launch_id: Annotated[str, Field(description=
+            "The running agent's launch_id (from approval_list agents)."
+        )],
+        mode: Annotated[Literal["definition", "auto", "always"], Field(description=
+            "definition: follow the agent definition; auto: approve every request at once "
+            "(and approve the pending ones); always: every operation needs a decision."
+        )],
+        token: ApproverTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Switch a running agent's approval mode at runtime, as a decider.
+
+    Returns the agent entry. The agent's types never change. Switching to auto
+    approves its pending requests (decided_by.role "mode"). Cooperative: an
+    always override does not stop root commands of an auto definition. Same as
+    REST PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode. Errors:
+    launch_not_found (unknown or not running), approval_forbidden.
+    """
+        sess, actor = await approval_actor_for_token(
+            deps, session_id, token or _bearer_of(ctx), source_ip=_client_ip(ctx))
+        return await deps.approvals.set_mode(sess, actor, launch_id, mode)
 
     @_tool("composition_extend")
     async def composition_extend_tool(

@@ -1213,6 +1213,27 @@ coordinator), `launch_not_found` (not a member of your composition), `compositio
 yet), `rate_limited` (too many orders: orders, member stops/restarts/replacements, updates,
 pauses and resumes share one budget).
 
+### 4.10 Approvals (asking before you act)
+
+Your launch instructions may say: before certain operations (or before every operation you
+carry out), ask first. Approvals are **cooperative**: nothing intercepts what you do, so
+asking is your part. Only the limits (files, folders, network) are enforced.
+
+1. `approval_request(session_id, type, description)` (`participant_token` if you have no
+   joined connection). `type` is one of the listed types, or a short label when you were told
+   to ask for everything; `description` says what you are about to do and why, never secrets.
+2. If `status` is `pending`, call `approval_wait(session_id, request_id, wait_s?)` (up to
+   30 s per call) until it is not `pending`. The session event `approval.decided
+   {request_id, status}` also arrives.
+3. **Only `approved` means go ahead.** `denied`, `expired`, `cancelled` or any error (including
+   `approval_not_found` after a broker restart) means do not do it: carry on without it or tell
+   the operator in the session. At most 5 pending requests and 60 per minute
+   (`approval_pending_limit`).
+
+Deciders (creator, supervisor, owner account, admin) use `approval_list(session_id, state?)`,
+`approval_decide(session_id, request_id, decision, reason?)` and `approval_mode(session_id,
+launch_id, mode)` (`definition`, `auto`, `always`; `auto` approves the pending requests).
+
 ## 5. When things go wrong
 
 ### 5.1 Disconnect and reconnect
@@ -1382,6 +1403,7 @@ token named in their row.
 | `composition_extend`, `composition_update`, `composition_pause`, `composition_resume` | `POST /v1/compositions/{cid}/extend`, `PATCH /v1/compositions/{cid}`, `POST …/pause`, `POST …/resume` | change the course: extend the time limit (bounded), change goal/expected (the end condition is operator-only), pause (halt; only the operator's pause stops the clock) and resume; `composition_report_deliver` takes `finish`, `composition_close` takes `grace_s`. |
 | `composition_ask`, `composition_answer`, `composition_alert` | `POST /v1/compositions/{cid}/questions`, `…/questions/{qid}/answer`, `…/alerts` | the coordinator asks the operator and waits for `composition.answer` (`timed_out`/`cancelled` is **not** consent) and raises alerts; the operator answers. Question, answer and alert text live in broker RAM only. |
 | `composition_member_stop`, `composition_member_restart`, `composition_member_replace`, `composition_order` | `POST /v1/compositions/{cid}/members/{launch_id}/stop\|restart\|replace`, `POST /v1/compositions/{cid}/orders` | the coordinator (or the operator) manages the team: stop, restart or replace a member, orders to a member or the `team`. |
+| `approval_request`, `approval_wait`, `approval_list`, `approval_decide`, `approval_mode` | `POST /v1/sessions/{sid}/approvals`, `GET …/approvals/{rid}?wait=`, `GET …/approvals`, `POST …/approvals/{rid}/approve\|deny`, `PUT …/launches/{launch_id}/approval-mode` | the launched agent asks before an operation and waits (only `approved` means go ahead; anything else, errors included, means do not); deciders list, decide and switch a running agent's mode — [§4.10](#410-approvals-asking-before-you-act). |
 
 ### 6.2 Notifications catalogue
 
