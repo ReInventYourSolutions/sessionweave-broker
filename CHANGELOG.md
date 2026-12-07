@@ -41,8 +41,8 @@ See the guide's new §19.
 - **Member restart/replace keeps an `always` override**: restarting a composition member,
   or replacing it with the same profile, carries over its `always` override and who set it
   (`auto` never carries over); another profile starts at `definition`. An `always` set by
-  the operator, a supervisor or the admin is also kept per session, machine and profile:
-  every new launch of that profile on that machine in the session (also a fresh
+  the operator, a supervisor or the admin is also kept per session and profile: every new
+  launch of that profile in the session, on any machine (also a fresh
   `agents_launch` by the coordinator) starts with it, over a coordinator's carried
   override; one of those deciders setting another mode clears it.
 - **Redaction**: `password`/`token`/`secret`/`key` values are also redacted after `:` and

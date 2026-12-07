@@ -476,7 +476,7 @@ async def test_operator_always_wins_over_a_coordinator_carry(
         _forbidden(exc)
 
 
-async def test_same_profile_on_another_machine_is_unaffected(tmp_path: Path) -> None:
+async def test_same_profile_on_another_machine_is_also_always(tmp_path: Path) -> None:
     async with core(tmp_path) as deps:
         t = await _team(deps, enabled=True)
         register(deps, 2, prof("obs"))
@@ -488,4 +488,6 @@ async def test_same_profile_on_another_machine_is_unaffected(tmp_path: Path) -> 
             broker_url=None, owner_name=None)
         other = deps.launches.get(made["launch_id"])
         assert other is not None and other.launcher_key == key(2)
-        assert (other.approval_mode, other.approval_mode_by) == ("definition", None)
+        # fail closed: the operator's always follows the profile to any machine
+        assert (other.approval_mode, other.approval_mode_by) == (
+            "always", {"role": "operator", "account_id": None})

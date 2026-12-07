@@ -451,7 +451,7 @@ class ApprovalManager:
             lch.approval_mode_by = {"role": actor.role, "account_id": actor.account_id}
         lch.approval_mode = mode
         if actor.role != "coordinator":
-            # An operator's ``always`` is kept per (session, machine, profile):
+            # An operator's ``always`` is kept per (session, profile):
             # a new launch of that profile starts with it. Never ``auto``, and
             # never the coordinator's own overrides.
             if mode == "always" and lch.approval_mode_by is not None:

@@ -233,7 +233,7 @@ async def _relaunch(mgr: CompositionManager, c: Composition, actor: Actor, lch: 
     # The same profile keeps an ``always`` override and who set it (an
     # operator's ``always`` survives a restart; ``auto`` never carries over);
     # another profile starts at ``definition`` (unless the operator recorded
-    # ``always`` for it: LaunchManager.launch).
+    # ``always`` for it in this session: LaunchManager.launch).
     carry = (lch.approval_mode, lch.approval_mode_by) \
         if profile_id == lch.profile_id and lch.approval_mode == "always" else None
     try:

@@ -3348,8 +3348,8 @@ stop is recorded). If the new launch is refused — by the broker or by the laun
 entry carries the new launch id and the `error`; the stop is not undone. A restart, or a
 replace with the **same profile**, keeps an `always` override of the member and who set it
 (§19.1): an operator's `always` survives it; `auto` never carries over. A replace with another
-profile starts at `definition`, unless the operator set `always` for that profile on that
-machine in this session (§19.3).
+profile starts at `definition`, unless the operator set `always` for that profile in this
+session (§19.3).
 
 **The coordinator can never change how the session completes.** The end condition (mode,
 time limit, grace) is the operator's: an `end` in the coordinator's `composition_update`
@@ -3481,8 +3481,8 @@ the **coordinator** (its participant token) is a decider too, with limits:
   is none); never `auto`, and never its own mode. It never gives an agent more autonomy than
   the operator delegated: an override set by the operator, a supervisor or the admin stays
   until one of them lifts it (`approval_forbidden`), also across a member restart (§18.5).
-  An `always` they set is also kept for the agent's **profile on that machine in this
-  session**: every new launch of it (a restart, a replace, a fresh `agents_launch`) starts
+  An `always` they set is also kept for the agent's **profile in this session**: every new
+  launch of that profile, on any machine (a restart, a replace, a fresh `agents_launch`) starts
   with `always` and its setter, also over a carried override the coordinator set, so
   stopping and launching the agent again does not shed it; one of them setting another mode
   on a launch of that profile clears it. Only `always` is kept: an operator's `auto` is for

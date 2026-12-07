@@ -1237,7 +1237,7 @@ A composition's coordinator is a decider only when its composition sets
 `coordinator_approvals: true`: it decides the other agents' requests (never its own) and may
 set `always`, or `definition` over a non-`auto` definition and only over a mode it set itself
 (an operator's override stays; its `always` also across a member restart or a new launch
-of that profile on that machine), never `auto`.
+of that profile in the session), never `auto`.
 
 ## 5. When things go wrong
 

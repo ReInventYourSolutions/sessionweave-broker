@@ -215,22 +215,22 @@ class LaunchManager:
         # Told of joins and final statuses (the composition manager).
         self.observer: LaunchObserver | None = None
         # ``always`` overrides the operator (supervisor, admin) set, per
-        # (session, machine, profile): applied to every new launch of that
-        # profile on that machine in that session (a restart, a replace, a
-        # fresh agents_launch), so the coordinator cannot shed them by
-        # launching the agent again. Only the restrictive ``always`` is kept
-        # (an operator's ``auto`` is for that launch only). RAM only.
-        self._operator_overrides: dict[tuple[str, str, str], dict[str, Any]] = {}
+        # (session, profile): applied to every new launch of that profile in
+        # that session, on any machine (a restart, a replace, a fresh
+        # agents_launch), so the coordinator cannot shed them by launching the
+        # agent again. Only the restrictive ``always`` is kept (an operator's
+        # ``auto`` is for that launch only). RAM only.
+        self._operator_overrides: dict[tuple[str, str], dict[str, Any]] = {}
 
     # --- approval overrides ---
 
     @staticmethod
-    def _override_key(lch: Launch) -> tuple[str, str, str]:
-        return (lch.session_id, lch.launcher_key or lch.launcher_id, lch.profile_id)
+    def _override_key(lch: Launch) -> tuple[str, str]:
+        return (lch.session_id, lch.profile_id)
 
     def record_operator_always(self, lch: Launch, by: dict[str, Any]) -> None:
         """An operator, supervisor or admin set ``always`` on ``lch``: new
-        launches of its profile on its machine in its session start with it."""
+        launches of its profile in its session (any machine) start with it."""
         self._operator_overrides[self._override_key(lch)] = dict(by)
 
     def clear_operator_always(self, lch: Launch) -> None:
@@ -239,7 +239,7 @@ class LaunchManager:
         self._operator_overrides.pop(self._override_key(lch), None)
 
     def operator_always(self, lch: Launch) -> dict[str, Any] | None:
-        """Who set the recorded ``always`` for ``lch``'s profile and machine."""
+        """Who set the recorded ``always`` for ``lch``'s profile in its session."""
         return self._operator_overrides.get(self._override_key(lch))
 
     def _forget_overrides(self, session_id: str) -> None:
@@ -286,8 +286,8 @@ class LaunchManager:
         the session's coordinator). In a composed session only the owner's
         machines are candidates. ``approval_override``: the approval mode
         override and its setter carried over from a restarted member; an
-        ``always`` the operator recorded for this profile and machine in this
-        session wins over it."""
+        ``always`` the operator recorded for this profile in this session wins
+        over it."""
         task, sel = _parse_body(body)
         self._prune()
         sid = sess.session_id
