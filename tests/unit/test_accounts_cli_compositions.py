@@ -97,7 +97,7 @@ def _composed(app: TestClient, capsys: pytest.CaptureFixture[str], tmp_path: Pat
         }
         def_file = tmp_path / "def.json"
         def_file.write_text(json.dumps(definition))
-        rc, out, err = _cli(["--token", token, "composition-start", str(def_file)], capsys)
+        rc, out, err = _cli([f"--token={token}", "composition-start", str(def_file)], capsys)
         assert rc == 0, err
         assert out["state"] == "starting" and out["creator_token"]
         order = lnc.recv("launch")
@@ -111,11 +111,11 @@ def test_composition_start_show_list_close_roundtrip(
         app: TestClient, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     with _composed(app, capsys, tmp_path) as (token, out, _joined, _lnc):
         cid = out["composition_id"]
-        rc, shown, _ = _cli(["--token", token, "composition-show", cid], capsys)
+        rc, shown, _ = _cli([f"--token={token}", "composition-show", cid], capsys)
         assert rc == 0 and shown["composition_id"] == cid and "questions" in shown
-        rc, listed, _ = _cli(["--token", token, "compositions", "--state", "all"], capsys)
+        rc, listed, _ = _cli([f"--token={token}", "compositions", "--state", "all"], capsys)
         assert [c["composition_id"] for c in listed["compositions"]] == [cid]
-        rc, closed, _ = _cli(["--token", token, "composition-close", cid], capsys)
+        rc, closed, _ = _cli([f"--token={token}", "composition-close", cid], capsys)
         assert rc == 0 and closed["ended_reason"] == "closed"
 
 
@@ -129,12 +129,12 @@ def test_composition_report_writes_only_the_text(
             headers={"Authorization": f"Bearer {joined['participant_token']}"},
             json={"session_id": out["session_id"]}), lambda: lnc.answer("report_info"))
         assert r.status_code == 200, r.text
-        rc = _while(pool, lambda: accounts_cli.main(["--token", token, "composition-report",
+        rc = _while(pool, lambda: accounts_cli.main([f"--token={token}", "composition-report",
                                                      cid]),
                     lambda: lnc.answer("report_read"))
         assert rc == 0 and capsys.readouterr().out == REPORT.decode()
         target = tmp_path / "report.md"
-        rc = _while(pool, lambda: accounts_cli.main(["--token", token, "composition-report",
+        rc = _while(pool, lambda: accounts_cli.main([f"--token={token}", "composition-report",
                                                      cid, "--out", str(target)]),
                     lambda: lnc.answer("report_read"))
         assert rc == 0 and target.read_bytes() == REPORT and capsys.readouterr().out == ""
@@ -147,18 +147,18 @@ def test_answer_extend_pause_resume_update_member_order(
         coord = {"Authorization": f"Bearer {joined['participant_token']}"}
         q = app.post(f"/v1/compositions/{cid}/questions", headers=coord,
                      json={"text": "go?", "options": ["yes", "no"]}).json()
-        rc, ans, err = _cli(["--token", token, "composition-answer", cid, q["question_id"],
+        rc, ans, err = _cli([f"--token={token}", "composition-answer", cid, q["question_id"],
                              "--option", "0"], capsys)
         assert rc == 0 and ans["status"] == "answered", err
-        rc, ext, _ = _cli(["--token", token, "composition-extend", cid, "600"], capsys)
+        rc, ext, _ = _cli([f"--token={token}", "composition-extend", cid, "600"], capsys)
         assert ext["extensions_used"] == 0  # the operator's extensions are not counted
-        rc, paused, _ = _cli(["--token", token, "composition-pause", cid], capsys)
+        rc, paused, _ = _cli([f"--token={token}", "composition-pause", cid], capsys)
         assert paused["paused_by"] == "operator"
-        rc, resumed, _ = _cli(["--token", token, "composition-resume", cid], capsys)
+        rc, resumed, _ = _cli([f"--token={token}", "composition-resume", cid], capsys)
         assert resumed["paused"] is False
         goal = tmp_path / "goal.txt"
         goal.write_text("a new goal")
-        rc, upd, err = _cli(["--token", token, "composition-update", cid, "--goal-file",
+        rc, upd, err = _cli([f"--token={token}", "composition-update", cid, "--goal-file",
                              str(goal), "--time-limit", "3600"], capsys)
         assert rc == 0, err
         assert upd["definition"]["goal"] == "a new goal"
@@ -169,10 +169,10 @@ def test_answer_extend_pause_resume_update_member_order(
                      json={"task": "w", "launcher_key": KEY, "profile_id": "obs"})
         lid = r.json()["launch_id"]
         lnc.recv("launch")
-        rc, od, err = _cli(["--token", token, "composition-order", cid, "--kind", "note",
+        rc, od, err = _cli([f"--token={token}", "composition-order", cid, "--kind", "note",
                             "--target", "team", "--message", "hi"], capsys)
         assert rc == 0 and od == {"notes": []}, err  # nobody joined yet
-        rc, st, err = _cli(["--token", token, "composition-member", cid, lid, "stop"], capsys)
+        rc, st, err = _cli([f"--token={token}", "composition-member", cid, lid, "stop"], capsys)
         assert rc == 0 and st == {"launch_id": lid, "status": "failed"}, err
 
 
@@ -212,19 +212,19 @@ def test_report_on_a_terminal_escapes_control_chars_raw_otherwise(
             headers={"Authorization": f"Bearer {joined['participant_token']}"},
             json={"session_id": out["session_id"]}), lambda: lnc.answer("report_info"))
         # not a terminal: the raw bytes
-        rc = _while(pool, lambda: accounts_cli.main(["--token", token, "composition-report",
+        rc = _while(pool, lambda: accounts_cli.main([f"--token={token}", "composition-report",
                                                      cid]), lambda: lnc.answer("report_read"))
         assert rc == 0 and capsys.readouterr().out == EVIL.decode("utf-8", errors="replace")
         # a terminal: control characters escaped, newlines and tabs kept
         monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-        rc = _while(pool, lambda: accounts_cli.main(["--token", token, "composition-report",
+        rc = _while(pool, lambda: accounts_cli.main([f"--token={token}", "composition-report",
                                                      cid]), lambda: lnc.answer("report_read"))
         shown = capsys.readouterr().out
         assert rc == 0 and "\x1b" not in shown and "\x07" not in shown
         assert "\\x1b]0;pwned\\x07" in shown and "\nline\ttab\n" in shown
         # --out keeps the exact bytes, terminal or not
         target = tmp_path / "r.md"
-        rc = _while(pool, lambda: accounts_cli.main(["--token", token, "composition-report",
+        rc = _while(pool, lambda: accounts_cli.main([f"--token={token}", "composition-report",
                                                      cid, "--out", str(target)]),
                     lambda: lnc.answer("report_read"))
         assert rc == 0 and target.read_bytes() == EVIL
@@ -239,7 +239,7 @@ def test_show_escapes_agent_text_in_json(
                  json={"level": "problem", "text": "boom \x1b[2J\x9b gone"})
         app.post(f"/v1/compositions/{cid}/questions", headers=coord,
                  json={"text": "q \x1b]0;x\x07?"})
-        accounts_cli.main(["--token", token, "composition-show", cid])
+        accounts_cli.main([f"--token={token}", "composition-show", cid])
         raw = capsys.readouterr().out
         assert "\x1b" not in raw and "\x07" not in raw and "\x9b" not in raw
         shown = json.loads(raw)
