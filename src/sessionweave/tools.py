@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from contextlib import AsyncExitStack
 from dataclasses import asdict
@@ -84,6 +85,7 @@ class ToolDeps:
         "account_max_tokens",
         "accounts",
         "admin_token",
+        "approvals",
         "auth_limiter",
         "bounds",
         "compositions",
@@ -143,6 +145,16 @@ class ToolDeps:
         # one every call answers compositions_unavailable).
         self.compositions = CompositionManager(self, None)
         self.launches.observer = self.compositions
+        from sessionweave.approvals import ApprovalManager
+        from sessionweave.compositions import now_ms
+        from sessionweave.config import approval_settings
+
+        async def _emit(account_id: str, kind: str, data: dict[str, Any]) -> None:
+            await emit_account_event(self, account_id, kind, data)
+
+        # Launched agents' approval requests (RAM only).
+        self.approvals = ApprovalManager(
+            self.launches, _emit, approval_settings(os.environ), now_ms)
         self.session_creation: Literal["open", "account"] = "open"
         # Per-account caps (SW_ACCOUNT_MAX_SESSIONS / SW_ACCOUNT_MAX_TOKENS).
         self.account_max_sessions: int = 100

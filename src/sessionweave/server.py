@@ -34,6 +34,7 @@ from sessionweave.account_events import (
 )
 from sessionweave.accounts import TOKEN_PREFIX as ACCOUNT_TOKEN_PREFIX
 from sessionweave.accounts import AccountStore, session_creation_mode
+from sessionweave.approvals_api import routes as approvals_routes
 from sessionweave.brief import BriefUpgrades
 from sessionweave.composer import PRUNE_INTERVAL_MS as COMPOSITION_PRUNE_INTERVAL_MS
 from sessionweave.compositions import CompositionStore
@@ -2728,6 +2729,7 @@ def build_app() -> Starlette:
                 yield
             finally:
                 tool_deps.compositions.cancel_timers()
+                tool_deps.approvals.cancel_timers()
                 if sweep_task is not None:
                     sweep_task.cancel()
                     try:
@@ -2750,6 +2752,7 @@ def build_app() -> Starlette:
             *launcher_routes(),
             *machines_routes(),
             *compositions_routes(),
+            *approvals_routes(),
             Mount("/", app=McpNewSessionLimitMiddleware(mcp_app)),
         ],
         middleware=[

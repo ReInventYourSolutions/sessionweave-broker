@@ -118,6 +118,12 @@ class Launch:
     stop_ack: asyncio.Event | None = field(default=None, repr=False)
     # Set once the launch leaves ``pending`` (started, joined or final).
     settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    # Approvals: the definition's mode and types (from the stored definition at
+    # launch; ``auto`` for a TOML profile) and the live override (``definition``,
+    # ``auto`` or ``always``) a decider may set.
+    approval_definition_mode: str = "auto"
+    approval_types: tuple[str, ...] = ()
+    approval_mode: str = "definition"
 
     def public(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -291,6 +297,17 @@ class LaunchManager:
             self.join_timeout_s, self._on_timeout, launch_id
         )
         self._account_event(lch, "agent.launched")
+        from sessionweave.launchers import owner_key  # import cycle
+
+        mode, types = await self._approval_of(owner_key(lnc), lch.launcher_key, prof["id"])
+        lch.approval_definition_mode, lch.approval_types = mode, types
+        if lch.status != "pending":
+            # Stopped or failed while the definition was read: send no order.
+            return {
+                "launch_id": launch_id, "status": lch.status,
+                "launcher_id": lch.launcher_id, "machine": lch.machine,
+                "owner": lch.owner, "own": lch.own,
+            }
         order: dict[str, Any] = {
             "type": "launch",
             "launch_id": launch_id,
@@ -326,6 +343,37 @@ class LaunchManager:
             "launcher_id": lch.launcher_id, "machine": lch.machine,
             "owner": lch.owner, "own": lch.own,
         }
+
+    async def _approval_of(
+        self, owner: str, launcher_key: str | None, profile_id: str
+    ) -> tuple[str, tuple[str, ...]]:
+        """The approval mode and types of a launch, from the stored definition
+        of (launch owner, launcher key, profile id): a valid row gives its own;
+        a row present but rejected or invalid gives ``always`` (fail closed); no
+        row (a TOML profile, a v1 launcher, no DB) gives ``auto``."""
+        from sessionweave.definitions import DefinitionError, normalise_approval
+
+        store = getattr(self._deps, "machines", None)
+        if store is None or launcher_key is None:
+            return "auto", ()
+        try:
+            row = await store.get_definition(owner, launcher_key, profile_id)
+        except ToolError as exc:
+            if exc.code is ErrorCode.DEFINITION_NOT_FOUND:
+                return "auto", ()
+            log.warning("approval of %s/%s unreadable (%s): always", launcher_key,
+                        profile_id, exc.code.value)
+            return "always", ()
+        except Exception:
+            log.exception("approval of %s/%s unreadable: always", launcher_key, profile_id)
+            return "always", ()
+        if row.state == "rejected":
+            return "always", ()
+        try:
+            appr = normalise_approval(row.definition.get("approval", {}))
+        except DefinitionError:
+            return "always", ()
+        return str(appr["mode"]), tuple(str(t) for t in appr["types"])
 
     # --- join (called by session_join with a launch credential) ---
 
@@ -650,6 +698,12 @@ class LaunchManager:
         lch.ended_at = time.monotonic()
         lch.settled.set()
         self._cancel_timer(lch)
+        approvals = getattr(self._deps, "approvals", None)
+        if approvals is not None:
+            try:
+                approvals.cancel_for_launch(lch.launch_id)
+            except Exception:
+                log.exception("could not cancel the approvals of %s", lch.launch_id)
         self._release_slot(lch)
         sess = self._deps.registry.get(lch.session_id)
         if sess is not None:

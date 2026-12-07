@@ -69,6 +69,11 @@ class ErrorCode(StrEnum):
     COMPOSITION_LIMIT = "composition_limit"
     MEMBER_STILL_STOPPING = "member_still_stopping"
     LAUNCH_FAILED = "launch_failed"
+    APPROVAL_DECIDED = "approval_decided"
+    APPROVAL_FORBIDDEN = "approval_forbidden"
+    APPROVAL_NOT_LAUNCHED_AGENT = "approval_not_launched_agent"
+    APPROVAL_PENDING_LIMIT = "approval_pending_limit"
+    APPROVAL_INVALID = "approval_invalid"
 
 
 @dataclass(slots=True)

@@ -369,3 +369,31 @@ def composition_settings(env: Mapping[str, str]) -> CompositionSettings:
         max_extensions=read("SW_COMPOSITION_MAX_EXTENSIONS", 3, 0, 20),
         relaunch_wait_s=read("SW_COMPOSITION_RELAUNCH_WAIT_S", 20, 1, 120),
     )
+
+
+@dataclass(frozen=True)
+class ApprovalSettings:
+    """Approval limits from the environment (each clamped to its range)."""
+
+    timeout_s: int = 1800
+    pending_max: int = 5
+
+
+def approval_settings(env: Mapping[str, str]) -> ApprovalSettings:
+    """``SW_APPROVAL_TIMEOUT_S`` (seconds a request waits for a decision before it
+    expires, never approved, 5..86400, default 1800) and ``SW_APPROVAL_PENDING_MAX``
+    (pending requests per launched agent, 1..50, default 5). Invalid values fall
+    back to the default."""
+
+    def read(name: str, default: int, lo: int, hi: int) -> int:
+        raw = env.get(name, "").strip()
+        try:
+            value = int(raw) if raw else default
+        except ValueError:
+            value = default
+        return min(max(value, lo), hi)
+
+    return ApprovalSettings(
+        timeout_s=read("SW_APPROVAL_TIMEOUT_S", 1800, 5, 86400),
+        pending_max=read("SW_APPROVAL_PENDING_MAX", 5, 1, 50),
+    )
