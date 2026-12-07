@@ -38,15 +38,16 @@ See the guide's new §19.
   It never gives an agent more autonomy than the operator delegated: `definition` only over
   an override the coordinator set itself (each launch records who set its override); an
   operator's, supervisor's or admin's override stays (`approval_forbidden`).
-- **Member restart/replace keeps the approval override**: restarting a composition member,
-  or replacing it with the same profile, carries over its mode override and who set it;
-  another profile starts at `definition`. An override set by the operator, a supervisor or
-  the admin is also kept per session and profile: every new launch of that profile in the
-  session (also a fresh `agents_launch` by the coordinator) starts with it; that decider
-  setting `definition` clears it.
+- **Member restart/replace keeps an `always` override**: restarting a composition member,
+  or replacing it with the same profile, carries over its `always` override and who set it
+  (`auto` never carries over); another profile starts at `definition`. An `always` set by
+  the operator, a supervisor or the admin is also kept per session, machine and profile:
+  every new launch of that profile on that machine in the session (also a fresh
+  `agents_launch` by the coordinator) starts with it, over a coordinator's carried
+  override; one of those deciders setting another mode clears it.
 - **Redaction**: `password`/`token`/`secret`/`key` values are also redacted after `:` and
-  in JSON (`"token": "..."`; an unquoted JSON value stops at `}`/`]`, a `name=value` one
-  does not); a request type that matches one of the definition's listed
+  in JSON (`"token": "..."`, also `"token"=...`; after a quoted name an unquoted value stops
+  at `}`/`]`, a `name=value` one does not); a request type that matches one of the definition's listed
   types is kept as is (a long label is no longer `[REDACTED]`), and `type_listed` is decided
   before redaction.
 - Skill 0.28.0: "Approvals" (asking before acting, waiting, deciding). SDK range widened to

@@ -214,28 +214,33 @@ class LaunchManager:
         self.reconnect_grace_s = reconnect_grace_from_env()
         # Told of joins and final statuses (the composition manager).
         self.observer: LaunchObserver | None = None
-        # Approval mode overrides the operator (supervisor, admin) set, per
-        # (session, profile): applied to every new launch of that profile in
-        # that session (a restart, a replace, a fresh agents_launch), so the
-        # coordinator cannot shed them by launching the agent again. RAM only.
-        self._operator_overrides: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+        # ``always`` overrides the operator (supervisor, admin) set, per
+        # (session, machine, profile): applied to every new launch of that
+        # profile on that machine in that session (a restart, a replace, a
+        # fresh agents_launch), so the coordinator cannot shed them by
+        # launching the agent again. Only the restrictive ``always`` is kept
+        # (an operator's ``auto`` is for that launch only). RAM only.
+        self._operator_overrides: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     # --- approval overrides ---
 
-    def record_operator_override(self, session_id: str, profile_id: str, mode: str,
-                                 by: dict[str, Any]) -> None:
-        """An operator, supervisor or admin set ``mode`` on a launch of
-        ``profile_id``: new launches of that profile in the session start with it."""
-        self._operator_overrides[(session_id, profile_id)] = (mode, dict(by))
+    @staticmethod
+    def _override_key(lch: Launch) -> tuple[str, str, str]:
+        return (lch.session_id, lch.launcher_key or lch.launcher_id, lch.profile_id)
 
-    def clear_operator_override(self, session_id: str, profile_id: str) -> None:
-        """An operator, supervisor or admin set ``definition``: new launches of
-        that profile start at ``definition`` again."""
-        self._operator_overrides.pop((session_id, profile_id), None)
+    def record_operator_always(self, lch: Launch, by: dict[str, Any]) -> None:
+        """An operator, supervisor or admin set ``always`` on ``lch``: new
+        launches of its profile on its machine in its session start with it."""
+        self._operator_overrides[self._override_key(lch)] = dict(by)
 
-    def operator_override(self, session_id: str,
-                          profile_id: str) -> tuple[str, dict[str, Any]] | None:
-        return self._operator_overrides.get((session_id, profile_id))
+    def clear_operator_always(self, lch: Launch) -> None:
+        """An operator, supervisor or admin set another mode on ``lch``: new
+        launches of its profile start without the recorded ``always``."""
+        self._operator_overrides.pop(self._override_key(lch), None)
+
+    def operator_always(self, lch: Launch) -> dict[str, Any] | None:
+        """Who set the recorded ``always`` for ``lch``'s profile and machine."""
+        return self._operator_overrides.get(self._override_key(lch))
 
     def _forget_overrides(self, session_id: str) -> None:
         for k in [k for k in self._operator_overrides if k[0] == session_id]:
@@ -280,8 +285,9 @@ class LaunchManager:
         composition's coordinator (the order says so; joining makes the agent
         the session's coordinator). In a composed session only the owner's
         machines are candidates. ``approval_override``: the approval mode
-        override and its setter carried over from a restarted member; else an
-        override the operator recorded for this profile in this session applies."""
+        override and its setter carried over from a restarted member; an
+        ``always`` the operator recorded for this profile and machine in this
+        session wins over it."""
         task, sel = _parse_body(body)
         self._prune()
         sid = sess.session_id
@@ -324,8 +330,9 @@ class LaunchManager:
             as_coordinator=coordinator_of is not None, composition_id=coordinator_of,
             **self._launchers.owner_fields(lnc.owner_account_id, lnc.owner_name, sess),
         )
-        if approval_override is None:
-            approval_override = self._operator_overrides.get((sid, prof["id"]))
+        recorded = self.operator_always(lch)
+        if recorded is not None:
+            approval_override = ("always", recorded)
         if approval_override is not None:
             lch.approval_mode = approval_override[0]
             lch.approval_mode_by = None if approval_override[1] is None \

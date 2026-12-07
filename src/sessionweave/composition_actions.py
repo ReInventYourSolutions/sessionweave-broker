@@ -230,11 +230,12 @@ async def _relaunch(mgr: CompositionManager, c: Composition, actor: Actor, lch: 
                         "the member was stopped but its machine has not confirmed it yet;"
                         " nothing was relaunched: retry in a few seconds")
     sess = _session(mgr, c)
-    # The same profile keeps its approval mode override and who set it (an
-    # operator's ``always`` survives a restart); another profile starts at
-    # ``definition``.
+    # The same profile keeps an ``always`` override and who set it (an
+    # operator's ``always`` survives a restart; ``auto`` never carries over);
+    # another profile starts at ``definition`` (unless the operator recorded
+    # ``always`` for it: LaunchManager.launch).
     carry = (lch.approval_mode, lch.approval_mode_by) \
-        if profile_id == lch.profile_id and lch.approval_mode != "definition" else None
+        if profile_id == lch.profile_id and lch.approval_mode == "always" else None
     try:
         out = await launches.launch(
             sess, Principal("creator"), body, broker_url=mgr.broker_url,

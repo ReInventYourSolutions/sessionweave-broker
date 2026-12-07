@@ -81,10 +81,10 @@ _KV_RE = re.compile(
     r"(?i)(\b[A-Za-z0-9_.-]*(?:password|passwd|token|secret|key)\s*[:=]\s*)"
     r"(\"[^\"]*\"|'[^']*'|[^\s&;,]+)"
 )
-# JSON-like ``"name": value`` (a quoted name): an unquoted value also stops at
-# ``}`` and ``]``.
+# A quoted name, ``"name": value`` (JSON) or ``"name"=value``: an unquoted
+# value also stops at ``}`` and ``]``.
 _JSON_KV_RE = re.compile(
-    r"(?i)([\"'][A-Za-z0-9_.-]*(?:password|passwd|token|secret|key)[\"']\s*:\s*)"
+    r"(?i)([\"'][A-Za-z0-9_.-]*(?:password|passwd|token|secret|key)[\"']\s*[:=]\s*)"
     r"(\"[^\"]*\"|'[^']*'|[^\s&;,}\]]+)"
 )
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,}")
@@ -451,13 +451,13 @@ class ApprovalManager:
             lch.approval_mode_by = {"role": actor.role, "account_id": actor.account_id}
         lch.approval_mode = mode
         if actor.role != "coordinator":
-            # Kept per (session, profile): a new launch of this profile starts
-            # with it (never for the coordinator's own overrides).
-            if mode == "definition":
-                self._launches.clear_operator_override(sess.session_id, lch.profile_id)
-            elif lch.approval_mode_by is not None:
-                self._launches.record_operator_override(
-                    sess.session_id, lch.profile_id, mode, lch.approval_mode_by)
+            # An operator's ``always`` is kept per (session, machine, profile):
+            # a new launch of that profile starts with it. Never ``auto``, and
+            # never the coordinator's own overrides.
+            if mode == "always" and lch.approval_mode_by is not None:
+                self._launches.record_operator_always(lch, lch.approval_mode_by)
+            else:
+                self._launches.clear_operator_always(lch)
         approved: list[ApprovalRequest] = []
         if effective_mode(lch) == "auto":
             for req in list(self._requests.values()):
