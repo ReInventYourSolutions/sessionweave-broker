@@ -155,6 +155,8 @@ class DeployManager:
         only knows the legacy approval shape: mode ``auto`` goes as
         ``{policy: auto, patterns: []}``."""
         definition = {**row.definition, "revision": row.revision}
+        # invariant: a live row's approval was normalised by ``validate_definition`` or
+        # ``machines._def_row`` (a rejected legacy row is never sent)
         if "approvals" not in features and definition["approval"]["mode"] == "auto":
             definition["approval"] = {"policy": "auto", "patterns": []}
         return {"type": "definition_put", "definition": definition}
@@ -190,6 +192,8 @@ class DeployManager:
                     continue
                 if r.state == "rejected":
                     continue  # rejected at this revision: a new put is needed
+                # (a row with a legacy listed/always approval is ``rejected`` and was
+                # skipped above, so ``approval`` is always the normalised shape here)
                 if "approvals" not in lnc.v2.features and (
                     r.definition["approval"]["mode"] != "auto"
                 ):
@@ -341,7 +345,16 @@ class DeployManager:
             warnings=warnings)
         ready = self._ready_launcher(owner, launcher_key)
         if ready is not None:
-            await self._send(ready, self._put_frame(row, ready.v2.features))
+            if "approvals" not in ready.v2.features and (
+                definition["approval"]["mode"] != "auto"
+            ):
+                # the launcher reconnected (without the feature) since ``lnc`` was read
+                updated = await store.set_status(
+                    owner, launcher_key, def_id, row.revision, "rejected", [NEEDS_UPGRADE],
+                    [], _now_ms())
+                row = updated or row
+            else:
+                await self._send(ready, self._put_frame(row, ready.v2.features))
         await self._event(owner, "definition.deployed", machine.machine, launcher_key,
                           def_id, row.revision, client=client, queued=not online)
         return {"definition_id": def_id, "revision": row.revision, "state": row.state,

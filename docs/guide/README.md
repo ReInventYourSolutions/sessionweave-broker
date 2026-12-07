@@ -1171,7 +1171,7 @@ that would run other commands, such as shells, interpreters, `eval`/`source` or 
 write globs that would name `.git` or a runtime's configuration or instruction file, such
 as `.git`, `**/AGENTS.md` or `*.md`), host and glob syntax, the model name and what the
 runtime can enforce (see the OpenAPI `AgentDefinition`). An operator's empty write list
-means `.`: it can write unless its approval is `always`.
+means `.`. The approval mode changes no permission.
 
 **Access model: files and network are the limits, the command list is guidance.** An
 agent's limits are the paths it may read and write and its network; the launcher's

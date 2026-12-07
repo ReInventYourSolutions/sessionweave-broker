@@ -103,6 +103,7 @@ def _def_row(r: Any) -> StoredDefinition:
     # ``{mode: auto, types: []}``; a legacy ``listed``/``always`` is never served as
     # auto: the row reads as ``rejected`` with the problem (the existing state for a
     # definition that does not validate: it stays unsent until it is saved again).
+    # function-local: definitions imports Machine from this module (import cycle)
     from sessionweave.definitions import DefinitionError, normalise_approval
 
     try:

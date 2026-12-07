@@ -740,7 +740,7 @@ components:
         list is guidance, not a security limit. Both kinds default to commands `shell`
         and may use any mode and command (an empty `list`, without allow and privileged
         entries, means no commands: no sandbox needed, a host list allowed). An
-        observer (or approval `always`) is read-only: with commands (`shell` or `list`)
+        observer is read-only: with commands (`shell` or `list`)
         it needs the sandbox (every agent of a `--local` launcher; on `--root` an
         observer on a machine with bubblewrap), else it is refused with "read-only
         can't be guaranteed without the OS sandbox ..." (install bubblewrap, or set
@@ -765,7 +765,7 @@ components:
         `.mcp.json`, `opencode.json(c)`, `.opencode`, `.clinerules`, `.cline`,
         `.agents`, `.cursorrules`, `.windsurfrules`, `CLAUDE.md`, `CLAUDE.local.md`,
         `AGENTS.md`); `.`, `**`, `src/**`, `*.py` are fine, `.git`, `**/AGENTS.md`,
-        `*.md` are refused (also with approval `always`).
+        `*.md` are refused (whatever the approval mode).
 
         Approval is `{mode, types}`: mode `auto` (default), `by_type` (1 to 20 `types`,
         each 1 to 100 printable characters, unique ignoring case) or `always`. It is
