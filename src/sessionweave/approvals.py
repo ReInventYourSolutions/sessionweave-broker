@@ -26,6 +26,7 @@ participant is never a decider here (the coordinator opt-in extends
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import logging
 import re
@@ -52,6 +53,10 @@ KEEP_FINAL_MS = 3_600_000
 # Final requests kept per session (the oldest go first): an agent in ``auto``
 # mode could otherwise fill the broker's memory within the hour.
 KEEP_FINAL_PER_SESSION = 500
+# Requests one launched agent may make per rolling window, in every mode (an
+# agent asking in a loop must not flood the broker or the deciders).
+RATE_MAX_REQUESTS = 60
+RATE_WINDOW_MS = 60_000
 STATES = ("pending", "all")
 DECISIONS = ("approve", "deny")
 MODES = ("definition", "auto", "always")
@@ -119,7 +124,8 @@ def _clean_type(raw: Any) -> str:
     t = raw.strip()
     if not 0 < len(t) <= TYPE_MAX_CHARS or not t.isprintable():
         raise _invalid(f"type must be 1-{TYPE_MAX_CHARS} printable characters")
-    return t
+    # The type reaches the deciders and the approval.pending account event.
+    return redact_secrets(t)[:TYPE_MAX_CHARS]
 
 
 # --- records -----------------------------------------------------------------------
@@ -232,6 +238,8 @@ class ApprovalManager:
         self.clock_ms = clock_ms
         self._requests: dict[str, ApprovalRequest] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        # Request times (manager clock, ms) per launch, for the rate limit.
+        self._asked: dict[str, collections.deque[int]] = {}
 
     # --- queries ---
 
@@ -270,7 +278,9 @@ class ApprovalManager:
         lch = self._launched(sess, principal)
         kind = _clean_type(type)
         text = _clean_text(description, "description", DESCRIPTION_MAX_CHARS, required=True)
-        assert text is not None and lch.participant_id is not None
+        if text is None or lch.participant_id is None:  # pragma: no cover - defensive
+            raise ToolError(ErrorCode.APPROVAL_NOT_LAUNCHED_AGENT,
+                            "only a joined launched agent asks for approvals")
         self._prune()
         timeout_s = self.settings.timeout_s
         # Synchronous from the count to the insert: concurrent asks of one
@@ -285,6 +295,16 @@ class ApprovalManager:
                 " wait for an answer first",
             )
         now = self.clock_ms()
+        asked = self._asked.setdefault(lch.launch_id, collections.deque())
+        while asked and asked[0] <= now - RATE_WINDOW_MS:
+            asked.popleft()
+        if len(asked) >= RATE_MAX_REQUESTS:
+            raise ToolError(
+                ErrorCode.APPROVAL_PENDING_LIMIT,
+                f"at most {RATE_MAX_REQUESTS} approval requests per agent per"
+                f" {RATE_WINDOW_MS // 1000} s: slow down",
+            )
+        asked.append(now)
         listed = {t.lower() for t in lch.approval_types}
         req = ApprovalRequest(
             request_id="agr_" + secrets.token_hex(8),
@@ -298,7 +318,8 @@ class ApprovalManager:
         if mode == "auto":
             self._final(req, "approved", {"role": "mode", "account_id": None}, None)
             self._trim(sess.session_id)
-            await self._account(req, "approval.decided", self._decided_data(req))
+            # No account event: the answer is the record (a looping agent in
+            # auto mode must not grow the persisted event log).
             return req.public()
         req.sess = sess
         req.timer = asyncio.get_running_loop().call_later(
@@ -386,6 +407,7 @@ class ApprovalManager:
         """The agent stopped (or its session ended): its pending requests are
         ``cancelled`` and their waiters wake. Synchronous (called from the
         launch manager, possibly under the session lock)."""
+        self._asked.pop(launch_id, None)
         for req in list(self._requests.values()):
             if req.launch_id != launch_id or req.status != "pending":
                 continue
@@ -397,7 +419,9 @@ class ApprovalManager:
                 self._spawn(self._account(req, "approval.decided", self._decided_data(req)))
 
     def cancel_timers(self) -> None:
-        """Cancel every expiry timer (shutdown)."""
+        """Cancel every expiry timer and background task (shutdown)."""
+        for task in list(self._tasks):
+            task.cancel()
         for req in self._requests.values():
             if req.timer is not None:
                 req.timer.cancel()

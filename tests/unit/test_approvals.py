@@ -11,6 +11,8 @@ import pytest
 from sessionweave.access import Principal
 from sessionweave.approvals import (
     KEEP_FINAL_MS,
+    RATE_MAX_REQUESTS,
+    RATE_WINDOW_MS,
     ApprovalActor,
     ApprovalManager,
     actor_from_principal,
@@ -158,6 +160,26 @@ async def test_auto_mode_approves_at_once() -> None:
     assert req["status"] == "approved"
     assert req["decided_by"] == {"role": "mode", "account_id": None}
     assert w.mgr.get(req["request_id"]).timer is None  # type: ignore[union-attr]
+    # the answer is the record: no persisted account event per auto approval
+    assert w.events == []
+
+
+@pytest.mark.parametrize("mode", ["auto", "always"])
+async def test_request_rate_limit_per_launch(mode: str) -> None:
+    w = await _world(mode=mode, types=())
+    w.mgr.settings = approval_settings({"SW_APPROVAL_PENDING_MAX": "50"})
+    for i in range(RATE_MAX_REQUESTS):
+        if mode == "always" and i and i % 50 == 0:
+            # keep under the pending limit: decide the pending ones
+            for r in w.mgr.list(w.sess)["requests"]:
+                await w.mgr.decide(w.sess, OPERATOR, r["request_id"], "deny", None)
+        await _ask(w)
+    with pytest.raises(ToolError) as exc:
+        await _ask(w)
+    assert _code(exc) is ErrorCode.APPROVAL_PENDING_LIMIT
+    assert "per agent per 60 s" in exc.value.message
+    w.clock.now += RATE_WINDOW_MS  # the window rolls on
+    assert (await _ask(w))["status"] in ("approved", "pending")
 
 
 async def test_switch_to_auto_approves_pending_and_back() -> None:
@@ -312,6 +334,35 @@ async def test_launch_stopped_cancels_and_wakes() -> None:
         "by_role": None}) in w.events
 
 
+async def test_session_cold_cancels() -> None:
+    w = await _world()
+    req = await _ask(w)
+    waiter = asyncio.create_task(w.mgr.wait(w.sess, w.agent, req["request_id"], 10))
+    await asyncio.sleep(0)
+    w.deps.launches.session_cold(w.sid)
+    got = await asyncio.wait_for(waiter, 1)
+    assert got["status"] == "cancelled" and w.lch.reason == "session_cold"
+
+
+async def test_launcher_lost_cancels() -> None:
+    w = await _world()
+    req = await _ask(w)
+    w.deps.launchers.unregister(w.lch.launcher_id)  # the socket closed: grace armed
+    assert w.mgr.get(req["request_id"]).status == "pending"  # type: ignore[union-attr]
+    w.deps.launches._on_lost(w.lch.launch_id)  # what the grace timer calls
+    assert w.lch.reason == "launcher_lost"
+    assert w.mgr.get(req["request_id"]).status == "cancelled"  # type: ignore[union-attr]
+
+
+async def test_launcher_reports_stopped_cancels() -> None:
+    w = await _world()
+    req = await _ask(w)
+    w.deps.launches.on_stopped(w.lch.launcher_id,
+                               {"launch_id": w.lch.launch_id, "reason": "exited"})
+    assert w.lch.status == "stopped"
+    assert w.mgr.get(req["request_id"]).status == "cancelled"  # type: ignore[union-attr]
+
+
 async def test_session_end_cancels() -> None:
     w = await _world()
     req = await _ask(w)
@@ -343,6 +394,8 @@ async def test_description_and_reason_redacted() -> None:
     req = await _ask(w, description=f"use token=abc123 and {secret} then\x1b[31m go")
     assert "abc123" not in req["description"] and secret not in req["description"]
     assert "token=[REDACTED]" in req["description"] and "\x1b" not in req["description"]
+    typed = await _ask(w, type="use key=s3cr3t")
+    assert typed["type"] == "use key=[REDACTED]"
     out = await w.mgr.decide(w.sess, OPERATOR, req["request_id"], "deny",
                              "password=hunter2 is wrong")
     assert out["reason"] == "password=[REDACTED] is wrong"
@@ -419,8 +472,14 @@ async def test_cancel_timers() -> None:
     stored = w.mgr.get(req["request_id"])
     assert stored is not None and stored.timer is not None
     handle = stored.timer
+    blocker = asyncio.Event()
+    w.mgr._spawn(blocker.wait())
+    await asyncio.sleep(0)
+    (task,) = w.mgr._tasks
     w.mgr.cancel_timers()
     assert handle.cancelled() and stored.timer is None
+    await asyncio.sleep(0)
+    assert task.cancelled()
 
 
 def test_approval_settings_clamped() -> None:

@@ -121,8 +121,8 @@ def test_toml_profile_is_auto_then_always_approve_flow(app: TestClient) -> None:
         # account events: no description
         ev = app.get("/v1/me/events", headers=_h(ctx.account)).json()["events"]
         kinds = [e["kind"] for e in ev if e["kind"].startswith("approval.")]
-        assert kinds[-4:] == ["approval.decided", "approval.mode", "approval.pending",
-                              "approval.decided"]
+        # the auto approval at the start left no account event
+        assert kinds == ["approval.mode", "approval.pending", "approval.decided"]
         assert "please" not in str(ev)
 
 
