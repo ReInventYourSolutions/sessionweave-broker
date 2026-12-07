@@ -45,7 +45,8 @@ _COMP_COORD = ("`participant_token`: the composition coordinator's participant t
                "(or the Bearer header)")
 
 _DECIDER = ("`token`: a decider: the session's creator token, a supervisor token, the owning "
-            "account's token or the admin token (or the Bearer header)")
+            "account's token or the admin token (or the Bearer header); a composition's "
+            "coordinator's participant token when it sets `coordinator_approvals`")
 
 CREDENTIALS: dict[str, str] = {
     "session_create": "none on an open broker; in account mode an account token "

@@ -10,7 +10,8 @@
   agent entry.
 
 Deciders: the creator token, a supervisor token, the owning account's token,
-the admin token. The handlers only parse the request and call
+the admin token; the composition's coordinator when the composition sets
+``coordinator_approvals``. The handlers only parse the request and call
 ``ApprovalManager``: the approval MCP tools call the same methods.
 """
 from __future__ import annotations
@@ -25,7 +26,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from sessionweave.access import Principal, resolve_principal
-from sessionweave.approvals import WAIT_MAX_S, ApprovalActor, actor_from_principal
+from sessionweave.approvals import WAIT_MAX_S, ApprovalActor
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.http_api import _bearer, _deps, _error_response, _request_source_ip
 from sessionweave.session import Session
@@ -53,15 +54,15 @@ async def approval_actor_for_token(
     """The session and the decider ``token`` is (``approval_forbidden`` for
     any other session credential)."""
     sess, principal = await _principal(deps, sid, token, source_ip)
-    return sess, actor_from_principal(sess, principal)
+    return sess, deps.approvals.actor(sess, principal)
 
 
 async def approval_actor(request: Request, sess: Session) -> ApprovalActor:
     """The decider of an HTTP request on ``sess``."""
+    deps = _deps(request)
     principal = await resolve_principal(
-        _deps(request), sess.session_id, _bearer(request),
-        source_ip=_request_source_ip(request))
-    return actor_from_principal(sess, principal)
+        deps, sess.session_id, _bearer(request), source_ip=_request_source_ip(request))
+    return deps.approvals.actor(sess, principal)
 
 
 async def _json(request: Request, allowed: tuple[str, ...]) -> dict[str, Any]:

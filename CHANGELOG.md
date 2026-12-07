@@ -27,6 +27,10 @@ See the guide's new §19.
   `approval_decide`, `approval_mode`.
 - **CLI**: `sessionweave-accounts session-approvals`, `session-approve`, `session-deny`,
   `session-approval-mode`.
+- **Coordinator opt-in**: a composition definition's `coordinator_approvals: true` (default
+  `false`) makes its coordinator a decider of the other agents' requests (`decided_by.role`
+  and `by_role` `coordinator`): it may set `always`, or `definition` over a non-`auto`
+  definition, never `auto`, and never decides its own requests. Its brief says so.
 
 ## [0.38.0]
 

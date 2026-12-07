@@ -313,6 +313,8 @@ template is in [`.env.example`](../../.env.example).
 | `SW_COMPOSITION_MIN_QUESTION_S` | `60` | the shortest deadline of a coordinator's question (1..60; tests and demos) |
 | `SW_COMPOSITION_RELAUNCH_WAIT_S` | `20` | how long a member restart/replace waits for the old agent to stop on its machine (then 409 `member_still_stopping`) and for the new launch's first answer (1..120) |
 | `SW_COMPOSITION_MAX_EXTENSIONS` | `3` | time-limit extensions a coordinator may make per composition (0..20); the operator's are bounded only by the 86400 s total |
+| `SW_APPROVAL_TIMEOUT_S` | `1800` | seconds an approval request waits for a decision before it expires, never approved (5..86400) (§19) |
+| `SW_APPROVAL_PENDING_MAX` | `5` | pending approval requests per launched agent (1..50); beyond: 429 `approval_pending_limit` (§19) |
 
 ### 4.3 MCP transport and rate limits
 
@@ -2989,7 +2991,7 @@ Credential: as session_create: none on an open broker; in account mode an accoun
 
 | input | type | required | description |
 |---|---|---|---|
-| `definition` | object | yes | The session definition: {"title", "coordinator": {"launcher_key", "profile_id"}, "team": [{"launcher_key", "profile_id"}], "goal", "expected", "end": {"mode": "ends_by_itself"\|"stays_active", "time_limit_s": null\|60..86400, "grace_s": 30..3600}, "session_config"?}. Agents are on your own machines (see machines_list); at most 64 KiB. |
+| `definition` | object | yes | The session definition: {"title", "coordinator": {"launcher_key", "profile_id"}, "team": [{"launcher_key", "profile_id"}], "goal", "expected", "end": {"mode": "ends_by_itself"\|"stays_active", "time_limit_s": null\|60..86400, "grace_s": 30..3600}, "session_config"?, "coordinator_approvals"?: false}. coordinator_approvals true lets the coordinator decide its members' approval requests. Agents are on your own machines (see machines_list); at most 64 KiB. |
 | `account_token` | string | no | Account API token authorising the session (as session_create). Used only when the MCP HTTP request carries no Authorization: Bearer header. Required in account mode; omit on open relays. |
 | `owner_account_id` | string | no | With the relay admin token (as Bearer) only: the account that owns the session. |
 
@@ -3048,7 +3050,7 @@ as REST GET /v1/definition-templates/coordinator. No credential.
 
 #### `approval_decide`
 
-Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header).
+Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header); a composition's coordinator's participant token when it sets `coordinator_approvals`.
 
 | input | type | required | description |
 |---|---|---|---|
@@ -3056,23 +3058,25 @@ Credential: `token`: a decider: the session's creator token, a supervisor token,
 | `request_id` | string | yes | The request_id (agr_ followed by 16 hex characters) from approval_request or approval_list. |
 | `decision` | "approve" \\| "deny" | yes | approve lets the agent go ahead; deny tells it not to. |
 | `reason` | string | no | Optional explanation shown to the agent, at most 500 characters. |
-| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token; or a composition coordinator's participant_token when the composition sets coordinator_approvals. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
 
 Approve or deny a pending approval request, as a decider.
 
 Returns the request. Errors: approval_not_found, approval_decided (already
-decided, expired or cancelled), approval_forbidden (not a decider). Same as
-REST POST /v1/sessions/{sid}/approvals/{rid}/approve or /deny.
+decided, expired or cancelled), approval_forbidden (not a decider). A
+composition's coordinator (when it sets coordinator_approvals) decides the
+other agents' requests, never its own. Same as REST POST
+/v1/sessions/{sid}/approvals/{rid}/approve or /deny.
 
 #### `approval_list`
 
-Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header).
+Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header); a composition's coordinator's participant token when it sets `coordinator_approvals`.
 
 | input | type | required | description |
 |---|---|---|---|
 | `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
 | `state` | "pending" \\| "all" | no | pending (default): only requests waiting for a decision; all: every request the broker still keeps (final ones for an hour). |
-| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token; or a composition coordinator's participant_token when the composition sets coordinator_approvals. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
 
 List a session's approval requests and its agents' modes, as a decider.
 
@@ -3083,14 +3087,14 @@ the runtime override (definition, auto or always). Same as REST GET
 
 #### `approval_mode`
 
-Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header).
+Credential: `token`: a decider: the session's creator token, a supervisor token, the owning account's token or the admin token (or the Bearer header); a composition's coordinator's participant token when it sets `coordinator_approvals`.
 
 | input | type | required | description |
 |---|---|---|---|
 | `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
 | `launch_id` | string | yes | The running agent's launch_id (from approval_list agents). |
 | `mode` | "definition" \\| "auto" \\| "always" | yes | definition: follow the agent definition; auto: approve every request at once (and approve the pending ones); always: every operation needs a decision. |
-| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+| `token` | string | no | The decider's credential: the session's creator_token, a supervisor token, the owning account's token or the relay admin token; or a composition coordinator's participant_token when the composition sets coordinator_approvals. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
 
 Switch a running agent's approval mode at runtime, as a decider.
 
@@ -3098,7 +3102,9 @@ Returns the agent entry. The agent's types never change. Switching to auto
 approves its pending requests (decided_by.role "mode"). Cooperative: an
 always override does not stop root commands of an auto definition. Same as
 REST PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode. Errors:
-launch_not_found (unknown or not running), approval_forbidden.
+launch_not_found (unknown or not running), approval_forbidden. An opted-in
+composition coordinator may set always, or definition when the agent's
+definition is not auto; never auto, never for itself.
 
 #### `approval_request`
 
@@ -3178,6 +3184,7 @@ Needs the persistence DB (`SW_PERSISTENCE_DB_PATH`) in both modes: without it
 | `expected` | 1 byte .. 3 KiB of UTF-8 |
 | `end` | `{"mode": "ends_by_itself" \| "stays_active", "time_limit_s": null \| 60..86400, "grace_s": 30..3600 (default 120)}`; a time limit only with `ends_by_itself` |
 | `session_config` | optional integer session settings (as `POST /v1/sessions` `config`, without the `persistence_*` fields) |
+| `coordinator_approvals` | optional boolean, default `false`: `true` lets the coordinator decide its members' approval requests (§19.3); its brief then says so |
 
 At most 64 KiB of JSON (413 `payload_too_large`); unknown keys are refused at every
 level; error messages never repeat what you sent. Agents are addressed by the machine's
@@ -3392,6 +3399,7 @@ mails (a delivered report is shown in the Cockpit only, unless the user opts in)
 | fetch the report, close, answer | yes | yes | yes | — | — (403) |
 | team, orders, extend, update, pause, resume | yes | yes | yes | yes (`end` and the operator's pause excepted) | — |
 | ask, alert | — | — | — | yes | — |
+| decide members' approvals (§19.3) | yes | yes | yes | only with `coordinator_approvals: true` | — |
 
 Every operation authenticates first: a caller that does not reach the composition gets
 404 `composition_not_found` whether it exists, is live or ended. Credentials that do not
@@ -3457,7 +3465,21 @@ minute per agent (429 `approval_pending_limit`). Final requests are kept for an 
 ### 19.3 The decider's side
 
 Deciders: the session's creator token, a supervisor token, the owner account's token and the
-admin token. A participant (the agent included) is `approval_forbidden`.
+admin token. In a composed session whose definition sets `coordinator_approvals: true` (§18.1),
+the **coordinator** (its participant token) is a decider too, with limits:
+
+- it approves or denies the requests of the other agents, never its own (the operator decides
+  those);
+- it may set an agent's mode to `always`, or to `definition` only when that agent's definition
+  mode is not `auto`; never `auto`, and never its own mode;
+- it reads the other agents' requests (`approval_list`, `approval_wait`);
+- its decisions carry `decided_by.role` `coordinator`, and the account events `by_role`
+  `coordinator`;
+- it loses the power when it no longer holds the session's coordinator role or the composition
+  ends.
+
+Any other participant (the agent included) is `approval_forbidden`; so is the coordinator of a
+composition without the opt-in.
 
 | step | REST | MCP | CLI |
 |---|---|---|---|

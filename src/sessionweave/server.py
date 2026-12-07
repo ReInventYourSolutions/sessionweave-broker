@@ -417,8 +417,10 @@ ApprovalAgentTokenArg = Annotated[str | None, Field(
                 "secret.")]
 ApproverTokenArg = Annotated[str | None, Field(
     description="The decider's credential: the session's creator_token, a supervisor token, "
-                "the owning account's token or the relay admin token. May be omitted when it "
-                "arrives as the MCP Authorization: Bearer header. Keep it secret.")]
+                "the owning account's token or the relay admin token; or a composition "
+                "coordinator's participant_token when the composition sets "
+                "coordinator_approvals. May be omitted when it arrives as the MCP "
+                "Authorization: Bearer header. Keep it secret.")]
 ApprovalRequestIdArg = Annotated[str, Field(
     description="The request_id (agr_ followed by 16 hex characters) from approval_request "
                 "or approval_list.")]
@@ -2039,8 +2041,9 @@ def _build_fastmcp(
             'The session definition: {"title", "coordinator": {"launcher_key", '
             '"profile_id"}, "team": [{"launcher_key", "profile_id"}], "goal", "expected", '
             '"end": {"mode": "ends_by_itself"|"stays_active", "time_limit_s": null|60..86400, '
-            '"grace_s": 30..3600}, "session_config"?}. Agents are on your own machines '
-            "(see machines_list); at most 64 KiB."
+            '"grace_s": 30..3600}, "session_config"?, "coordinator_approvals"?: false}. '
+            "coordinator_approvals true lets the coordinator decide its members' approval "
+            "requests. Agents are on your own machines (see machines_list); at most 64 KiB."
         )],
         account_token: Annotated[str | None, Field(description=
             "Account API token authorising the session (as session_create). Used only when "
@@ -2524,8 +2527,10 @@ def _build_fastmcp(
         """Approve or deny a pending approval request, as a decider.
 
     Returns the request. Errors: approval_not_found, approval_decided (already
-    decided, expired or cancelled), approval_forbidden (not a decider). Same as
-    REST POST /v1/sessions/{sid}/approvals/{rid}/approve or /deny.
+    decided, expired or cancelled), approval_forbidden (not a decider). A
+    composition's coordinator (when it sets coordinator_approvals) decides the
+    other agents' requests, never its own. Same as REST POST
+    /v1/sessions/{sid}/approvals/{rid}/approve or /deny.
     """
         sess, actor = await approval_actor_for_token(
             deps, session_id, token or _bearer_of(ctx), source_ip=_client_ip(ctx))
@@ -2550,7 +2555,9 @@ def _build_fastmcp(
     approves its pending requests (decided_by.role "mode"). Cooperative: an
     always override does not stop root commands of an auto definition. Same as
     REST PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode. Errors:
-    launch_not_found (unknown or not running), approval_forbidden.
+    launch_not_found (unknown or not running), approval_forbidden. An opted-in
+    composition coordinator may set always, or definition when the agent's
+    definition is not auto; never auto, never for itself.
     """
         sess, actor = await approval_actor_for_token(
             deps, session_id, token or _bearer_of(ctx), source_ip=_client_ip(ctx))

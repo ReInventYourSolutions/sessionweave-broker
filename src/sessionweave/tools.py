@@ -154,7 +154,8 @@ class ToolDeps:
 
         # Launched agents' approval requests (RAM only).
         self.approvals = ApprovalManager(
-            self.launches, _emit, approval_settings(os.environ), now_ms)
+            self.launches, _emit, approval_settings(os.environ), now_ms,
+            coordinator_of=self.compositions.approvals_coordinator)
         self.session_creation: Literal["open", "account"] = "open"
         # Per-account caps (SW_ACCOUNT_MAX_SESSIONS / SW_ACCOUNT_MAX_TOKENS).
         self.account_max_sessions: int = 100

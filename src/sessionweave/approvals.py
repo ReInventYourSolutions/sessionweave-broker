@@ -19,9 +19,12 @@ restart forgets them, and the agent's next wait gets ``approval_not_found``
 kept an hour, then dropped.
 
 Deciders (approve/deny, mode switch): the session's creator token, a
-supervisor token, the owning account's token, the admin token. A
-participant is never a decider here (the coordinator opt-in extends
-``actor_from_principal``).
+supervisor token, the owning account's token, the admin token; and the
+composition's coordinator (its participant token) when the composition sets
+``coordinator_approvals``: it may approve or deny the other agents' requests
+and set their mode to ``always`` or ``definition`` (the latter only over a
+definition that is not ``auto``), never ``auto``, and never decides its own
+requests (the operator does). Any other participant is never a decider.
 """
 from __future__ import annotations
 
@@ -64,6 +67,9 @@ DEFINITION_MODES = ("auto", "by_type", "always")
 _ACTIVE_LAUNCH = frozenset({"pending", "started", "joined"})
 
 EmitAccountEvent = Callable[[str, str, dict[str, Any]], Awaitable[None]]
+# The participant id of the coordinator that may decide approvals in a
+# session (its composition opted in), else None.
+CoordinatorOf = Callable[["Session"], "str | None"]
 
 # --- redaction ---------------------------------------------------------------------
 
@@ -178,8 +184,8 @@ class ApprovalRequest:
 @dataclass(frozen=True)
 class ApprovalActor:
     """Who decides: ``role`` is ``operator`` (creator token or the owning
-    account's token), ``supervisor``, ``admin`` (and, with the coordinator
-    opt-in, ``coordinator``). ``account_id``: the account behind an account
+    account's token), ``supervisor``, ``admin`` or, with the coordinator
+    opt-in, ``coordinator``. ``account_id``: the account behind an account
     token; ``participant_id``: a coordinator's participant."""
 
     role: str
@@ -187,8 +193,15 @@ class ApprovalActor:
     participant_id: str | None = None
 
 
-def actor_from_principal(sess: Session, principal: Principal) -> ApprovalActor:
-    """The decider a resolved principal is, or ``approval_forbidden``."""
+def actor_from_principal(
+    sess: Session, principal: Principal, coordinator_of: CoordinatorOf | None = None,
+) -> ApprovalActor:
+    """The decider a resolved principal is, or ``approval_forbidden``.
+    ``coordinator_of``: who may decide as the composition's coordinator."""
+    if principal.role == "participant":
+        pid = principal.participant_id
+        if pid is not None and coordinator_of is not None and coordinator_of(sess) == pid:
+            return ApprovalActor("coordinator", None, pid)
     if principal.role == "admin":
         return ApprovalActor("admin")
     if principal.role == "creator":
@@ -231,8 +244,10 @@ class ApprovalManager:
         emit_account_event: EmitAccountEvent,
         settings: ApprovalSettings,
         clock_ms: Callable[[], int],
+        coordinator_of: CoordinatorOf | None = None,
     ) -> None:
         self._launches = launches
+        self._coordinator_of = coordinator_of
         self._emit_account = emit_account_event
         self.settings = settings
         self.clock_ms = clock_ms
@@ -242,6 +257,11 @@ class ApprovalManager:
         self._asked: dict[str, collections.deque[int]] = {}
 
     # --- queries ---
+
+    def actor(self, sess: Session, principal: Principal) -> ApprovalActor:
+        """The decider ``principal`` is in ``sess`` (with the coordinator
+        opt-in), or ``approval_forbidden``."""
+        return actor_from_principal(sess, principal, self._coordinator_of)
 
     def get(self, request_id: str) -> ApprovalRequest | None:
         return self._requests.get(request_id)
@@ -336,14 +356,19 @@ class ApprovalManager:
     ) -> dict[str, Any]:
         """The request object; while ``pending``, waits up to ``wait_s``
         (0..30) seconds for its outcome. The requesting agent reads only its
-        own requests; deciders read any of the session's."""
+        own requests; deciders (an opted-in coordinator included) read any of
+        the session's."""
         self._prune()
         if principal.role == "participant":
             req = self._lookup(sess, request_id)
             if req.participant_id != principal.participant_id:
-                raise _forbidden("an agent may only read its own approval requests")
+                try:
+                    self.actor(sess, principal)
+                except ToolError:
+                    raise _forbidden(
+                        "an agent may only read its own approval requests") from None
         else:
-            actor_from_principal(sess, principal)
+            self.actor(sess, principal)
             req = self._lookup(sess, request_id)
         wait = min(max(float(wait_s), 0.0), WAIT_MAX_S)
         if req.status == "pending" and wait > 0:
@@ -363,6 +388,9 @@ class ApprovalManager:
         why = _clean_text(reason, "reason", REASON_MAX_CHARS, required=False)
         self._prune()
         req = self._lookup(sess, request_id)
+        if actor.role == "coordinator" and req.participant_id == actor.participant_id:
+            raise _forbidden("the coordinator never decides its own approval requests:"
+                             " the operator does")
         # No await from the check to the change: of two racing decisions
         # exactly one wins, the other sees a final status.
         if req.status != "pending":
@@ -385,6 +413,13 @@ class ApprovalManager:
         if lch is None or lch.session_id != sess.session_id or lch.status not in _ACTIVE_LAUNCH:
             raise ToolError(ErrorCode.LAUNCH_NOT_FOUND,
                             "no running launched agent with this launch id in this session")
+        if actor.role == "coordinator":
+            if lch.participant_id == actor.participant_id:
+                raise _forbidden("the coordinator never sets its own approval mode")
+            if mode == "auto" or (mode == "definition"
+                                  and lch.approval_definition_mode == "auto"):
+                raise _forbidden("the coordinator may set always, or definition when the"
+                                 " agent's definition is not auto; never auto")
         lch.approval_mode = mode
         approved: list[ApprovalRequest] = []
         if effective_mode(lch) == "auto":

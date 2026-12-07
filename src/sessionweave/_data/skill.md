@@ -1233,6 +1233,9 @@ asking is your part. Only the limits (files, folders, network) are enforced.
 Deciders (creator, supervisor, owner account, admin) use `approval_list(session_id, state?)`,
 `approval_decide(session_id, request_id, decision, reason?)` and `approval_mode(session_id,
 launch_id, mode)` (`definition`, `auto`, `always`; `auto` approves the pending requests).
+A composition's coordinator is a decider only when its composition sets
+`coordinator_approvals: true`: it decides the other agents' requests (never its own) and may
+set `always`, or `definition` over a non-`auto` definition, never `auto`.
 
 ## 5. When things go wrong
 

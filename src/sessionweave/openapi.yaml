@@ -68,8 +68,10 @@ tags:
     description: |
       Approval requests of launched agents (cooperative: the agent asks before it acts;
       nothing intercepts operations). The agent's participant token asks and reads;
-      deciders (creator token, supervisor token, owner account token, admin token)
-      list, approve, deny and switch a running agent's mode. Requests live in broker RAM.
+      deciders (creator token, supervisor token, owner account token, admin token; a
+      composition's coordinator participant token when the composition sets
+      coordinator_approvals) list, approve, deny and switch a running agent's mode.
+      Requests live in broker RAM.
   - name: machines
     description: |
       Machines (protocol v2 launchers), their deployed agent definitions, remote
@@ -635,6 +637,7 @@ components:
             time_limit_s: { type: integer, nullable: true, minimum: 60, maximum: 86400, description: "Only with ends_by_itself (SW_COMPOSITION_MIN_TIME_LIMIT_S lowers the minimum)" }
             grace_s: { type: integer, minimum: 30, maximum: 3600, default: 120 }
         session_config: { type: object, additionalProperties: { type: integer }, description: "Integer session settings (as SessionConfig, without the persistence_* fields); ranges are checked as for POST /v1/sessions" }
+        coordinator_approvals: { type: boolean, default: false, description: "true lets the coordinator decide its members' approval requests (never its own; mode always or definition, never auto)" }
     ReportMeta:
       type: object
       description: What the broker records of a delivered report (never its text).
