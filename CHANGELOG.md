@@ -9,6 +9,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 Approvals: an agent asks before it acts, a decider answers. Cooperative: nothing
 intercepts operations; only the definition's limits (files, folders, network) are enforced.
+Root (privileged, `swv-root`) commands are refused by the Runner (0.11.0) while the agent's
+definition mode is not `auto`: cooperative approvals never widen what runs as root.
 See the guide's new §19.
 
 - **Definition field `approval: {mode, types}`** with mode `auto`, `by_type` or `always`;
