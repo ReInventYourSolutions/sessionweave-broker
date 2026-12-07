@@ -550,11 +550,12 @@ def test_prereq_path_kept_and_validated() -> None:
 def test_hello_features_kept_in_config_mode_and_unknown_dropped() -> None:
     from sessionweave.launchers import KNOWN_FEATURES
 
-    assert frozenset({"composition"}) == KNOWN_FEATURES
+    assert frozenset({"composition", "approvals"}) == KNOWN_FEATURES
     v2 = parse_hello_v2({"type": "hello", "machine": "m", "protocol": 2, "launcher_key": KEY,
-                         "mode": "config", "features": ["composition", "teleport"]},
+                         "mode": "config",
+                         "features": ["composition", "approvals", "teleport"]},
                         deploy_allowed=False)
-    assert v2.features == frozenset({"composition"}) and v2.capabilities == frozenset()
+    assert v2.features == frozenset({"composition", "approvals"}) and v2.capabilities == frozenset()
 
 
 def test_hello_without_features_is_empty() -> None:

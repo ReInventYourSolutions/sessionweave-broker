@@ -97,9 +97,22 @@ class StoredDefinition:
 
 
 def _def_row(r: Any) -> StoredDefinition:
+    definition = json.loads(r[2])
+    state, problems = r[3], list(json.loads(r[5]))
+    # Definitions stored before approvals {mode, types}: a legacy ``auto`` reads as
+    # ``{mode: auto, types: []}``; a legacy ``listed``/``always`` is never served as
+    # auto: the row reads as ``rejected`` with the problem (the existing state for a
+    # definition that does not validate: it stays unsent until it is saved again).
+    from sessionweave.definitions import DefinitionError, normalise_approval
+
+    try:
+        if "approval" in definition:
+            definition["approval"] = normalise_approval(definition["approval"])
+    except DefinitionError as exc:
+        state, problems = "rejected", [str(exc)]
     return StoredDefinition(
-        def_id=r[0], revision=r[1], definition=json.loads(r[2]), state=r[3],
-        applied_revision=r[4], problems=list(json.loads(r[5])),
+        def_id=r[0], revision=r[1], definition=definition, state=state,
+        applied_revision=r[4], problems=problems,
         warnings=list(json.loads(r[6])), deleted=bool(r[7]), updated_at=r[8],
     )
 

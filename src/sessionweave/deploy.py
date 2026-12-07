@@ -57,6 +57,10 @@ STATUS_STATES = frozenset({"applied", "pending_in_use", "rejected", "removed"})
 MAX_STATUS_TEXTS = 20
 MAX_STATUS_TEXT = 300
 _CAPABILITY = "definitions"
+NEEDS_UPGRADE = (
+    "this machine's launcher does not support approvals: upgrade the Runner to use "
+    "approval mode by_type or always (mode auto works with any launcher)"
+)
 
 
 def _texts(raw: Any) -> list[str]:
@@ -146,9 +150,14 @@ class DeployManager:
         })
 
     @staticmethod
-    def _put_frame(row: StoredDefinition) -> dict[str, Any]:
-        return {"type": "definition_put",
-                "definition": {**row.definition, "revision": row.revision}}
+    def _put_frame(row: StoredDefinition, features: frozenset[str]) -> dict[str, Any]:
+        """The ``definition_put`` frame. A launcher without the ``approvals`` feature
+        only knows the legacy approval shape: mode ``auto`` goes as
+        ``{policy: auto, patterns: []}``."""
+        definition = {**row.definition, "revision": row.revision}
+        if "approvals" not in features and definition["approval"]["mode"] == "auto":
+            definition["approval"] = {"policy": "auto", "patterns": []}
+        return {"type": "definition_put", "definition": definition}
 
     @staticmethod
     def _delete_frame(row: StoredDefinition) -> dict[str, Any]:
@@ -181,7 +190,15 @@ class DeployManager:
                     continue
                 if r.state == "rejected":
                     continue  # rejected at this revision: a new put is needed
-                await lnc.conn.send_json(self._put_frame(r))
+                if "approvals" not in lnc.v2.features and (
+                    r.definition["approval"]["mode"] != "auto"
+                ):
+                    # queued while it was offline: it cannot take approvals
+                    await self.store.set_status(
+                        owner, key, r.def_id, r.revision, "rejected", [NEEDS_UPGRADE], [],
+                        now)
+                    continue
+                await lnc.conn.send_json(self._put_frame(r, lnc.v2.features))
                 if r.state == "queued":
                     await self.store.set_status(
                         owner, key, r.def_id, r.revision, "sent", [], [], now)
@@ -314,13 +331,17 @@ class DeployManager:
         warnings = definition_warnings(definition, machine)
         if (why := self._budget_problem(lnc, rows, definition, warnings)) is not None:
             raise ToolError(ErrorCode.DEFINITIONS_BUDGET, why)
+        if lnc is not None and "approvals" not in lnc.v2.features and (
+            definition["approval"]["mode"] != "auto"
+        ):
+            raise ToolError(ErrorCode.LAUNCHER_CAPABILITY_MISSING, NEEDS_UPGRADE)
         online = lnc is not None
         row = await store.put_definition(
             owner, launcher_key, definition, "sent" if online else "queued", _now_ms(),
             warnings=warnings)
         ready = self._ready_launcher(owner, launcher_key)
         if ready is not None:
-            await self._send(ready, self._put_frame(row))
+            await self._send(ready, self._put_frame(row, ready.v2.features))
         await self._event(owner, "definition.deployed", machine.machine, launcher_key,
                           def_id, row.revision, client=client, queued=not online)
         return {"definition_id": def_id, "revision": row.revision, "state": row.state,
@@ -495,6 +516,13 @@ class DeployManager:
         for pid in [*profiles, *(d for d in defs if d not in profiles)]:
             prof, row = profiles.get(pid), defs.get(pid)
             body = row.definition if row is not None else {}
+            appr = body.get("approval")
+            # a stored legacy listed/always definition reads as rejected and keeps its
+            # legacy shape (``machines._def_row``): it has no mode
+            approval_mode = appr.get("mode") if isinstance(appr, dict) else None
+            approval_types = (
+                list(appr.get("types") or []) if isinstance(appr, dict) and approval_mode else []
+            )
             running = 0 if lnc is None else lnc.running.get(pid, 0)
             if not online:
                 status = "offline"
@@ -514,7 +542,10 @@ class DeployManager:
                 "max_instances": src.get("max_instances"),
                 "coordinator_capable": src.get("coordinator_capable") is True,
                 "running": running, "status": status,
-                "approval_policy": (body.get("approval") or {}).get("policy"),
+                # ``approval_policy`` is the mode, for older Cockpits.
+                "approval_policy": approval_mode,
+                "approval_mode": approval_mode,
+                "approval_types": approval_types,
                 # Who the agent runs as (a TOML profile has no stored definition:
                 # the launcher's own user).
                 "observer_as_root": body.get("observer_as_root") is True,

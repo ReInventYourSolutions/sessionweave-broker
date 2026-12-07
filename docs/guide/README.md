@@ -1162,8 +1162,11 @@ that session ends.
 
 **What the broker checks at deploy.** Every rule of the launcher that does not need the
 machine itself: the schema, the ceiling, the root-execution rules, the command rules
-(approval `listed` with patterns, refused for every agent until approvals ship: "listed
-approvals aren't available yet: use approval 'auto' or 'always'"; `privileged` entries
+(the `approval` field is `{mode, types}` with mode `auto`, `by_type` or `always`; the old
+`{policy, patterns}` is accepted only for `auto`, and `listed`/`always` are refused with
+"save the definition again with approval.mode"; a launcher without the `approvals` feature
+takes mode `auto` only: other modes answer 409 `launcher_capability_missing`;
+`privileged` entries
 that would run other commands, such as shells, interpreters, `eval`/`source` or `git`;
 write globs that would name `.git` or a runtime's configuration or instruction file, such
 as `.git`, `**/AGENTS.md` or `*.md`), host and glob syntax, the model name and what the

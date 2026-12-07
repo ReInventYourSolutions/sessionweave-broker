@@ -10,16 +10,15 @@ from typing import Any
 import pytest
 
 from sessionweave.definitions import (
-    APPROVAL_POLICIES,
+    APPROVAL_MODES,
     COMMAND_MODES,
     COMMAND_WRAPPERS,
     DEFINITION_MAX_BYTES,
     INSTRUCTIONS_MAX_BYTES,
     KINDS,
+    LEGACY_APPROVAL_PROBLEM,
     LIMIT_MAX,
     LIST_IS_GUIDANCE,
-    LISTED_NOT_YET,
-    LISTED_WITH_WRITES,
     MAX_DEFINITIONS_PER_LAUNCHER,
     METRIC_KINDS,
     OBSERVER_AS_ROOT_NEEDS_NO_COMMANDS,
@@ -33,13 +32,13 @@ from sessionweave.definitions import (
     UNKNOWN_USER,
     UNSANDBOXED_WRITER_WARNING,
     DefinitionError,
-    _listed_overlap,
     access_warnings,
     budget_problem,
     definition_warnings,
     inside,
     is_command_wrapper,
     json_size,
+    normalise_approval,
     profiles_frame_size,
     protected_write_problem,
     published_profile,
@@ -72,7 +71,7 @@ def test_constants() -> None:
     assert INSTRUCTIONS_MAX_BYTES == 16 * 1024
     assert MAX_DEFINITIONS_PER_LAUNCHER == 50
     assert KINDS == ("observer", "operator")
-    assert APPROVAL_POLICIES == ("auto", "listed", "always")
+    assert APPROVAL_MODES == ("auto", "by_type", "always")
     assert COMMAND_MODES == ("none", "list", "shell")
     assert METRIC_KINDS == ("cpu", "memory", "disk", "load")
     assert ErrorCode.DEFINITION_NOT_FOUND.value == "definition_not_found"
@@ -83,7 +82,7 @@ def test_observer_defaults() -> None:
     d = validate_definition(_def(), LOCAL)
     # access model v2: an observer may run any command (its sandbox keeps it read-only)
     assert d["access"]["commands"] == {"mode": "shell", "allow": [], "privileged": []}
-    assert d["approval"] == {"policy": "auto", "patterns": []}
+    assert d["approval"] == {"mode": "auto", "types": []}
     assert d["coordinator_capable"] is False and d["run_as"] is None
     assert d["observe"]["sources"] == [] and d["observe"]["logs"] == []
     assert d["observe"]["processes"] == [] and d["observe"]["metrics"]["enabled"] is False
@@ -110,7 +109,7 @@ def test_full_definition_round_trips_and_input_untouched() -> None:
                 "network": "any",
                 "commands": {"mode": "list", "allow": ["systemctl status", "ls"]}},
         limits={"max_duration_s": 600, "max_idle_s": 60, "max_cost_usd": 1.5},
-        approval={"policy": "auto", "patterns": ["systemctl restart"]},
+        approval={"mode": "by_type", "types": ["restart services"]},
         instructions="Watch.", visibility="personal", allowed_accounts=["bob"],
     )
     before = copy.deepcopy(raw)
@@ -122,7 +121,7 @@ def test_full_definition_round_trips_and_input_untouched() -> None:
                                        "privileged": []}
     assert d["access"]["network"] == "any"
     assert d["limits"] == {"max_duration_s": 600, "max_idle_s": 60, "max_cost_usd": 1.5}
-    assert d["approval"] == {"policy": "auto", "patterns": ["systemctl restart"]}
+    assert d["approval"] == {"mode": "by_type", "types": ["restart services"]}
     assert d["allowed_accounts"] == ["bob"] and d["coordinator_capable"] is True
     assert validate_definition(d, LOCAL) == d  # normalised output is valid input
 
@@ -144,6 +143,7 @@ def test_paths_are_normalised_when_checked() -> None:
     (_def(instructions="x" * (16 * 1024 + 1)), "instructions"),
     (_def(secret="x"), "unknown"),
     (_def(approval={"policy": "sometimes"}), "approval"),
+    (_def(approval={"mode": "sometimes"}), "approval.mode"),
     (_def(observe={"metrics": {"enabled": True, "interval_s": 1}}), "interval_s"),
 ])
 def test_rejects(bad: dict[str, Any], why: str) -> None:
@@ -195,6 +195,7 @@ def test_rejects(bad: dict[str, Any], why: str) -> None:
     (_def(limits={"max_duration_s": -1}), "limits"),
     (_def(limits={"max_duration_s": "1"}), "limits"),
     (_def(approval={"policy": "listed", "patterns": ["rm -rf /; x"]}), "approval"),
+    (_def(approval={"mode": "by_type", "types": ["x"], "why": "x"}), "unknown"),
     (_def(approval={"policy": "auto", "why": "x"}), "unknown"),
     (_def(visibility="public"), "visibility"),
     (_def(allowed_accounts="bob"), "allowed_accounts"),
@@ -315,8 +316,6 @@ def test_observer_as_root_only_for_observers_on_root_machines() -> None:
                                                          "allow": ["--help x"]}})),
     ("privileged", _def(kind="operator", workdir="/opt",
                         access={"commands": {"mode": "list", "privileged": ["-x"]}})),
-    ("patterns", _def(kind="operator", access={"commands": {"mode": "list", "allow": ["ls"]}},
-                      approval={"policy": "listed", "patterns": ["-f"]})),
 ])
 def test_command_entry_starting_with_an_option_refused(field: str, raw: dict[str, Any]) -> None:
     with pytest.raises(DefinitionError, match="start with a command") as exc:
@@ -416,156 +415,14 @@ def test_limits_capped(key: str) -> None:
         assert key in str(exc.value)
 
 
-# --- final wave: listed approval vs allowed entries (the launcher's rule) ---------------
+# --- approvals are cooperative: they change no permission -------------------------------
 
-# (kind, allow, privileged, pattern, accepted)
-_LISTED_TABLE: list[tuple[str, list[str], list[str], str, bool]] = [
-    ("operator", ["systemctl status", "systemctl show"], [], "systemctl restart", True),
-    ("operator", ["systemctl status", "systemctl show", "ls -la", "cat"], [],
-     "systemctl restart", True),
-    ("operator", ["systemctl status -l"], [], "systemctl restart", True),
-    ("operator", ["systemctl status"], [], "systemctl restart --now", True),
-    ("operator", ["/usr/bin/systemctl status"], [], "systemctl restart", True),
-    ("operator", ["docker compose ps", "docker compose logs"], [], "docker compose up", True),
-    ("operator", ["ls"], ["systemctl status"], "systemctl restart", True),
-    ("observer", ["journalctl -u"], [], "rm", True),
-    ("operator", ["systemctl"], [], "systemctl restart", False),    # entry runs the pattern
-    ("operator", ["systemctl restart nginx"], [], "systemctl restart", False),  # covered
-    ("operator", ["systemctl restart --dry-run"], [], "systemctl restart", False),
-    ("operator", ["systemctl status"], [], "systemctl", False),
-    ("operator", ["systemctl --no-pager status"], [], "systemctl --no-pager restart",
-     False),                                                         # option first
-    ("operator", ["systemctl -H x status"], [], "systemctl -H x restart", False),
-    ("operator", ["systemctl -H"], [], "systemctl restart", False),
-    ("operator", ["tail /var/log/syslog"], [], "tail -f", False),  # differ at an option
-    ("operator", ["tail -n"], [], "tail -f", False),
-    ("operator", ["/usr/bin/systemctl"], [], "systemctl restart", False),  # basename
-    ("operator", ["ls"], ["systemctl"], "systemctl restart", False),
-    ("operator", ["ls"], ["systemctl restart nginx"], "systemctl restart", False),
-    ("operator", ["ls"], ["/bin/systemctl"], "systemctl restart", False),
-    ("operator", ["ls"], ["systemctl --no-block"], "systemctl restart", False),
-    ("observer", [], [], "journalctl --vacuum-size", True),        # empty list: no commands
-    ("observer", ["systemctl status"], [], "systemctl status nginx", False),
-]
-
-
-def _listed_def(kind: str, allow: list[str], privileged: list[str], pattern: str,
-                ) -> dict[str, Any]:
-    return _def(kind=kind, access={"commands": {"mode": "list", "allow": allow,
-                                                "privileged": privileged}},
-                approval={"policy": "listed", "patterns": [pattern]},
-                # an observer on a --root launcher runs as a non-root machine user
-                run_as="deploy" if kind == "observer" else None)
-
-
-@pytest.mark.parametrize("kind,allow,privileged,pattern,accepted", _LISTED_TABLE)
-def test_listed_pattern_vs_allowed_entries(
-    kind: str, allow: list[str], privileged: list[str], pattern: str, accepted: bool,
-) -> None:
-    # The rule itself, kept for when approvals ship (Runner 51b8132: through
-    # validate_definition listed patterns are refused first, LISTED_NOT_YET).
-    cmds = {"mode": "list", "allow": allow, "privileged": privileged}
-    appr = {"policy": "listed", "patterns": [pattern]}
-    raw = _listed_def(kind, allow, privileged, pattern)
-    if accepted:
-        _listed_overlap(kind, cmds, appr)
-    else:
-        with pytest.raises(DefinitionError, match="overlaps") as exc:
-            _listed_overlap(kind, cmds, appr)
-        assert exc.value.code is ErrorCode.INVALID_REQUEST
-        assert repr(pattern) in str(exc.value)
-    with pytest.raises(DefinitionError) as exc:
-        validate_definition(raw, ROOT)
-    assert str(exc.value) == LISTED_NOT_YET
-
-
-def test_listed_check_only_with_listed_patterns() -> None:
-    for approval in ({"policy": "auto", "patterns": ["git push"]},
-                     {"policy": "always", "patterns": ["git push"]},
-                     {"policy": "listed", "patterns": []}):
-        validate_definition(_def(kind="operator", access={"commands": {
-            "mode": "list", "allow": ["systemctl"]}}, approval=approval), LOCAL)
-    # Runner 51b8132: listed patterns are refused whatever the commands (mode none too)
-    with pytest.raises(DefinitionError) as exc:
-        validate_definition(_def(access={"commands": {"mode": "none"}}, approval={
-            "policy": "listed", "patterns": ["journalctl -f"]}), LOCAL)
-    assert str(exc.value) == LISTED_NOT_YET
-
-
-def test_listed_table_matches_the_launcher() -> None:
-    """The same table through the Runner's own rule (not a dependency of the broker:
-    runs only where the Runner is installed next to it)."""
-    perms = pytest.importorskip(
-        "sessionweave_runner.permissions",
-        reason="sessionweave-runner is not installed in this environment (not a broker"
-               " dependency); the launcher runs the same table in its own tests")
-    for kind, allow, privileged, pattern, accepted in _LISTED_TABLE:
-        cmds = perms._resolve_commands(
-            kind, perms.Commands("list", tuple(allow), (), tuple(privileged)))
-        try:
-            perms._listed_denies(cmds, (pattern,))
-            runner_ok = True
-        except ValueError:
-            runner_ok = False
-        assert runner_ok is accepted, (kind, allow, privileged, pattern)
-
-
-# --- final wave: listed approvals refuse shells and command wrappers --------------------
-
-# (kind, mode, allow, privileged, pattern, accepted)
-_LISTED_WRAPPER_TABLE: list[tuple[str, str, list[str], list[str], str, bool]] = [
-    ("operator", "shell", [], [], "git push", False),               # a shell with patterns
-    ("operator", "shell", [], ["journalctl -u"], "rm", False),
-    ("operator", "list", ["sh"], [], "git push", False),
-    ("operator", "list", ["bash -c"], [], "git push", False),
-    ("operator", "list", ["/usr/bin/env"], [], "git push", False),  # by basename
-    ("operator", "list", ["xargs"], [], "rm", False),
-    ("operator", "list", ["python3.12"], [], "git push", False),    # python*
-    ("operator", "list", ["python"], [], "git push", False),
-    ("operator", "list", ["find /srv"], [], "rm", False),
-    ("operator", "list", ["ls", "sudo"], [], "rm", False),
-    ("operator", "list", ["ls"], ["systemd-run"], "rm", False),     # privileged too
-    ("operator", "list", ["ls"], ["/usr/bin/nsenter"], "rm", False),
-    ("operator", "list", ["git status", "pythonic"], [], "git push", False),  # prefix match
-    ("operator", "list", ["git status"], [], "rm", False),         # git runs repo config
-    ("operator", "list", ["ls"], ["/usr/bin/git log"], "rm", False),
-    ("operator", "list", ["perl5.36"], [], "rm", False),           # version suffixes
-    ("operator", "list", ["node18"], [], "rm", False),
-    ("operator", "list", ["ld-linux-x86-64.so.2"], [], "rm", False),
-    ("operator", "list", ["ls", "systemctl status", "shred"], [], "rm", True),  # not wrappers
-    ("operator", "list", ["shx", "bashful", "envoy"], [], "rm", True),
-    ("operator", "list", ["ls"], ["systemctl status"], "rm", True),
-]
-
-
-@pytest.mark.parametrize("kind,mode,allow,privileged,pattern,accepted", _LISTED_WRAPPER_TABLE)
-def test_listed_refuses_shell_and_wrappers(
-    kind: str, mode: str, allow: list[str], privileged: list[str], pattern: str,
-    accepted: bool,
-) -> None:
-    cmds = {"mode": mode, "allow": allow, "privileged": privileged}
-    appr = {"policy": "listed", "patterns": [pattern]}
-    if accepted:
-        _listed_overlap(kind, cmds, appr)
-    else:
-        with pytest.raises(DefinitionError, match=r"'list' until approvals|runs other commands"
-                           ) as exc:
-            _listed_overlap(kind, cmds, appr)
-        assert exc.value.code is ErrorCode.INVALID_REQUEST
-    # Through validate_definition listed patterns are refused first (Runner 51b8132).
-    raw = _def(kind=kind, access={"commands": cmds}, approval=appr)
-    with pytest.raises(DefinitionError) as exc:
-        validate_definition(raw, ROOT)
-    assert str(exc.value) == LISTED_NOT_YET
-
-
-def test_shell_and_wrappers_fine_without_listed_patterns() -> None:
-    for approval in ({"policy": "auto", "patterns": ["git push"]},
-                     {"policy": "listed", "patterns": []}):
+def test_shell_and_wrappers_with_any_approval_mode() -> None:
+    for approval in ({"policy": "auto", "patterns": ["git push"]}, {"mode": "always"},
+                     {"mode": "by_type", "types": ["deploying"]}):
         validate_definition(_def(kind="operator", approval=approval), LOCAL)  # shell
-    # A read-only agent may list them (approval "always" leaves no commands at all).
-    validate_definition(_def(kind="operator", access={"commands": {
-        "mode": "list", "allow": ["sh", "python3"]}}, approval={"policy": "always"}), LOCAL)
+        validate_definition(_def(kind="operator", access={"commands": {
+            "mode": "list", "allow": ["sh", "python3"]}}, approval=approval), LOCAL)
 
 
 def test_command_wrappers_match_the_launcher() -> None:
@@ -579,22 +436,6 @@ def test_command_wrappers_match_the_launcher() -> None:
         reason="sessionweave-runner is not installed in this environment (not a broker"
                " dependency)")
     assert perms.COMMAND_WRAPPERS == COMMAND_WRAPPERS
-
-
-def test_listed_wrapper_table_matches_the_launcher() -> None:
-    perms = pytest.importorskip(
-        "sessionweave_runner.permissions",
-        reason="sessionweave-runner is not installed in this environment (not a broker"
-               " dependency); the launcher runs its own tests")
-    for kind, mode, allow, privileged, pattern, accepted in _LISTED_WRAPPER_TABLE:
-        try:
-            cmds = perms._resolve_commands(
-                kind, perms.Commands(mode, tuple(allow), (), tuple(privileged)))
-            perms._listed_denies(cmds, (pattern,))
-            runner_ok = True
-        except ValueError:
-            runner_ok = False
-        assert runner_ok is accepted, (kind, mode, allow, privileged, pattern)
 
 
 # --- final review: dot-only ids, wrapper names, command runners in writers' lists -------
@@ -631,9 +472,13 @@ def test_is_command_wrapper(word: str, expected: bool) -> None:
     assert is_command_wrapper(word) is expected
 
 
-# (kind, write, policy, allow, privileged, accepted): list mode, no listed patterns.
+# (kind, write, mode, allow, privileged, accepted): list mode.
 # Access model v2: a writer's list is guidance (runners and git accepted, with
 # LIST_IS_GUIDANCE); a privileged runner stays refused (swv-root runs it as root).
+def _approval_of(mode: str) -> dict[str, Any]:
+    return {"mode": mode, "types": ["deploying"] if mode == "by_type" else []}
+
+
 _LIST_RUNNER_TABLE: list[tuple[str, list[str], str, list[str], list[str], bool]] = [
     ("operator", [], "auto", ["git status", "git log"], [], True),
     ("operator", ["out"], "auto", ["git log", "env git"], [], True),
@@ -644,7 +489,8 @@ _LIST_RUNNER_TABLE: list[tuple[str, list[str], str, list[str], list[str], bool]]
     ("operator", [], "auto", ["ls"], ["env ls"], False),
     ("operator", [], "auto", ["ls"], ["bash"], False),
     ("operator", [], "auto", ["ls"], ["systemctl restart"], True),
-    ("operator", [], "always", ["git status", "sh"], ["bash"], True),  # always: no commands
+    ("operator", [], "always", ["git status", "sh"], ["bash"], False),  # always: no excuse
+    ("operator", [], "by_type", ["ls"], ["bash"], False),
     ("observer", [], "auto", ["ls", "python3", "git log"], [], True),
 ]
 
@@ -656,7 +502,7 @@ def test_list_runners_guidance_privileged_runners_refused(
 ) -> None:
     raw = _def(kind=kind, access={"files": {"write": write}, "commands": {
         "mode": "list", "allow": allow, "privileged": privileged}},
-        approval={"policy": policy}, run_as="deploy" if kind == "observer" else None)
+        approval=_approval_of(policy), run_as="deploy" if kind == "observer" else None)
     if accepted:
         validate_definition(raw, ROOT)
         return
@@ -677,7 +523,7 @@ def test_list_runner_rule_matches_the_launcher() -> None:
                  "OBSERVER_AS_ROOT_NEEDS_NO_COMMANDS", "DENY_SUMMARY_SANDBOXED",
                  "DENY_SUMMARY_UNSANDBOXED", "DENY_SUMMARY_ROOT_OBSERVER",
                  "DENY_ROOT_OBSERVER_WARNING", "NETWORK_SUMMARY_NONE_WITH_COMMANDS",
-                 "LISTED_NOT_YET", "READ_SUMMARY_LOCAL", "READ_SUMMARY_ROOT_OBSERVER",
+                 "READ_SUMMARY_LOCAL", "READ_SUMMARY_ROOT_OBSERVER",
                  "READ_SUMMARY_UNSANDBOXED", "WRITE_SUMMARY_UNSANDBOXED",
                  "WRITE_SUMMARY_WHOLE_FOLDER"):
         assert getattr(perms, name) == getattr(ours, name), name
@@ -694,7 +540,8 @@ def test_list_runner_rule_matches_the_launcher() -> None:
                 Path("/srv/app"), kind, read=None, write=write or None, deny=None,
                 network=None, commands=perms.Commands("list", tuple(allow), (),
                                                       tuple(privileged)),
-                extra_read=(), approval=perms.Approval(policy, ()))
+                extra_read=(), approval=perms.Approval(
+                    policy, ("t",) if policy == "by_type" else ()))
             runner_ok = True
         except ValueError:
             runner_ok = False
@@ -720,7 +567,7 @@ _LAUNCHER_RULES: list[tuple[str, dict[str, Any], set[str]]] = [
                                          "access": {"network": ["a.com"]}}, set()),
     ("host list + none", {**_OP, "access": {"network": ["a.com"], **_NONE}}, set(MACHINES)),
     ("host list + always", {**_OP, "access": {"network": ["a.com"]},
-                            "approval": {"policy": "always"}}, set(MACHINES)),
+                            "approval": {"mode": "always"}}, set()),  # no commands removed
     ("uppercase host", {**_OP, "access": {"network": ["Example.com"], **_NONE}}, set()),
     ("ipv6 host", {**_OP, "access": {"network": ["[::1]"], **_NONE}}, set()),
     ("bare ipv6", {**_OP, "access": {"network": ["::1"], **_NONE}}, set()),
@@ -773,27 +620,20 @@ _LAUNCHER_RULES: list[tuple[str, dict[str, Any], set[str]]] = [
      set()),
     ("claude observer list", {"runtime": "claude", "run_as": "deploy"},
      {"root"}),
-    ("claude list + listed", {**_OP, "runtime": "claude", "access": {"commands": {
+    ("legacy listed", {**_OP, "approval": {"policy": "listed", "patterns": ["x"]}}, set()),
+    ("legacy always", {**_OP, "approval": {"policy": "always"}}, set()),
+    ("legacy auto", {**_OP, "approval": {"policy": "auto", "patterns": ["x y"]}},
+     set(MACHINES)),
+    ("by_type with a list and a writer", {**_OP, "access": {"commands": {
         "mode": "list", "allow": ["systemctl status"]}},
-        "approval": {"policy": "listed", "patterns": ["systemctl restart"]}}, set()),
-    ("opencode list + listed", {**_OP, "access": {"commands": {
-        "mode": "list", "allow": ["systemctl status"]}},
-        "approval": {"policy": "listed", "patterns": ["systemctl restart"]}}, set()),
-    ("observer list + listed", {"run_as": "deploy", "access": {"commands": {
-        "mode": "list", "allow": ["systemctl status"]}},
-        "approval": {"policy": "listed", "patterns": ["systemctl restart"]}},
-     set()),                                    # listed refused until approvals ship
-    ("listed without patterns", {**_OP, "approval": {"policy": "listed"}}, set(MACHINES)),
-    ("operator listed + always", {**_OP, "approval": {"policy": "always", "patterns": [
-        "systemctl restart"]}}, set(MACHINES)),
+        "approval": {"mode": "by_type", "types": ["restarting"]}}, set(MACHINES)),
     ("protected write glob", {**_OP, "access": {"files": {"write": [".git"]}}}, set()),
     ("protected write + always", {**_OP, "access": {"files": {"write": ["**/AGENTS.md"]}},
-                                  "approval": {"policy": "always"}}, set()),
+                                  "approval": {"mode": "always"}}, set()),
     ("eval in a writer's list", {**_OP, "access": {"commands": {
         "mode": "list", "allow": ["eval"]}}}, set(MACHINES)),
     ("privileged + always", {**_OP, "access": {"commands": {"privileged": ["journalctl"]}},
-                             "approval": {"policy": "always"}}, {"root", "root-nobw",
-                                                                 "root-user"}),
+                             "approval": {"mode": "always"}}, {"root", "root-nobw"}),
 ]
 
 
@@ -897,6 +737,36 @@ _PATHS = ["/srv/app", "/srv/app/log", "/srv/app/a*.log", "/srv/app/a[1]", "/srv/
 _IDS = ["x", ".", "..", "a.", ".a", "a..b", "-"]
 
 
+_TYPE_WORDS = ["deploying", "Deploying", " deploying ", "x" * 100, "x" * 101, "", "  ",
+               "tab\there", "\u00e9t\u00e9", "\u00c9T\u00c9", "\u0130", "i\u0307", "a\u200bb",
+               "creating files", "CREATING FILES"]
+
+
+def _random_approval(rnd: Any, entry: Any) -> dict[str, Any]:
+    """The new shape, the legacy shapes (auto, listed, always) and mixes of both."""
+    r = rnd.random()
+    if r < 0.15:  # legacy
+        return {"policy": rnd.choice(["auto", "listed", "always", "sometimes"]),
+                "patterns": [entry() for _ in range(rnd.randint(0, 2))]
+                if rnd.random() < 0.7 else rnd.choice([None, "x", [1]])}
+    if r < 0.22:  # mixed or odd keys
+        return {rnd.choice(["policy", "mode", "patterns", "types", "x"]):
+                rnd.choice(["auto", "by_type", ["a"], None, 3])
+                for _ in range(rnd.randint(1, 3))}
+    mode = rnd.choice(["auto", "by_type", "by_type", "always", "other", None])
+    out: dict[str, Any] = {}
+    if mode is not None:
+        out["mode"] = mode
+    t = rnd.random()
+    if t < 0.1:
+        out["types"] = None
+    elif t < 0.15:
+        out["types"] = rnd.choice(["deploying", 3, [1], {"a": 1}])
+    elif t < 0.8:
+        out["types"] = [rnd.choice(_TYPE_WORDS) for _ in range(rnd.choice([0, 1, 1, 2, 3, 21]))]
+    return out
+
+
 def _random_definition(rnd: Any) -> dict[str, Any]:
     def entry() -> str:
         w = [rnd.choice(_WORDS) for _ in range(rnd.randint(1, 3))]
@@ -924,8 +794,7 @@ def _random_definition(rnd: Any) -> dict[str, Any]:
         "id": rnd.choice(_IDS) if rnd.random() < 0.1 else "x", "model": rnd.choice(_MODELS),
         "workdir": rnd.choice(["/srv/app", "/srv/app/a b", "/srv/app/x,y", "/srv/app/sub"]),
         "access": access,
-        "approval": {"policy": rnd.choice(["auto", "listed", "always"]),
-                     "patterns": [entry() for _ in range(rnd.randint(0, 2))]},
+        "approval": _random_approval(rnd, entry),
     }
     if rnd.random() < 0.3:
         d["observe"] = {"sources": [rnd.choice(_PATHS)], "logs": [rnd.choice(_PATHS)]}
@@ -1018,7 +887,7 @@ def test_write_globs_naming_protected_files_refused(glob: str) -> None:
     for approval in ("auto", "always"):  # approval "always" does not excuse it
         with pytest.raises(DefinitionError) as exc:
             validate_definition(_def(kind="operator", access={"files": {"write": [glob]}},
-                                     approval={"policy": approval}), LOCAL)
+                                     approval={"mode": approval}), LOCAL)
         assert str(exc.value) == why
 
 
@@ -1032,40 +901,109 @@ def test_protected_write_rule_matches_the_launcher() -> None:
                                 reason="sessionweave-runner is not installed")
     assert perms.PROTECTED_WRITE_NAMES == PROTECTED_WRITE_NAMES
     assert perms.PROTECTED_WRITE_PROBLEM == PROTECTED_WRITE_PROBLEM
-    assert perms.LISTED_WITH_WRITES == LISTED_WITH_WRITES
     for glob in [*_PROTECTED_REFUSED, *_PROTECTED_ACCEPTED]:
         assert perms.protected_write_problem([glob]) == protected_write_problem([glob])
 
 
-def test_listed_approvals_refused_for_every_agent() -> None:
-    """Runner 51b8132 (v2 review I2, plan B): approval "listed" with patterns is
-    refused for every agent until approvals ship (a command list is guidance, so it
-    can't keep a listed operation from running); without patterns it asks nothing."""
-    assert LISTED_NOT_YET == ("listed approvals aren't available yet: use approval 'auto' "
-                              "or 'always'")
-    assert "\u2014" in LISTED_WITH_WRITES  # kept, unreachable until approvals ship
-    listed = {"policy": "listed", "patterns": ["systemctl restart"]}
-    for kind, machine, extra in (("operator", LOCAL, {}), ("observer", LOCAL, {}),
-                                 ("operator", ROOT, {}),
-                                 ("observer", ROOT, {"run_as": "deploy"})):
-        for cmds in (None, {"mode": "shell"}, {"mode": "none"}, {"mode": "list"},
-                     {"mode": "list", "allow": ["java", "sqlite3"]},
-                     {"mode": "list", "allow": ["systemctl status"]}):
-            for runtime in ("claude", "opencode", "cline"):
-                raw = _def(kind=kind, runtime=runtime, approval=listed, **extra,
-                           **({"access": {"commands": cmds}} if cmds else {}))
+LEGACY_TEXT = ("approval.policy is the old approval setting: save the definition again "
+               "with approval.mode (auto, by_type or always)")
+
+
+def test_legacy_listed_and_always_refused_legacy_auto_is_auto() -> None:
+    """Ruling 7 (revised): never mapped, so a legacy definition cannot widen."""
+    assert LEGACY_APPROVAL_PROBLEM == LEGACY_TEXT
+    for machine in (LOCAL, ROOT):
+        for policy in ("listed", "always"):
+            for patterns in (None, [], ["systemctl restart"]):
+                raw = _def(approval={"policy": policy, "patterns": patterns})
                 with pytest.raises(DefinitionError) as exc:
                     validate_definition(raw, machine)
-                assert str(exc.value) == LISTED_NOT_YET, (kind, cmds, runtime)
-    # auto/always with patterns, or listed without patterns: fine
-    validate_definition(_def(kind="operator", approval={**listed, "policy": "always"}), LOCAL)
-    validate_definition(_def(kind="operator", approval={**listed, "policy": "auto"}), LOCAL)
-    validate_definition(_def(kind="operator", approval={"policy": "listed", "patterns": []}),
-                        LOCAL)
-    validate_definition(_def(approval={"policy": "listed"}), LOCAL)  # an observer
-    # the bad-pattern checks come first (as in the launcher's _entries)
-    with pytest.raises(DefinitionError, match="start with a command"):
-        validate_definition(_def(approval={"policy": "listed", "patterns": ["-f"]}), LOCAL)
+                assert str(exc.value) == LEGACY_TEXT
+    d = validate_definition(
+        _def(approval={"policy": "auto", "patterns": ["systemctl restart"]}), LOCAL)
+    assert d["approval"] == {"mode": "auto", "types": []}
+    assert validate_definition(_def(approval={}), LOCAL)["approval"] == {
+        "mode": "auto", "types": []}
+    assert validate_definition(_def(approval={"policy": "auto"}), LOCAL)["approval"] == {
+        "mode": "auto", "types": []}
+    # patterns of a legacy auto are only shape-checked (the launcher's looser check)
+    validate_definition(_def(approval={"policy": "auto", "patterns": ["-f", "a;b"]}), LOCAL)
+    with pytest.raises(DefinitionError, match=r"approval\.patterns must be a list of at most"):
+        validate_definition(_def(approval={"policy": "auto", "patterns": "x"}), LOCAL)
+
+
+_APPROVAL_ERRORS: list[tuple[Any, str]] = [
+    ("x", "approval must be an object"),
+    ({"mode": "auto", "zzz": 1}, "approval: unknown keys ['zzz']"),
+    ({"mode": "auto", "policy": "auto"},
+     "approval: use mode and types, or the old policy and patterns, not both"),
+    ({"types": [], "patterns": []},
+     "approval: use mode and types, or the old policy and patterns, not both"),
+    ({"policy": "sometimes"},
+     "approval.policy must be one of ['auto', 'listed', 'always']"),
+    ({"policy": "auto", "patterns": [1]}, "approval.patterns must be a list of at most 100 "
+                                           "strings"),
+    ({"mode": "listed"}, "approval.mode must be one of ['auto', 'by_type', 'always']"),
+    ({"mode": "by_type", "types": "x"},
+     "approval.types must be a list of at most 20 strings"),
+    ({"mode": "by_type", "types": ["a"] * 21},
+     "approval.types must be a list of at most 20 strings"),
+    ({"mode": "auto", "types": ["a"]}, "approval.types applies only to mode 'by_type'"),
+    ({"mode": "always", "types": ["a"]}, "approval.types applies only to mode 'by_type'"),
+    ({"types": ["a"]}, "approval.types applies only to mode 'by_type'"),
+    ({"mode": "by_type"}, "approval.types needs at least one type for mode 'by_type'"),
+    ({"mode": "by_type", "types": []},
+     "approval.types needs at least one type for mode 'by_type'"),
+    ({"mode": "by_type", "types": [" "]},
+     "approval.types entries must be 1-100 printable chars"),
+    ({"mode": "by_type", "types": ["x" * 101]},
+     "approval.types entries must be 1-100 printable chars"),
+    ({"mode": "by_type", "types": ["a\tb"]},
+     "approval.types entries must be 1-100 printable chars"),
+    ({"mode": "by_type", "types": ["Files", " files "]},
+     "approval.types must not repeat a type (case does not matter)"),
+]
+
+
+@pytest.mark.parametrize("approval,text", _APPROVAL_ERRORS)
+def test_approval_errors(approval: Any, text: str) -> None:
+    with pytest.raises(DefinitionError) as exc:
+        validate_definition(_def(approval=approval), LOCAL)
+    assert str(exc.value) == text
+    assert exc.value.code is ErrorCode.INVALID_REQUEST
+    rdefs = pytest.importorskip("sessionweave_runner.definitions")
+    with pytest.raises(rdefs.DefinitionError) as rexc:
+        rdefs._approval(approval)
+    assert str(rexc.value) == text
+
+
+def test_approval_shapes() -> None:
+    def norm(a: Any) -> dict[str, Any]:
+        return normalise_approval(a)
+
+    assert norm(None) == {"mode": "auto", "types": []}
+    assert norm({"mode": "auto"}) == {"mode": "auto", "types": []}
+    assert norm({"mode": "auto", "types": None}) == {"mode": "auto", "types": []}
+    assert norm({"mode": "always", "types": []}) == {"mode": "always", "types": []}
+    assert norm({"mode": "by_type", "types": [" Deploying ", "restart", "\u00e9t\u00e9"]}) == {
+        "mode": "by_type", "types": ["Deploying", "restart", "\u00e9t\u00e9"]}
+    assert norm({"mode": "by_type", "types": ["x" * 100]})["types"] == ["x" * 100]
+    assert norm({"mode": "by_type", "types": [str(i) for i in range(20)]})["mode"] == "by_type"
+    # a stored definition with the new shape is valid input
+    d = validate_definition(_def(approval={"mode": "by_type", "types": ["a b"]}), LOCAL)
+    assert validate_definition(d, LOCAL) == d
+    rdefs = pytest.importorskip("sessionweave_runner.definitions")
+    for a in (None, {}, {"mode": "by_type", "types": ["\u0130", "i\u0307"]},
+              {"mode": "by_type", "types": ["\u00c9T\u00c9", "\u00e9t\u00e9"]},
+              {"mode": "by_type", "types": ["a\u200bb"]}, {"policy": "auto"}):
+        def _try(f: Any, a: Any = a) -> Any:
+            try:
+                return f(a)
+            except DefinitionError as exc:
+                return str(exc)
+            except rdefs.DefinitionError as exc:
+                return str(exc)
+        assert _try(normalise_approval) == _try(rdefs._approval), a
 
 
 @pytest.mark.parametrize("word", [
@@ -1106,9 +1044,9 @@ def test_read_only_without_a_sandbox_refused(access: dict[str, Any] | None,
     else:
         validate_definition(raw, NO_BWRAP_ROOT)
     validate_definition(raw, ROOT)  # with bubblewrap: fine
-    # an operator with approval "always" is read-only but has no commands
+    # approval "always" changes no permission: an operator keeps its commands and writes
     validate_definition(_def(kind="operator", workdir="/var",
-                             approval={"policy": "always"}), NO_BWRAP_ROOT)
+                             approval={"mode": "always"}), NO_BWRAP_ROOT)
 
 
 def test_read_only_sandbox_problem_truth_table() -> None:
@@ -1135,15 +1073,16 @@ _ACCESS_WARNING_CASES: list[tuple[dict[str, Any], dict[str, list[str]]]] = [
     ({"kind": "operator", "access": {"commands": {"mode": "none"}}}, _NO_WARNINGS),
     ({"kind": "operator", "access": {"commands": {"mode": "list"}}},  # empty list: none
      _NO_WARNINGS),
-    ({"kind": "operator", "approval": {"policy": "always"},
-      "access": {"commands": {"mode": "list", "allow": ["ls"]}}}, _NO_WARNINGS),
+    ({"kind": "operator", "approval": {"mode": "always"},            # no permission change
+      "access": {"commands": {"mode": "list", "allow": ["ls"]}}},
+     {"local": _G, "root": _G + _U, "root-nobw": _G + _U, "root-user": _G + _U}),
     ({"kind": "observer", "run_as": "deploy",                      # cannot write
       "access": {"commands": {"mode": "list", "allow": ["ls"]}}}, {"root": _N}),
     ({"kind": "observer"}, {"local": _N, "root-user": _N}),          # shell
     ({"kind": "observer", "access": {"commands": {"mode": "none"}}},
      {"local": [], "root-user": []}),
-    ({"kind": "operator", "approval": {"policy": "always"}},         # always: no commands
-     _NO_WARNINGS),
+    ({"kind": "operator", "approval": {"mode": "by_type", "types": ["x"]}},  # shell
+     {"local": [], "root": _U, "root-nobw": _U, "root-user": _U}),
     ({"kind": "operator", "run_as": "deploy"},                       # names run_as
      {m: [UNSANDBOXED_WRITER_WARNING.format(user="deploy")] for m in ("root", "root-nobw")}),
 ]
@@ -1194,8 +1133,10 @@ def test_observer_as_root_needs_commands_none(access: dict[str, Any], refused: b
         assert str(exc.value) == OBSERVER_AS_ROOT_NEEDS_NO_COMMANDS
     else:
         validate_definition(raw, ROOT)
-    # approval "always" leaves no commands
-    validate_definition({**raw, "approval": {"policy": "always"}}, ROOT)
+    # approval "always" leaves the commands alone: still refused
+    if refused:
+        with pytest.raises(DefinitionError):
+            validate_definition({**raw, "approval": {"mode": "always"}}, ROOT)
 
 
 def test_empty_list_is_no_commands() -> None:

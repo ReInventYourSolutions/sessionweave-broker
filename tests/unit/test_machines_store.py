@@ -383,3 +383,30 @@ async def test_revision_marks_capped_per_machine(
     assert (await ms.put_definition("acc_1", KEY, {"id": "d4"}, "sent", 10)).revision == 3
     assert (await ms.put_definition("acc_1", KEY, {"id": "d0"}, "sent", 10)).revision == 1
     assert machines_mod.MAX_REVISION_MARKS == 3
+
+
+async def test_stored_legacy_approvals_read_as_the_new_shape_or_rejected(
+    store: PersistenceStore,
+) -> None:
+    """A definition stored before approvals {mode, types}: legacy auto reads as auto;
+    legacy listed/always is never served as auto: it reads as rejected with the
+    problem (and keeps its legacy shape), until it is saved again."""
+    ms = await _with_machine(store)
+    cases = {"a": {"policy": "auto", "patterns": ["x y"]}, "l": {"policy": "listed",
+             "patterns": ["x y"]}, "w": {"policy": "always", "patterns": []},
+             "n": {"mode": "by_type", "types": ["t"]}}
+    for def_id, appr in cases.items():
+        await ms.put_definition("acc_1", KEY, {"id": def_id, "approval": appr}, "sent", 1)
+    await ms.set_status("acc_1", KEY, "l", 1, "applied", [], [], 2)
+    rows = {r.def_id: r for r in await ms.list_definitions("acc_1", KEY)}
+    assert rows["a"].definition["approval"] == {"mode": "auto", "types": []}
+    assert rows["a"].state == "sent"
+    assert rows["n"].definition["approval"] == {"mode": "by_type", "types": ["t"]}
+    for k in ("l", "w"):
+        assert rows[k].state == "rejected"
+        assert rows[k].problems == [
+            "approval.policy is the old approval setting: save the definition again with "
+            "approval.mode (auto, by_type or always)"]
+        assert rows[k].definition["approval"] == cases[k]  # never turned into auto
+    got = await ms.get_definition("acc_1", KEY, "l")
+    assert got.state == "rejected"

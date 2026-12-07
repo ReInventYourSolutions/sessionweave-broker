@@ -24,7 +24,8 @@ def test_template_validates_without_problems(mode: str, ceiling: str, runtime: s
     assert out["id"] == "coordinator" and out["domain"] == "sessionweave"
     assert out["role"] == "coordinator"
     assert out["access"]["files"]["write"] == [] and out["access"]["network"] == "none"
-    assert out["access"]["commands"]["mode"] == "none" and out["approval"]["policy"] == "auto"
+    assert out["access"]["commands"]["mode"] == "none"
+    assert out["approval"] == {"mode": "auto", "types": []}
     assert out["max_instances"] == 4 and "coordinator" in out["instructions"].lower()
     assert "timed_out" in out["instructions"]
 
