@@ -3104,7 +3104,8 @@ always override does not stop root commands of an auto definition. Same as
 REST PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode. Errors:
 launch_not_found (unknown or not running), approval_forbidden. An opted-in
 composition coordinator may set always, or definition when the agent's
-definition is not auto; never auto, never for itself.
+definition is not auto and only over an override it set itself (the
+operator's override stays); never auto, never for itself.
 
 #### `approval_request`
 
@@ -3137,7 +3138,7 @@ Credential: `participant_token`: the requesting agent's participant token, or a 
 | `session_id` | string | yes | The session to act on: the id from the invite link, or the session_id returned by session_create. |
 | `request_id` | string | yes | The request_id (agr_ followed by 16 hex characters) from approval_request or approval_list. |
 | `wait_s` | number | no | How long to wait for the outcome, 0..30 seconds (default 30); longer values are cut to 30. |
-| `participant_token` | string | no | Your participant_token (the launched agent's own credential). May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
+| `participant_token` | string | no | Your participant_token (the launched agent's own credential: your own requests). A decider's credential also works and reads any request of the session: the session's creator_token, a supervisor token, the owning account's token, the relay admin token, or a composition coordinator's participant_token when the composition sets coordinator_approvals. May be omitted when it arrives as the MCP Authorization: Bearer header. Keep it secret. |
 
 Read your approval request, waiting while it is pending.
 
@@ -3344,7 +3345,10 @@ default 20 s), then launches and waits as long for the launcher's first answer. 
 machine does not confirm in time the answer is 409 `member_still_stopping` (retry; only the
 stop is recorded). If the new launch is refused — by the broker or by the launcher
 (`no_free_slot`, offline, a start failure) — that error is the answer and the `changes`
-entry carries the new launch id and the `error`; the stop is not undone.
+entry carries the new launch id and the `error`; the stop is not undone. A restart, or a
+replace with the **same profile**, keeps the member's approval mode override and who set it
+(§19.1): an operator's `always` survives it. A replace with another profile starts at
+`definition`.
 
 **The coordinator can never change how the session completes.** The end condition (mode,
 time limit, grace) is the operator's: an `end` in the coordinator's `composition_update`
@@ -3436,8 +3440,9 @@ A decider can override the mode of a running agent: `definition` (follow the def
 `approval_mode`, CLI `session-approval-mode`). The types never change. Switching to `auto`
 approves the agent's pending requests (`decided_by.role` is `mode`).
 
-- The agent's mode comes from the stored definition's **latest saved revision**: a save not
-  yet applied on the launcher already changes the broker's answer.
+- The agent's mode is read **at launch** from the stored definition's **latest saved
+  revision** (even one not yet applied on the launcher). A later save does not change agents
+  already running: they keep the mode read at their launch (use an override).
 - A legacy definition with `approval.policy` `listed` or `always` is refused, or shown as
   rejected: save it again with `approval.mode`. Deploying `by_type` or `always` to a Runner
   without the `approvals` feature answers 409 `launcher_capability_missing`; queued ones
@@ -3471,7 +3476,10 @@ the **coordinator** (its participant token) is a decider too, with limits:
 - it approves or denies the requests of the other agents, never its own (the operator decides
   those);
 - it may set an agent's mode to `always`, or to `definition` only when that agent's definition
-  mode is not `auto`; never `auto`, and never its own mode;
+  mode is not `auto` **and** the current override was set by the coordinator itself (or there
+  is none); never `auto`, and never its own mode. It never gives an agent more autonomy than
+  the operator delegated: an override set by the operator, a supervisor or the admin stays
+  until one of them lifts it (`approval_forbidden`), also across a member restart (§18.5);
 - it reads the other agents' requests (`approval_list`, `approval_wait`);
 - its decisions carry `decided_by.role` `coordinator`, and the account events `by_role`
   `coordinator`;

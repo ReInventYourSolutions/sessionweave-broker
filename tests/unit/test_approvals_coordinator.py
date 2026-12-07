@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from sessionweave import composition_actions as actions
 from sessionweave.access import Principal, resolve_principal
 from sessionweave.approvals_api import approval_actor_for_token
 from sessionweave.compositions import validate_composition
@@ -45,7 +46,7 @@ class _Team:
 
 
 async def _team(deps: ToolDeps, *, enabled: bool | None) -> _Team:
-    conn = register(deps, 1, prof("coord", coordinator=True), prof("obs"))
+    conn = register(deps, 1, prof("coord", coordinator=True), prof("obs"), prof("other"))
     d = definition(key(1))
     if enabled is not None:
         d["coordinator_approvals"] = enabled
@@ -240,3 +241,117 @@ async def test_account_events_carry_the_coordinator_role(tmp_path: Path) -> None
         by = {kind: data.get("by_role") for kind, data in seen}
         assert by["approval.decided"] == "coordinator"
         assert by["approval.mode"] == "coordinator"
+
+
+# --- never more autonomy than the operator delegated (Ruling 18) --------------------
+
+
+async def _operator_actor(t: _Team) -> Any:
+    _s, actor = await approval_actor_for_token(t.deps, t.sess.session_id,
+                                               t.out["creator_token"])
+    return actor
+
+
+async def test_coordinator_cannot_lift_the_operators_override(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        lid = t.member_lch.launch_id
+        coord, operator = await _coord_actor(t), await _operator_actor(t)
+        await deps.approvals.set_mode(t.sess, operator, lid, "always")
+        assert t.member_lch.approval_mode_by == {"role": "operator", "account_id": None}
+        with pytest.raises(ToolError) as exc:
+            await deps.approvals.set_mode(t.sess, coord, lid, "definition")
+        _forbidden(exc)
+        assert "set itself" in exc.value.message
+        # Repeating the operator's ``always`` does not make it the coordinator's.
+        await deps.approvals.set_mode(t.sess, coord, lid, "always")
+        assert t.member_lch.approval_mode_by == {"role": "operator", "account_id": None}
+        with pytest.raises(ToolError) as exc:
+            await deps.approvals.set_mode(t.sess, coord, lid, "definition")
+        _forbidden(exc)
+        assert t.member_lch.approval_mode == "always"
+        # A supervisor's (or admin's) override is protected the same way.
+        from sessionweave.approvals import ApprovalActor
+
+        await deps.approvals.set_mode(t.sess, ApprovalActor("supervisor"), lid, "always")
+        with pytest.raises(ToolError) as exc:
+            await deps.approvals.set_mode(t.sess, coord, lid, "definition")
+        _forbidden(exc)
+        # The operator lifts it; then the coordinator's own override is its to lift.
+        await deps.approvals.set_mode(t.sess, operator, lid, "definition")
+        assert t.member_lch.approval_mode_by is None
+        await deps.approvals.set_mode(t.sess, coord, lid, "always")
+        assert t.member_lch.approval_mode_by == {"role": "coordinator", "account_id": None}
+        entry = await deps.approvals.set_mode(t.sess, coord, lid, "definition")
+        assert entry["mode"] == "definition"
+
+
+async def test_coordinator_may_tighten_an_operators_auto(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        lid = t.member_lch.launch_id
+        coord, operator = await _coord_actor(t), await _operator_actor(t)
+        await deps.approvals.set_mode(t.sess, operator, lid, "auto")
+        await deps.approvals.set_mode(t.sess, coord, lid, "always")
+        # by_type (the definition) is still less autonomy than the operator's auto.
+        entry = await deps.approvals.set_mode(t.sess, coord, lid, "definition")
+        assert entry["mode"] == "definition"
+
+
+async def _restart(t: _Team, monkeypatch: pytest.MonkeyPatch, *,
+                   profile_id: str | None = None) -> Launch:
+    async def stopped(lch: Launch, timeout: float) -> bool:
+        return True
+
+    monkeypatch.setattr(t.deps.launches, "wait_stopped", stopped)
+    t.deps.compositions.relaunch_wait_s = 0.05
+    cid = t.out["composition_id"]
+    if profile_id is None:
+        out = await actions.member_restart(t.deps.compositions, cid,
+                                           t.member_lch.launch_id, t.coord_token, ORIGIN)
+    else:
+        out = await actions.member_replace(t.deps.compositions, cid,
+                                           t.member_lch.launch_id, t.coord_token, ORIGIN,
+                                           launcher_key=key(1), profile_id=profile_id)
+    new = t.deps.launches.get(out["launch"]["launch_id"])
+    assert new is not None and new.launch_id != t.member_lch.launch_id
+    return new
+
+
+async def test_operator_override_survives_a_coordinator_restart(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        await deps.approvals.set_mode(t.sess, await _operator_actor(t),
+                                      t.member_lch.launch_id, "always")
+        new = await _restart(t, monkeypatch)
+        assert new.profile_id == "obs"
+        assert new.approval_mode == "always"
+        assert new.approval_mode_by == {"role": "operator", "account_id": None}
+        new.status = "joined"  # the restarted agent joined
+        with pytest.raises(ToolError) as exc:
+            await deps.approvals.set_mode(t.sess, await _coord_actor(t), new.launch_id,
+                                          "definition")
+        _forbidden(exc)
+
+
+async def test_replace_with_the_same_profile_keeps_the_override(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        await deps.approvals.set_mode(t.sess, await _operator_actor(t),
+                                      t.member_lch.launch_id, "always")
+        new = await _restart(t, monkeypatch, profile_id="obs")
+        assert (new.approval_mode, new.approval_mode_by) == (
+            "always", {"role": "operator", "account_id": None})
+
+
+async def test_replace_with_another_profile_starts_at_definition(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        await deps.approvals.set_mode(t.sess, await _operator_actor(t),
+                                      t.member_lch.launch_id, "always")
+        new = await _restart(t, monkeypatch, profile_id="other")
+        assert new.profile_id == "other"
+        assert (new.approval_mode, new.approval_mode_by) == ("definition", None)

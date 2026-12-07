@@ -230,10 +230,15 @@ async def _relaunch(mgr: CompositionManager, c: Composition, actor: Actor, lch: 
                         "the member was stopped but its machine has not confirmed it yet;"
                         " nothing was relaunched: retry in a few seconds")
     sess = _session(mgr, c)
+    # The same profile keeps its approval mode override and who set it (an
+    # operator's ``always`` survives a restart); another profile starts at
+    # ``definition``.
+    carry = (lch.approval_mode, lch.approval_mode_by) \
+        if profile_id == lch.profile_id and lch.approval_mode != "definition" else None
     try:
         out = await launches.launch(
             sess, Principal("creator"), body, broker_url=mgr.broker_url,
-            owner_name=await _owner_name(mgr._deps, sess))
+            owner_name=await _owner_name(mgr._deps, sess), approval_override=carry)
     except ToolError as exc:
         await _member_changed(mgr, c, actor, action, lch, None, profile_id, None,
                               error=exc.code.value)

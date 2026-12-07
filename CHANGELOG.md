@@ -35,6 +35,16 @@ See the guide's new §19.
   `false`) makes its coordinator a decider of the other agents' requests (`decided_by.role`
   and `by_role` `coordinator`): it may set `always`, or `definition` over a non-`auto`
   definition, never `auto`, and never decides its own requests. Its brief says so.
+  It never gives an agent more autonomy than the operator delegated: `definition` only over
+  an override the coordinator set itself (each launch records who set its override); an
+  operator's, supervisor's or admin's override stays (`approval_forbidden`).
+- **Member restart/replace keeps the approval override**: restarting a composition member,
+  or replacing it with the same profile, carries over its mode override and who set it;
+  another profile starts at `definition`.
+- **Redaction**: `password`/`token`/`secret`/`key` values are also redacted after `:` and
+  in JSON (`"token": "..."`); a request type that matches one of the definition's listed
+  types is kept as is (a long label is no longer `[REDACTED]`), and `type_listed` is decided
+  before redaction.
 - Skill 0.28.0: "Approvals" (asking before acting, waiting, deciding). SDK range widened to
   `sessionweave-sdk>=0.13.0,<0.17`. Guide written against broker 0.39.0 and SDK 0.16.0.
 

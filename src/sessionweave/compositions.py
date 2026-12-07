@@ -668,7 +668,8 @@ def composition_brief(c: Composition, members: list[dict[str, Any]]) -> str:
             "\n\nApprovals: the operator lets you decide your team members' approval"
             f' requests with approval_list(session_id="{c.session_id}") and'
             " approval_decide, and set a member's mode to always or definition with"
-            " approval_mode (never auto, and never for your own requests)."
+            " approval_mode (never auto, never for your own requests, and definition only"
+            " over a mode you set yourself: the operator's override stays)."
         )
     budget = BRIEF_MAX_BYTES - len(head.encode()) - len(tail.encode()) - len(
         team_head.encode()) - 2

@@ -410,11 +410,28 @@ async def test_description_and_reason_redacted() -> None:
     ("db_password=\"p w\" x", "db_password=[REDACTED] x"),
     ("Authorization: Bearer abc def\nnext", "Authorization: [REDACTED]\nnext"),
     ("x " + "a" * 32 + " y", "x [REDACTED] y"),
+    ("password: hunter2 next", "password: [REDACTED] next"),
+    ('{"token": "abc def", "n": 1}', '{"token": [REDACTED], "n": 1}'),
+    ("{'api_key': 'x'}", "{'api_key': [REDACTED]}"),
+    ("secret: 's p'", "secret: [REDACTED]"),
+    ("key: v1 then", "key: [REDACTED] then"),
+    ('{"token":123}', '{"token":[REDACTED]}'),
+    ("Key = x", "Key = [REDACTED]"),
     ("short a" * 3, "short a" * 3),
     ("keyboard layout", "keyboard layout"),
 ])
 def test_redact_secrets(text: str, expected: str) -> None:
     assert redact_secrets(text) == expected
+
+
+async def test_listed_type_is_never_redacted() -> None:
+    label = "changes_to_local_configuration_files"
+    w = await _world(mode="by_type", types=(label, "network"))
+    req = await _ask(w, type=f"  {label.upper()} ")
+    assert req["type"] == label.upper() and req["type_listed"] is True
+    # Not listed: the same long label is redacted (it looks like a token).
+    other = await _ask(w, type=label + "_x")
+    assert other["type"] == "[REDACTED]" and other["type_listed"] is False
 
 
 async def test_account_events_carry_no_description() -> None:

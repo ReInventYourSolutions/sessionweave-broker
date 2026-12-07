@@ -2096,7 +2096,8 @@ paths:
       tags: [approvals]
       summary: List approval requests and agent modes (decider)
       description: |
-        A decider: creator token, supervisor token, owner account token or admin token. `state=pending` (default) or `all`
+        A decider: creator token, supervisor token, owner account token or admin token; or a composition's coordinator (its
+        participant token) when the composition sets `coordinator_approvals`. `state=pending` (default) or `all`
         (every request still kept: final ones for an hour, at most 500 per session). Oldest first. `agents` are the session's
         running launches with their modes.
       security: [{ bearerAuth: [] }]
@@ -2114,7 +2115,9 @@ paths:
       tags: [approvals]
       summary: Read an approval request (long-poll)
       description: |
-        The requesting agent (its own requests only) or a decider. While `pending`, waits up to `wait` seconds (0..30,
+        The requesting agent (its own requests only) or a decider (creator, supervisor, owner account or admin token; or a
+        composition's coordinator, its participant token, when the composition sets `coordinator_approvals`: any of the
+        session's requests). While `pending`, waits up to `wait` seconds (0..30,
         default 0) for the outcome. Only `approved` means the agent may go ahead; `denied`, `expired`, `cancelled` or any
         error (including `approval_not_found` after a broker restart) means it must not.
       security: [{ bearerAuth: [] }]
@@ -2133,7 +2136,9 @@ paths:
       tags: [approvals]
       summary: Approve a pending request (decider)
       description: |
-        Creator token, supervisor token, owner account token or admin token. Exactly one of two racing decisions wins; the
+        Creator token, supervisor token, owner account token or admin token; or a composition's coordinator (its participant
+        token) when the composition sets `coordinator_approvals`, for the other agents' requests (never its own). Exactly
+        one of two racing decisions wins; the
         other gets 409 `approval_decided`. The agent gets the session event `approval.decided`; the owner account gets the
         account event `approval.decided` (no description).
       security: [{ bearerAuth: [] }]
@@ -2160,7 +2165,7 @@ paths:
     post:
       tags: [approvals]
       summary: Deny a pending request (decider)
-      description: As approve, with the outcome `denied`.
+      description: As approve (the same deciders, the opted-in coordinator included), with the outcome `denied`.
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: sid, in: path, required: true, schema: { type: string } }
@@ -2189,7 +2194,11 @@ paths:
         `definition` (follow the stored definition), `auto` (approve every request at once; the pending ones are approved with
         `decided_by.role` `mode`) or `always` (every operation needs a decision). The types never change. Cooperative: an
         `always` override does not stop root commands of an `auto` definition. An unknown or not running launch is 404
-        `launch_not_found`. The owner account gets the account event `approval.mode`.
+        `launch_not_found`. The owner account gets the account event `approval.mode`. Deciders: creator, supervisor, owner
+        account or admin token; or a composition's coordinator (its participant token) when the composition sets
+        `coordinator_approvals`: it may set `always`, or `definition` when the agent's definition is not `auto` and only
+        over an override it set itself (an operator's, supervisor's or admin's override stays: `approval_forbidden`);
+        never `auto`, never its own mode.
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: sid, in: path, required: true, schema: { type: string } }

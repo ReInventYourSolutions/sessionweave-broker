@@ -415,6 +415,14 @@ ApprovalAgentTokenArg = Annotated[str | None, Field(
     description="Your participant_token (the launched agent's own credential). May be "
                 "omitted when it arrives as the MCP Authorization: Bearer header. Keep it "
                 "secret.")]
+ApprovalWaitTokenArg = Annotated[str | None, Field(
+    description="Your participant_token (the launched agent's own credential: your own "
+                "requests). A decider's credential also works and reads any request of "
+                "the session: the session's creator_token, a supervisor token, the owning "
+                "account's token, the relay admin token, or a composition coordinator's "
+                "participant_token when the composition sets coordinator_approvals. May be "
+                "omitted when it arrives as the MCP Authorization: Bearer header. Keep it "
+                "secret.")]
 ApproverTokenArg = Annotated[str | None, Field(
     description="The decider's credential: the session's creator_token, a supervisor token, "
                 "the owning account's token or the relay admin token; or a composition "
@@ -2473,7 +2481,7 @@ def _build_fastmcp(
             "How long to wait for the outcome, 0..30 seconds (default 30); longer values "
             "are cut to 30."
         )] = 30.0,
-        participant_token: ApprovalAgentTokenArg = None,
+        participant_token: ApprovalWaitTokenArg = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Read your approval request, waiting while it is pending.
@@ -2557,7 +2565,8 @@ def _build_fastmcp(
     REST PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode. Errors:
     launch_not_found (unknown or not running), approval_forbidden. An opted-in
     composition coordinator may set always, or definition when the agent's
-    definition is not auto; never auto, never for itself.
+    definition is not auto and only over an override it set itself (the
+    operator's override stays); never auto, never for itself.
     """
         sess, actor = await approval_actor_for_token(
             deps, session_id, token or _bearer_of(ctx), source_ip=_client_ip(ctx))

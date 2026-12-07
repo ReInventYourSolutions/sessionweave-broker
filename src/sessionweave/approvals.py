@@ -23,8 +23,9 @@ supervisor token, the owning account's token, the admin token; and the
 composition's coordinator (its participant token) when the composition sets
 ``coordinator_approvals``: it may approve or deny the other agents' requests
 and set their mode to ``always`` or ``definition`` (the latter only over a
-definition that is not ``auto``), never ``auto``, and never decides its own
-requests (the operator does). Any other participant is never a decider.
+definition that is not ``auto``, and only over an override it set itself:
+never more autonomy than the operator delegated), never ``auto``, and never
+decides its own requests (the operator does). Any other participant is never a decider.
 """
 from __future__ import annotations
 
@@ -74,9 +75,11 @@ CoordinatorOf = Callable[["Session"], "str | None"]
 # --- redaction ---------------------------------------------------------------------
 
 _AUTH_HEADER_RE = re.compile(r"(?im)\b((?:proxy-)?authorization\s*:\s*)[^\r\n]+")
+# ``name=value``, ``name: value`` and JSON ``"name": "value"`` (the name
+# possibly quoted, the value quoted or not).
 _KV_RE = re.compile(
-    r"(?i)(\b[A-Za-z0-9_.-]*(?:password|passwd|token|secret|key)\s*=\s*)"
-    r"(\"[^\"]*\"|'[^']*'|[^\s&;,]+)"
+    r"(?i)(\b[A-Za-z0-9_.-]*(?:password|passwd|token|secret|key)[\"']?\s*[:=]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s&;,}\]]+)"
 )
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,}")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -85,9 +88,10 @@ REDACTED = "[REDACTED]"
 
 def redact_secrets(text: str) -> str:
     """``text`` with likely secrets replaced by ``[REDACTED]``: ``Authorization:``
-    header values, ``password=`` / ``token=`` / ``secret=`` / ``key=`` values
-    (also as a suffix, e.g. ``api_key=``) and bearer-like tokens (32 or more
-    of ``[A-Za-z0-9_-]``)."""
+    header values, ``password`` / ``token`` / ``secret`` / ``key`` values after
+    ``=`` or ``:`` (also as a suffix, e.g. ``api_key=``; also the JSON form
+    ``"token": "..."``) and bearer-like tokens (32 or more of
+    ``[A-Za-z0-9_-]``)."""
     out = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + REDACTED, text)
     out = _KV_RE.sub(lambda m: m.group(1) + REDACTED, out)
     return _LONG_TOKEN_RE.sub(REDACTED, out)
@@ -124,14 +128,20 @@ def _clean_text(raw: Any, name: str, limit: int, *, required: bool) -> str | Non
     return redact_secrets(text)[:limit]
 
 
-def _clean_type(raw: Any) -> str:
+def _clean_type(raw: Any, listed: tuple[str, ...]) -> tuple[str, bool]:
+    """The type and whether it is one of the definition's ``listed`` types
+    (case-insensitive, trimmed), decided before redaction. A listed type is
+    kept as is (a long label like ``changes_to_local_configuration_files``
+    is no secret); any other is redacted."""
     if not isinstance(raw, str):
         raise _invalid(f"type must be 1-{TYPE_MAX_CHARS} printable characters")
     t = raw.strip()
     if not 0 < len(t) <= TYPE_MAX_CHARS or not t.isprintable():
         raise _invalid(f"type must be 1-{TYPE_MAX_CHARS} printable characters")
+    if t.lower() in {x.strip().lower() for x in listed}:
+        return t, True
     # The type reaches the deciders and the approval.pending account event.
-    return redact_secrets(t)[:TYPE_MAX_CHARS]
+    return redact_secrets(t)[:TYPE_MAX_CHARS], False
 
 
 # --- records -----------------------------------------------------------------------
@@ -296,7 +306,7 @@ class ApprovalManager:
         """A launched agent asks before an operation: the request object,
         ``approved`` at once when its effective mode is ``auto``."""
         lch = self._launched(sess, principal)
-        kind = _clean_type(type)
+        kind, listed = _clean_type(type, lch.approval_types)
         text = _clean_text(description, "description", DESCRIPTION_MAX_CHARS, required=True)
         if text is None or lch.participant_id is None:  # pragma: no cover - defensive
             raise ToolError(ErrorCode.APPROVAL_NOT_LAUNCHED_AGENT,
@@ -325,12 +335,11 @@ class ApprovalManager:
                 f" {RATE_WINDOW_MS // 1000} s: slow down",
             )
         asked.append(now)
-        listed = {t.lower() for t in lch.approval_types}
         req = ApprovalRequest(
             request_id="agr_" + secrets.token_hex(8),
             session_id=sess.session_id, launch_id=lch.launch_id,
             participant_id=lch.participant_id, profile_id=lch.profile_id,
-            machine=lch.machine, type=kind, type_listed=kind.lower() in listed,
+            machine=lch.machine, type=kind, type_listed=listed,
             description=text, created_at_ms=now, expires_at_ms=now + timeout_s * 1000,
             owner_account=sess.auth.owner_account_id,
         )
@@ -420,6 +429,19 @@ class ApprovalManager:
                                   and lch.approval_definition_mode == "auto"):
                 raise _forbidden("the coordinator may set always, or definition when the"
                                  " agent's definition is not auto; never auto")
+            # Never more autonomy than the operator delegated: an override the
+            # operator (supervisor, admin) set stays until one of them lifts it.
+            setter = (lch.approval_mode_by or {}).get("role")
+            if mode == "definition" and lch.approval_mode != "definition" \
+                    and setter != "coordinator":
+                raise _forbidden("the coordinator may set definition only over a mode it"
+                                 " set itself; the operator set this one")
+        if mode == "definition":
+            lch.approval_mode_by = None
+        elif not (actor.role == "coordinator" and lch.approval_mode == mode):
+            # The coordinator repeating the operator's mode keeps the operator
+            # as its setter (else it could lift it next).
+            lch.approval_mode_by = {"role": actor.role, "account_id": actor.account_id}
         lch.approval_mode = mode
         approved: list[ApprovalRequest] = []
         if effective_mode(lch) == "auto":

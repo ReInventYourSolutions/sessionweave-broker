@@ -124,6 +124,9 @@ class Launch:
     approval_definition_mode: str = "auto"
     approval_types: tuple[str, ...] = ()
     approval_mode: str = "definition"
+    # Who set the override (``{"role", "account_id"}``), None without one: an
+    # opted-in coordinator may lift (``definition``) only an override it set.
+    approval_mode_by: dict[str, Any] | None = None
 
     def public(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -244,12 +247,14 @@ class LaunchManager:
         broker_url: str | None,
         owner_name: str | None,
         coordinator_of: str | None = None,
+        approval_override: tuple[str, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """Reserve a slot, mint the credential and send the order (the caller
         has checked the coordinator right). ``coordinator_of``: the launch of a
         composition's coordinator (the order says so; joining makes the agent
         the session's coordinator). In a composed session only the owner's
-        machines are candidates."""
+        machines are candidates. ``approval_override``: the approval mode
+        override and its setter carried over from a restarted member."""
         task, sel = _parse_body(body)
         self._prune()
         sid = sess.session_id
@@ -292,6 +297,10 @@ class LaunchManager:
             as_coordinator=coordinator_of is not None, composition_id=coordinator_of,
             **self._launchers.owner_fields(lnc.owner_account_id, lnc.owner_name, sess),
         )
+        if approval_override is not None:
+            lch.approval_mode = approval_override[0]
+            lch.approval_mode_by = None if approval_override[1] is None \
+                else dict(approval_override[1])
         self._launches[launch_id] = lch
         lch.timer = asyncio.get_running_loop().call_later(
             self.join_timeout_s, self._on_timeout, launch_id
