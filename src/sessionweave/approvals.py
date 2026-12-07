@@ -75,10 +75,16 @@ CoordinatorOf = Callable[["Session"], "str | None"]
 # --- redaction ---------------------------------------------------------------------
 
 _AUTH_HEADER_RE = re.compile(r"(?im)\b((?:proxy-)?authorization\s*:\s*)[^\r\n]+")
-# ``name=value``, ``name: value`` and JSON ``"name": "value"`` (the name
-# possibly quoted, the value quoted or not).
+# ``name=value`` and ``name: value`` (the value quoted or not; unquoted, it
+# runs to whitespace, ``&``, ``;`` or ``,``).
 _KV_RE = re.compile(
-    r"(?i)(\b[A-Za-z0-9_.-]*(?:password|passwd|token|secret|key)[\"']?\s*[:=]\s*)"
+    r"(?i)(\b[A-Za-z0-9_.-]*(?:password|passwd|token|secret|key)\s*[:=]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s&;,]+)"
+)
+# JSON-like ``"name": value`` (a quoted name): an unquoted value also stops at
+# ``}`` and ``]``.
+_JSON_KV_RE = re.compile(
+    r"(?i)([\"'][A-Za-z0-9_.-]*(?:password|passwd|token|secret|key)[\"']\s*:\s*)"
     r"(\"[^\"]*\"|'[^']*'|[^\s&;,}\]]+)"
 )
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,}")
@@ -93,6 +99,7 @@ def redact_secrets(text: str) -> str:
     ``"token": "..."``) and bearer-like tokens (32 or more of
     ``[A-Za-z0-9_-]``)."""
     out = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + REDACTED, text)
+    out = _JSON_KV_RE.sub(lambda m: m.group(1) + REDACTED, out)
     out = _KV_RE.sub(lambda m: m.group(1) + REDACTED, out)
     return _LONG_TOKEN_RE.sub(REDACTED, out)
 
@@ -443,6 +450,14 @@ class ApprovalManager:
             # as its setter (else it could lift it next).
             lch.approval_mode_by = {"role": actor.role, "account_id": actor.account_id}
         lch.approval_mode = mode
+        if actor.role != "coordinator":
+            # Kept per (session, profile): a new launch of this profile starts
+            # with it (never for the coordinator's own overrides).
+            if mode == "definition":
+                self._launches.clear_operator_override(sess.session_id, lch.profile_id)
+            elif lch.approval_mode_by is not None:
+                self._launches.record_operator_override(
+                    sess.session_id, lch.profile_id, mode, lch.approval_mode_by)
         approved: list[ApprovalRequest] = []
         if effective_mode(lch) == "auto":
             for req in list(self._requests.values()):

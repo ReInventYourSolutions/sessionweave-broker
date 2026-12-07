@@ -40,9 +40,13 @@ See the guide's new §19.
   operator's, supervisor's or admin's override stays (`approval_forbidden`).
 - **Member restart/replace keeps the approval override**: restarting a composition member,
   or replacing it with the same profile, carries over its mode override and who set it;
-  another profile starts at `definition`.
+  another profile starts at `definition`. An override set by the operator, a supervisor or
+  the admin is also kept per session and profile: every new launch of that profile in the
+  session (also a fresh `agents_launch` by the coordinator) starts with it; that decider
+  setting `definition` clears it.
 - **Redaction**: `password`/`token`/`secret`/`key` values are also redacted after `:` and
-  in JSON (`"token": "..."`); a request type that matches one of the definition's listed
+  in JSON (`"token": "..."`; an unquoted JSON value stops at `}`/`]`, a `name=value` one
+  does not); a request type that matches one of the definition's listed
   types is kept as is (a long label is no longer `[REDACTED]`), and `type_listed` is decided
   before redaction.
 - Skill 0.28.0: "Approvals" (asking before acting, waiting, deciding). SDK range widened to

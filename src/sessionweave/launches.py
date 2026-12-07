@@ -214,6 +214,32 @@ class LaunchManager:
         self.reconnect_grace_s = reconnect_grace_from_env()
         # Told of joins and final statuses (the composition manager).
         self.observer: LaunchObserver | None = None
+        # Approval mode overrides the operator (supervisor, admin) set, per
+        # (session, profile): applied to every new launch of that profile in
+        # that session (a restart, a replace, a fresh agents_launch), so the
+        # coordinator cannot shed them by launching the agent again. RAM only.
+        self._operator_overrides: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+
+    # --- approval overrides ---
+
+    def record_operator_override(self, session_id: str, profile_id: str, mode: str,
+                                 by: dict[str, Any]) -> None:
+        """An operator, supervisor or admin set ``mode`` on a launch of
+        ``profile_id``: new launches of that profile in the session start with it."""
+        self._operator_overrides[(session_id, profile_id)] = (mode, dict(by))
+
+    def clear_operator_override(self, session_id: str, profile_id: str) -> None:
+        """An operator, supervisor or admin set ``definition``: new launches of
+        that profile start at ``definition`` again."""
+        self._operator_overrides.pop((session_id, profile_id), None)
+
+    def operator_override(self, session_id: str,
+                          profile_id: str) -> tuple[str, dict[str, Any]] | None:
+        return self._operator_overrides.get((session_id, profile_id))
+
+    def _forget_overrides(self, session_id: str) -> None:
+        for k in [k for k in self._operator_overrides if k[0] == session_id]:
+            del self._operator_overrides[k]
 
     # --- queries ---
 
@@ -254,7 +280,8 @@ class LaunchManager:
         composition's coordinator (the order says so; joining makes the agent
         the session's coordinator). In a composed session only the owner's
         machines are candidates. ``approval_override``: the approval mode
-        override and its setter carried over from a restarted member."""
+        override and its setter carried over from a restarted member; else an
+        override the operator recorded for this profile in this session applies."""
         task, sel = _parse_body(body)
         self._prune()
         sid = sess.session_id
@@ -297,6 +324,8 @@ class LaunchManager:
             as_coordinator=coordinator_of is not None, composition_id=coordinator_of,
             **self._launchers.owner_fields(lnc.owner_account_id, lnc.owner_name, sess),
         )
+        if approval_override is None:
+            approval_override = self._operator_overrides.get((sid, prof["id"]))
         if approval_override is not None:
             lch.approval_mode = approval_override[0]
             lch.approval_mode_by = None if approval_override[1] is None \
@@ -649,12 +678,14 @@ class LaunchManager:
         # Records stay (final) until pruned, so a reconnecting launcher that
         # still reports one is told session_ended.
         self._stop_session(session_id, "session_ended")
+        self._forget_overrides(session_id)
         self._deps.compositions.on_session_ended(session_id, reason)
 
     def session_cold(self, session_id: str) -> None:
         """A persisted session left RAM (idle TTL): it can be resumed, but its
         launched agents are stopped rather than left running unsupervised."""
         self._stop_session(session_id, "session_cold")
+        self._forget_overrides(session_id)
         self._deps.compositions.on_session_ended(session_id, "session_cold")
 
     def _stop_session(self, session_id: str, reason: str) -> None:

@@ -1236,7 +1236,8 @@ launch_id, mode)` (`definition`, `auto`, `always`; `auto` approves the pending r
 A composition's coordinator is a decider only when its composition sets
 `coordinator_approvals: true`: it decides the other agents' requests (never its own) and may
 set `always`, or `definition` over a non-`auto` definition and only over a mode it set itself
-(an operator's override stays, also across a member restart), never `auto`.
+(an operator's override stays, also across a member restart or a new launch of that
+profile), never `auto`.
 
 ## 5. When things go wrong
 

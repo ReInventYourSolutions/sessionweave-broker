@@ -417,6 +417,10 @@ async def test_description_and_reason_redacted() -> None:
     ("key: v1 then", "key: [REDACTED] then"),
     ('{"token":123}', '{"token":[REDACTED]}'),
     ("Key = x", "Key = [REDACTED]"),
+    ("token=abc}def x", "token=[REDACTED] x"),
+    ("key: a]b c", "key: [REDACTED] c"),
+    ('{"secret":abc}', '{"secret":[REDACTED]}'),
+    ("['token': x]", "['token': [REDACTED]]"),
     ("short a" * 3, "short a" * 3),
     ("keyboard layout", "keyboard layout"),
 ])

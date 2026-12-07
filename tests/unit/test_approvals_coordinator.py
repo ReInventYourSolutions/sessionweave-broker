@@ -355,3 +355,72 @@ async def test_replace_with_another_profile_starts_at_definition(
         new = await _restart(t, monkeypatch, profile_id="other")
         assert new.profile_id == "other"
         assert (new.approval_mode, new.approval_mode_by) == ("definition", None)
+
+
+async def _fresh_launch_by_coordinator(t: _Team, profile_id: str = "obs") -> Launch:
+    """The coordinator stops the member and launches the profile again itself."""
+    from sessionweave.tools import agents_launch
+
+    await actions.member_stop(t.deps.compositions, t.out["composition_id"],
+                              t.member_lch.launch_id, t.coord_token, ORIGIN)
+    r = await agents_launch(t.deps, t.sess.session_id, t.coord_token,
+                            {"task": "t", "launcher_key": key(1), "profile_id": profile_id},
+                            broker_url=None)
+    new = t.deps.launches.get(r["launch_id"])
+    assert new is not None and new.launch_id != t.member_lch.launch_id
+    return new
+
+
+async def test_operator_override_applies_to_a_fresh_launch_of_the_profile(
+        tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        await deps.approvals.set_mode(t.sess, await _operator_actor(t),
+                                      t.member_lch.launch_id, "always")
+        new = await _fresh_launch_by_coordinator(t)
+        assert (new.approval_mode, new.approval_mode_by) == (
+            "always", {"role": "operator", "account_id": None})
+        new.status = "joined"
+        with pytest.raises(ToolError) as exc:
+            await deps.approvals.set_mode(t.sess, await _coord_actor(t), new.launch_id,
+                                          "definition")
+        _forbidden(exc)
+        # another profile is not affected
+        other = await deps.launches.launch(
+            t.sess, Principal("creator"),
+            {"task": "t", "launcher_key": key(1), "profile_id": "other"},
+            broker_url=None, owner_name=None)
+        lch = deps.launches.get(other["launch_id"])
+        assert lch is not None and (lch.approval_mode, lch.approval_mode_by) == (
+            "definition", None)
+
+
+async def test_operator_definition_clears_the_profile_override(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        operator = await _operator_actor(t)
+        await deps.approvals.set_mode(t.sess, operator, t.member_lch.launch_id, "always")
+        await deps.approvals.set_mode(t.sess, operator, t.member_lch.launch_id, "definition")
+        assert deps.launches.operator_override(t.sess.session_id, "obs") is None
+        new = await _fresh_launch_by_coordinator(t)
+        assert (new.approval_mode, new.approval_mode_by) == ("definition", None)
+
+
+async def test_coordinator_overrides_are_not_recorded_per_profile(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        await deps.approvals.set_mode(t.sess, await _coord_actor(t),
+                                      t.member_lch.launch_id, "always")
+        assert deps.launches.operator_override(t.sess.session_id, "obs") is None
+        new = await _fresh_launch_by_coordinator(t)
+        assert (new.approval_mode, new.approval_mode_by) == ("definition", None)
+
+
+async def test_profile_overrides_go_with_the_session(tmp_path: Path) -> None:
+    async with core(tmp_path) as deps:
+        t = await _team(deps, enabled=True)
+        await deps.approvals.set_mode(t.sess, await _operator_actor(t),
+                                      t.member_lch.launch_id, "always")
+        assert deps.launches.operator_override(t.sess.session_id, "obs") is not None
+        deps.launches.session_ended(t.sess.session_id, "deleted")
+        assert deps.launches.operator_override(t.sess.session_id, "obs") is None
