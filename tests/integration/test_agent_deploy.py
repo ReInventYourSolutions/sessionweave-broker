@@ -185,7 +185,8 @@ async def test_deploy_to_online_launcher_sends_put_and_tracks_status(tmp_path: P
             put = await _recv(ws)
             assert put["type"] == "definition_put" and put["definition"]["revision"] == 1
             assert put["definition"]["id"] == "obs" and put["definition"]["kind"] == "observer"
-            # the broker normalised it (defaults filled)
+            # the broker normalised it (defaults filled); this launcher has no
+            # "approvals" feature, so auto goes in the legacy shape it understands
             assert put["definition"]["approval"] == {"policy": "auto", "patterns": []}
             agent = await _agent(c, s.token, KEY, "obs")
             assert agent is not None and agent["status"] == "not_deployed"
@@ -199,6 +200,7 @@ async def test_deploy_to_online_launcher_sends_put_and_tracks_status(tmp_path: P
             assert agent["source"] == "remote" and agent["kind"] == "observer"
             assert agent["deploy"]["applied_revision"] == 1
             assert agent["approval_policy"] == "auto" and agent["running"] == 0
+            assert agent["approval_mode"] == "auto" and agent["approval_types"] == []
             (m,) = await _machines(c, s.token)
             assert m["online"] is True and m["mode"] == "local" and m["ceiling"] == "/srv/app"
             assert m["launcher_id"] is not None and m["machine"] == "box"
@@ -222,6 +224,50 @@ async def test_deploy_to_online_launcher_sends_put_and_tracks_status(tmp_path: P
             assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
             r = await _put(c, s.token, "lk_" + "0" * 32, "obs", _def())
             assert r.status_code == 404 and r.json()["error"]["code"] == "launcher_not_found"
+
+
+async def test_approvals_feature_decides_the_approval_shape_sent(tmp_path: Path) -> None:
+    by_type = {"mode": "by_type", "types": ["creating files", "Deleting"]}
+    async with seeded_relay(tmp_path, mode="account") as s, \
+            httpx.AsyncClient(base_url=s.base) as c:
+        # a launcher with the feature gets the new shape, and the listing shows it
+        ws, _ = await _Launcher(s.base, s.token, features=["approvals"]).connect()
+        async with ws:
+            assert await _recv(ws) == {"type": "definitions_index", "definitions": []}
+            r = await _put(c, s.token, KEY, "obs", _def("obs", approval=by_type))
+            assert r.status_code == 200, r.text
+            put = await _recv(ws)
+            assert put["definition"]["approval"] == by_type
+            agent = await _agent(c, s.token, KEY, "obs")
+            assert agent is not None
+            assert agent["approval_mode"] == "by_type" == agent["approval_policy"]
+            assert agent["approval_types"] == ["creating files", "Deleting"]
+            r = await _put(c, s.token, KEY, "obs", _def("obs"))
+            assert (await _recv(ws))["definition"]["approval"] == {"mode": "auto", "types": []}
+            # a legacy auto is normalised before it is sent
+            r = await _put(c, s.token, KEY, "obs", _def("obs", approval={"policy": "auto"}))
+            assert (await _recv(ws))["definition"]["approval"] == {"mode": "auto", "types": []}
+            # legacy listed/always never reach the launcher
+            r = await _put(c, s.token, KEY, "obs", _def("obs", approval={"policy": "always"}))
+            assert r.status_code == 400 and "old approval setting" in r.json()["error"]["message"]
+    (tmp_path / "old").mkdir()
+    async with seeded_relay(tmp_path / "old", mode="account") as s, \
+            httpx.AsyncClient(base_url=s.base) as c:
+        # a launcher without it: auto in the legacy shape, the other modes refused
+        ws, _ = await _Launcher(s.base, s.token).connect()
+        async with ws:
+            assert await _recv(ws) == {"type": "definitions_index", "definitions": []}
+            for approval in (by_type, {"mode": "always"}):
+                r = await _put(c, s.token, KEY, "obs", _def("obs", approval=approval))
+                assert r.status_code == 409, r.text
+                err = r.json()["error"]
+                assert err["code"] == "launcher_capability_missing"
+                assert "upgrade the Runner" in err["message"]
+            assert await _agent(c, s.token, KEY, "obs") is None  # nothing stored
+            r = await _put(c, s.token, KEY, "obs", _def("obs", approval={"mode": "auto"}))
+            assert r.status_code == 200, r.text
+            put = await _recv(ws)
+            assert put["definition"]["approval"] == {"policy": "auto", "patterns": []}
 
 
 async def test_deploy_to_offline_launcher_is_queued_and_sent_on_reconnect(

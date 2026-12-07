@@ -36,7 +36,16 @@ DEFINITION_MAX_BYTES = 64 * 1024
 INSTRUCTIONS_MAX_BYTES = 16 * 1024
 MAX_DEFINITIONS_PER_LAUNCHER = 50
 KINDS = ("observer", "operator")
-APPROVAL_POLICIES = ("auto", "listed", "always")
+APPROVAL_MODES = ("auto", "by_type", "always")
+# The plan A shape ``{"policy", "patterns"}`` (definitions stored before plan B): only
+# ``auto`` is still accepted (as ``auto``, patterns ignored). ``listed``/``always`` are
+# refused (``LEGACY_APPROVAL_PROBLEM``), never mapped: a legacy definition must never
+# silently widen, so it stays unavailable until it is saved again with ``mode``.
+LEGACY_APPROVAL_POLICIES = ("auto", "listed", "always")
+LEGACY_APPROVAL_PROBLEM = (
+    "approval.policy is the old approval setting: save the definition again with "
+    "approval.mode (auto, by_type or always)"
+)
 COMMAND_MODES = ("none", "list", "shell")
 METRIC_KINDS = ("cpu", "memory", "disk", "load")
 # Upper bounds of ``limits`` (the launcher's TOML profiles use the same values).
@@ -61,8 +70,7 @@ READ_COMMANDS = (
 # stripped: ``perl5.36``, ``python3.12``, ``node18`` compare as ``perl``, ``python``,
 # ``node``); an entry ending in ``*`` matches by prefix (``python*``, ``ld-linux*``).
 # A privileged entry starting with one is refused (swv-root runs it as root outside
-# the sandbox), and so is an allow or privileged entry with approval ``listed``
-# patterns (it would run a listed command unchecked). An exact copy of the launcher's
+# the sandbox). An exact copy of the launcher's
 # ``permissions.COMMAND_WRAPPERS`` (114 entries, same order): keep both in step.
 COMMAND_WRAPPERS = (
     # shells
@@ -120,7 +128,7 @@ _ACCESS_KEYS = frozenset({"files", "network", "commands"})
 _FILES_KEYS = ("read", "write", "deny")
 _COMMANDS_KEYS = frozenset({"mode", "allow", "privileged"})
 _LIMITS_KEYS = frozenset({"max_duration_s", "max_idle_s", "max_cost_usd"})
-_APPROVAL_KEYS = frozenset({"policy", "patterns"})
+_APPROVAL_KEYS = frozenset({"mode", "types", "policy", "patterns"})
 
 # A command entry: words of a command prefix, no shell syntax at all.
 _COMMAND_RE = re.compile(r"[A-Za-z0-9._/+-]+( [A-Za-z0-9._/=+:-]+){0,7}")
@@ -132,7 +140,9 @@ _MAX_LIST = 50  # observe lists
 _MAX_GLOBS = 100
 _MAX_ALLOW = 100
 _MAX_PRIVILEGED = 50
-_MAX_PATTERNS = 100
+_MAX_PATTERNS = 100  # legacy approval.patterns (checked, then dropped)
+_MAX_APPROVAL_TYPES = 20
+_APPROVAL_TYPE_MAX = 100
 _DEFAULT_INTERVAL_S = 60
 # Brace expansion ({..,x}) and escapes (\.\.) could rebuild a '..' that the
 # component check does not see, in matchers that support them.
@@ -272,28 +282,6 @@ def _commands(v: list[str], where: str) -> list[str]:
     return v
 
 
-def _norm_words(entry: str) -> list[str]:
-    """The entry's words, the command word compared by basename (``/usr/bin/git``
-    is ``git``)."""
-    words = entry.split()
-    return [posixpath.basename(words[0]) or words[0], *words[1:]]
-
-
-def _distinct_subcommands(entry: list[str], pattern: list[str]) -> bool:
-    """Whether an entry and a pattern with the same command word differ at a later
-    word that is not an option in either, with no option word before it
-    (``systemctl status`` vs ``systemctl restart``). False when one is a word prefix
-    of the other (``systemctl`` vs ``systemctl restart``, ``systemctl restart nginx``
-    vs ``systemctl restart``) or an option comes first (``systemctl -H x status`` vs
-    ``systemctl -H x restart``). The launcher's rule, word for word."""
-    for e, p in zip(entry[1:], pattern[1:], strict=False):
-        if e.startswith("-") or p.startswith("-"):
-            return False
-        if e != p:
-            return True
-    return False
-
-
 def wrapper_name(word: str) -> str:
     """The name ``is_command_wrapper`` compares: the basename of the command word
     with a trailing version suffix (``-``? digits and dots) stripped, so
@@ -309,48 +297,6 @@ def is_command_wrapper(word: str) -> bool:
     name = wrapper_name(word)
     return any(name.startswith(w[:-1]) if w.endswith("*") else name == w
                for w in COMMAND_WRAPPERS)
-
-
-def _listed_overlap(kind: str, commands: dict[str, Any], approval: dict[str, Any]) -> None:
-    """Approval ``listed`` fails closed (its patterns become denies): an allow or
-    privileged entry sharing a pattern's command word must differ from it at a
-    subcommand word (allow ``systemctl status`` with ``systemctl restart``); else the
-    entry would run the pattern unasked, always ask, or reach it in another
-    spelling. A shell, and any entry that runs other commands (``COMMAND_WRAPPERS``),
-    are refused: they could run a listed command under another spelling."""
-    patterns = approval["patterns"]
-    if approval["policy"] != "listed" or not patterns or _mode_of(commands) == "none":
-        return  # an empty list runs nothing: its patterns are ignored
-    if commands["mode"] == "shell":
-        raise DefinitionError(
-            "approval.patterns: approval 'listed' with patterns needs access.commands.mode"
-            " 'list' until approvals are implemented (a shell can run a listed command"
-            " under another spelling)"
-        )
-    allow = commands["allow"]
-    for what, entries in (("allow", allow), ("privileged", commands["privileged"])):
-        for entry in entries:
-            if is_command_wrapper(entry.split()[0]):
-                raise DefinitionError(
-                    f"access.commands.{what}: {entry!r} runs other commands (shell, wrapper,"
-                    " interpreter or git, which runs commands from repository config): with"
-                    " approval for listed commands it could run a listed command unchecked;"
-                    " remove it (git cannot be combined with listed approvals until"
-                    " approvals are implemented)"
-                )
-        for entry in entries:
-            ew = _norm_words(entry)
-            for p in patterns:
-                pw = _norm_words(p)
-                if ew[0] != pw[0] or _distinct_subcommands(ew, pw):
-                    continue
-                raise DefinitionError(
-                    f"approval.patterns: {p!r} shares the command {pw[0]!r} with the"
-                    f" access.commands.{what} entry {entry!r} and overlaps it: one is a word"
-                    " prefix of the other, or an option comes before they differ; list only"
-                    " commands that differ from it at a subcommand word (e.g. 'systemctl"
-                    " status' with 'systemctl restart'), without options before it"
-                )
 
 
 def _observe(raw: Any, machine: Machine) -> dict[str, Any]:
@@ -465,15 +411,48 @@ def _limits(raw: Any) -> dict[str, Any]:
     return dict(limits)
 
 
-def _approval(raw: Any) -> dict[str, Any]:
+def normalise_approval(raw: Any) -> dict[str, Any]:
+    """``{"mode", "types"}`` (``types`` is ``[]`` unless ``by_type``). The legacy
+    ``{"policy", "patterns"}`` is accepted for ``auto`` only (``LEGACY_APPROVAL_PROBLEM``
+    otherwise); the two shapes never mix. The launcher's ``_approval``, word for word."""
     appr = _obj(raw, "approval", _APPROVAL_KEYS)
-    policy = appr.get("policy", "auto")
-    if policy not in APPROVAL_POLICIES:
-        raise DefinitionError(f"approval.policy must be one of {list(APPROVAL_POLICIES)}")
-    patterns = _commands(
-        _str_list(appr.get("patterns"), "approval.patterns", _MAX_PATTERNS), "approval.patterns"
-    )
-    return {"policy": policy, "patterns": patterns}
+    if ({"policy", "patterns"} & appr.keys()) and ({"mode", "types"} & appr.keys()):
+        raise DefinitionError(
+            "approval: use mode and types, or the old policy and patterns, not both"
+        )
+    if "mode" not in appr and "types" not in appr:
+        policy = appr.get("policy", "auto")
+        if policy not in LEGACY_APPROVAL_POLICIES:
+            raise DefinitionError(
+                f"approval.policy must be one of {list(LEGACY_APPROVAL_POLICIES)}"
+            )
+        if policy != "auto":
+            raise DefinitionError(LEGACY_APPROVAL_PROBLEM)
+        _str_list(appr.get("patterns"), "approval.patterns", _MAX_PATTERNS)
+        return {"mode": "auto", "types": []}
+    mode = appr.get("mode", "auto")
+    if mode not in APPROVAL_MODES:
+        raise DefinitionError(f"approval.mode must be one of {list(APPROVAL_MODES)}")
+    types = _str_list(appr.get("types"), "approval.types", _MAX_APPROVAL_TYPES)
+    if mode != "by_type":
+        if types:
+            raise DefinitionError("approval.types applies only to mode 'by_type'")
+        return {"mode": mode, "types": []}
+    if not types:
+        raise DefinitionError("approval.types needs at least one type for mode 'by_type'")
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in types:
+        t = t.strip()
+        if not 0 < len(t) <= _APPROVAL_TYPE_MAX or not t.isprintable():
+            raise DefinitionError("approval.types entries must be 1-100 printable chars")
+        if t.lower() in seen:
+            raise DefinitionError(
+                "approval.types must not repeat a type (case does not matter)"
+            )
+        seen.add(t.lower())
+        out.append(t)
+    return {"mode": mode, "types": out}
 
 
 # --- the published-profiles budget -------------------------------------------------
@@ -552,18 +531,12 @@ PROTECTED_WRITE_NAMES = (
     ".cline", ".agents", ".cursorrules", ".windsurfrules", "CLAUDE.md", "CLAUDE.local.md",
     "AGENTS.md", ".git",
 )
-# The launcher's ``LISTED_NOT_YET``, ``PROTECTED_WRITE_PROBLEM`` and
-# ``LISTED_WITH_WRITES``, word for word.
-LISTED_NOT_YET = "listed approvals aren't available yet: use approval 'auto' or 'always'"
+# The launcher's ``PROTECTED_WRITE_PROBLEM``, word for word.
 PROTECTED_WRITE_PROBLEM = (
     "write path {glob!r} would make {name!r} writable: the runtime configuration, "
     "instruction and git files stay read-only for agents (name the directories to "
     "write instead, e.g. 'src' or 'docs/**'; the default '.' writes the workdir with "
     "them kept read-only)"
-)
-LISTED_WITH_WRITES = (
-    "listed approvals can't protect an agent that can write \u2014 it can run project "
-    "code (tests, builds, scripts); use approval 'always' or 'auto' until approvals ship"
 )
 _GENERIC_GLOB_PARTS = frozenset({"*", "**"})
 
@@ -588,28 +561,12 @@ def protected_write_problem(globs: list[str]) -> str | None:
 
 
 def _write_rules(d: dict[str, Any]) -> None:
-    """The launcher's first permission checks, in its order (before the listed-approval
-    rules): approval ``listed`` with patterns is refused for every agent until
-    approvals ship (``LISTED_NOT_YET``); the write globs (an operator's empty list is
-    the default ``.``; approval "always" does not excuse a bad glob) never name a
-    protected file, and approval ``listed`` with patterns is refused for an agent that
-    can write (it can run project code; unreachable until approvals ship)."""
-    approval = d["approval"]
-    if approval["policy"] == "listed" and approval["patterns"]:
-        # Runner 51b8132 (v2 review I2, plan B): a command list is guidance, so it
-        # can't keep a listed operation from running. The listed rules below
-        # (``LISTED_WITH_WRITES``, ``_listed_overlap``, claude's list rule) are kept
-        # for when approvals ship, unreachable until then, as in the launcher.
-        raise DefinitionError(LISTED_NOT_YET)
+    """The launcher's first permission check: the write globs (an operator's empty
+    list is the default ``.``) never name a protected file."""
     observer = d["kind"] == "observer"
     writes = [] if observer else (d["access"]["files"]["write"] or ["."])
     if (why := protected_write_problem(writes)) is not None:
         raise DefinitionError(why)
-    if (
-        approval["policy"] == "listed" and approval["patterns"]
-        and _mode_of(d["access"]["commands"]) != "none" and writes
-    ):
-        raise DefinitionError(LISTED_WITH_WRITES)
 
 
 # Access model v2 (the launcher's ``permissions`` texts, word for word, ASCII only).
@@ -730,13 +687,11 @@ def _mode_of(cmds: dict[str, Any]) -> str:
 
 def _effective_access(d: dict[str, Any]) -> tuple[bool, str]:
     """``(cannot_write, commands_mode)`` as the launcher resolves them
-    (``cannot_write(perms)`` and ``commands_of(perms).mode``): observers and approval
-    "always" cannot write (a definition's operator never has an empty write list: [] is
-    the default "."); "always" leaves no commands; a list with no allow and no
-    privileged entry runs nothing."""
-    always = d["approval"]["policy"] == "always"
-    mode = "none" if always else _mode_of(d["access"]["commands"])
-    return d["kind"] == "observer" or always, mode
+    (``cannot_write(perms)`` and ``commands_of(perms).mode``): observers cannot write
+    (a definition's operator never has an empty write list: [] is the default ".");
+    a list with no allow and no privileged entry runs nothing. Approvals are
+    cooperative and change no permission."""
+    return d["kind"] == "observer", _mode_of(d["access"]["commands"])
 
 
 def definition_warnings(d: dict[str, Any], machine: Machine) -> list[str]:
@@ -764,18 +719,15 @@ def _launcher_rules(d: dict[str, Any], machine: Machine) -> None:
     that mode, so it is refused here before it is stored. Checks that need the machine
     itself (runtime installed, logins, sandbox probes, real paths) stay launcher-side."""
     runtime, observer = d["runtime"], d["kind"] == "observer"
-    acc, approval = d["access"], d["approval"]
+    acc = d["access"]
     files, cmds, network = acc["files"], acc["commands"], acc["network"]
-    # What the launcher resolves (``resolve_definition_permissions``): approval
-    # "always" leaves no commands and no writes; empty file lists are the defaults.
-    # The effective commands mode (the launcher's ``effective_commands_mode``, used by
-    # every "has commands" rule): approval "always" leaves none, an empty list runs
-    # nothing.
-    always = approval["policy"] == "always"
-    mode = "none" if always else _mode_of(cmds)
-    listed = approval["policy"] == "listed" and mode != "none" and bool(approval["patterns"])
+    # What the launcher resolves (``resolve_definition_permissions``): empty file lists
+    # are the defaults. The effective commands mode (the launcher's
+    # ``effective_commands_mode``, used by every "has commands" rule): an empty list
+    # runs nothing.
+    mode = _mode_of(cmds)
     read = files["read"] or ["."]
-    write = [] if observer or always else (files["write"] or ["."])
+    write = [] if observer else (files["write"] or ["."])
     hosts = network if isinstance(network, list) else None
     root_launcher = machine.mode == "root" and machine.run_as
     sandboxed = runs_sandboxed(d["kind"], machine)
@@ -806,22 +758,20 @@ def _launcher_rules(d: dict[str, Any], machine: Machine) -> None:
                 "observer_as_root does not support the cline runtime (Cline keeps its"
                 " settings in a host directory)"
             )
-    if not always:
-        # The launcher's ``privileged_runner_problem``: swv-root runs a privileged
-        # entry as root outside the sandbox, so none may run other commands (git
-        # included). A writer's command list itself is guidance (access model v2).
-        for entry in cmds["privileged"]:
-            words = entry.split()
-            if words and is_command_wrapper(words[0]):
-                raise DefinitionError(PRIVILEGED_RUNNER_PROBLEM.format(entry=entry))
+    # The launcher's ``privileged_runner_problem``: swv-root runs a privileged
+    # entry as root outside the sandbox, so none may run other commands (git
+    # included). A writer's command list itself is guidance (access model v2).
+    for entry in cmds["privileged"]:
+        words = entry.split()
+        if words and is_command_wrapper(words[0]):
+            raise DefinitionError(PRIVILEGED_RUNNER_PROBLEM.format(entry=entry))
     # Access model v2: read-only is the sandbox's read-only binds; a read-only agent
     # with commands is refused without one (observer_as_root has its own check above).
     read_only, _effective = _effective_access(d)
     if not d["observer_as_root"] and (why := read_only_sandbox_problem(
             read_only=read_only, commands_mode=mode, sandboxed=sandboxed)) is not None:
         raise DefinitionError(why)
-    if cmds["privileged"] and not always and not root_launcher:
-        # (approval "always" leaves no commands: its privileged entries never run)
+    if cmds["privileged"] and not root_launcher:
         raise DefinitionError(
             "access.commands.privileged needs a machine whose launcher runs with --root"
             " as root (it may run commands as root)",
@@ -844,13 +794,6 @@ def _launcher_rules(d: dict[str, Any], machine: Machine) -> None:
             raise DefinitionError(
                 "claude cannot enforce paths with whitespace, ',' or parentheses:"
                 f" {bad[0]!r}"
-            )
-        if mode == "list" and listed:
-            raise DefinitionError(
-                "claude cannot hold a command list next to approval for listed commands:"
-                " its built-in read-only commands (git status, git log, ...) run without a"
-                " rule and git runs commands from repository config, so a listed command"
-                " could run unasked; use opencode or cline, or approval 'always' or 'auto'"
             )
     elif runtime == "opencode":
         if any("*" in g.replace("**", "") for g in [*read, *write]):
@@ -966,9 +909,8 @@ def validate_definition(raw: Any, machine: Machine) -> dict[str, Any]:
     out["observe"] = _observe(raw.get("observe"), machine)
     out["access"] = _access(raw.get("access"), kind, machine)
     out["limits"] = _limits(raw.get("limits"))
-    out["approval"] = _approval(raw.get("approval"))
+    out["approval"] = normalise_approval(raw.get("approval"))
     _write_rules(out)
-    _listed_overlap(kind, out["access"]["commands"], out["approval"])
     _launcher_rules(out, machine)
     instructions = raw.get("instructions", "")
     try:
@@ -1045,7 +987,7 @@ def coordinator_template(
         "workdir": workdir,
         "access": {"files": {"read": [], "write": [], "deny": []}, "network": "none",
                    "commands": {"mode": "none", "allow": [], "privileged": []}},
-        "approval": {"policy": "auto", "patterns": []},
+        "approval": {"mode": "auto", "types": []},
         "instructions": COORDINATOR_INSTRUCTIONS, "max_instances": 4,
     }
     if model:

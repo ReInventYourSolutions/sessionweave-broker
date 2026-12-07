@@ -59,6 +59,7 @@ from sessionweave.supervisor import NoteRateLimiter
 if TYPE_CHECKING:
     from sessionweave.launchers import _Launcher
     from sessionweave.launches import Launch
+    from sessionweave.session import Session
     from sessionweave.tools import ToolDeps
 
 log = logging.getLogger(__name__)
@@ -315,6 +316,21 @@ class CompositionManager:
                 is_coord = (pid == c.coordinator.get("participant_id")
                             and sess.coordinator_id == pid)
                 return "coordinator" if is_coord else "member"
+        return None
+
+    def approvals_coordinator(self, sess: Session) -> str | None:
+        """The participant id of the coordinator that may decide approvals
+        in ``sess``: the live composition's coordinator, while it still holds
+        the session's coordinator role, when the definition sets
+        ``coordinator_approvals``; else None."""
+        cid = self._by_session.get(sess.session_id)
+        c = self._live.get(cid) if cid is not None else None
+        if c is None or not c.live or not c.definition.coordinator_approvals:
+            return None
+        pid = c.coordinator.get("participant_id")
+        if (isinstance(pid, str) and sess.coordinator_id == pid
+                and pid in sess._participants):
+            return pid
         return None
 
     def _refuse(self, cid: str, origin: Origin) -> ToolError:

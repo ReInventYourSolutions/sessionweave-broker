@@ -8,7 +8,13 @@ Two credentials, chosen by the command:
   of its account tokens (``--token`` or ``SW_ACCOUNT_TOKEN``);
 * the ``composition*`` commands drive composed sessions as their operator (the
   owner account's token): start, show, report, close, answer, extend, update,
-  pause, resume, members and orders; ``definition-template`` needs no credential.
+  pause, resume, members and orders; ``definition-template`` needs no credential;
+* the ``session-approv*`` / ``session-deny`` commands decide an agent's approval
+  requests in one session (``session-approvals``, ``session-approve``,
+  ``session-deny``, ``session-approval-mode``): ``--token`` (or SW_ACCOUNT_TOKEN)
+  takes the owner account's token, the session's creator token or a supervisor
+  token; ``--admin-token`` takes the relay admin token. Agent-written text is
+  printed with control characters escaped.
 
 Prints the broker's JSON answer; a non-2xx answer prints its message on stderr
 and exits 1. A minted token's plaintext is printed once, on stdout; no
@@ -35,6 +41,10 @@ COMPOSITION_COMMANDS = frozenset({
     "compositions", "composition-start", "composition-show", "composition-report",
     "composition-close", "composition-answer", "composition-extend", "composition-update",
     "composition-pause", "composition-resume", "composition-member", "composition-order",
+})
+# Decide approval requests of one session: any decider credential.
+APPROVAL_COMMANDS = frozenset({
+    "session-approvals", "session-approve", "session-deny", "session-approval-mode",
 })
 USER_COMMANDS = frozenset({
     "me", "my-tokens", "my-token-create", "my-token-revoke", "my-token-networks",
@@ -152,7 +162,29 @@ def _parser() -> argparse.ArgumentParser:
     md = sub.add_parser("my-deny", help="[account] deny a pending network approval")
     md.add_argument("approval_id")
     _composition_parsers(sub)
+    _approval_parsers(sub)
     return p
+
+
+def _approval_parsers(sub: Any) -> None:
+    """The approval commands (a decider's credential, in one session)."""
+    ls = sub.add_parser("session-approvals",
+                        help="[decider] list a session's pending approval requests and "
+                             "its agents' modes")
+    ls.add_argument("session")
+    ls.add_argument("--all", action="store_true",
+                    help="also the decided ones the broker still keeps")
+    for name, helptext in (("session-approve", "[decider] approve an agent's request"),
+                           ("session-deny", "[decider] deny an agent's request")):
+        d = sub.add_parser(name, help=helptext)
+        d.add_argument("session")
+        d.add_argument("request", help="the request id (agr_...)")
+        d.add_argument("--reason", help="told to the agent, at most 500 characters")
+    md = sub.add_parser("session-approval-mode",
+                        help="[decider] switch a running agent's approval mode")
+    md.add_argument("session")
+    md.add_argument("launch", help="the running agent's launch id")
+    md.add_argument("mode", choices=("definition", "auto", "always"))
 
 
 def _composition_parsers(sub: Any) -> None:
@@ -256,6 +288,8 @@ def _tokens_path(args: argparse.Namespace) -> str:
 
 def _request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]:
     cmd = args.command
+    if cmd in APPROVAL_COMMANDS:
+        return _approval_request(args)
     if cmd in USER_COMMANDS:
         return _user_request(args)
     if cmd == "create":
@@ -364,6 +398,18 @@ def _update_body(client: Any, args: argparse.Namespace) -> tuple[dict[str, Any] 
     return body, ""
 
 
+def _approval_request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]:
+    cmd = args.command
+    base = f"/v1/sessions/{_q(args.session)}"
+    if cmd == "session-approvals":
+        return "GET", f"{base}/approvals?state={'all' if args.all else 'pending'}", None
+    if cmd == "session-approval-mode":
+        return "PUT", f"{base}/launches/{_q(args.launch)}/approval-mode", {"mode": args.mode}
+    body = {"reason": args.reason} if args.reason is not None else {}
+    verb = "approve" if cmd == "session-approve" else "deny"
+    return "POST", f"{base}/approvals/{_q(args.request)}/{verb}", body
+
+
 def _user_request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]:
     cmd = args.command
     if cmd in COMPOSITION_COMMANDS:
@@ -400,6 +446,13 @@ def _credential(args: argparse.Namespace) -> tuple[str | None, str | None]:
     Messages name the flags and env vars, never a credential's value."""
     if args.command in PUBLIC_COMMANDS:
         return "", None
+    if args.command in APPROVAL_COMMANDS:
+        token = args.token or args.admin_token
+        if not token:
+            return None, ("a decider's credential is required: --token (SW_ACCOUNT_TOKEN) "
+                          "with the owner account's token, the session's creator token or "
+                          "a supervisor token, or --admin-token (SW_ADMIN_TOKEN)")
+        return str(token), None
     if args.command in USER_COMMANDS:
         token = args.token
         if not token:
@@ -524,6 +577,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "composition-report":
         return _write_report(resp, args.out)
+    if args.command in APPROVAL_COMMANDS:
+        print(terminal_safe(json.dumps(resp.json(), indent=2)))
+        return 0
     _print_json(resp)
     return 0
 

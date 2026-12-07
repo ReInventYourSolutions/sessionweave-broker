@@ -54,7 +54,8 @@ LIST_MAX = 200
 CHANGES_KEPT = 500
 
 _TOP_KEYS = frozenset(
-    {"title", "coordinator", "team", "goal", "expected", "end", "session_config"})
+    {"title", "coordinator", "team", "goal", "expected", "end", "session_config",
+     "coordinator_approvals"})
 _REF_KEYS = frozenset({"launcher_key", "profile_id"})
 _END_KEYS = frozenset({"mode", "time_limit_s", "grace_s"})
 # Session config fields a composition may set (the per-session knobs of
@@ -134,6 +135,8 @@ class CompositionDef:
     time_limit_s: int | None
     grace_s: int
     session_config: dict[str, int] = field(default_factory=dict)
+    # The coordinator may decide its members' approvals (plan B opt-in).
+    coordinator_approvals: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -145,6 +148,7 @@ class CompositionDef:
             "end": {"mode": self.end_mode, "time_limit_s": self.time_limit_s,
                     "grace_s": self.grace_s},
             "session_config": dict(self.session_config),
+            "coordinator_approvals": self.coordinator_approvals,
         }
 
 
@@ -241,10 +245,14 @@ def validate_composition(
     goal = _text(raw, "goal", GOAL_MAX_BYTES)
     expected = _text(raw, "expected", EXPECTED_MAX_BYTES)
     mode, limit, grace = _end(raw.get("end"), min_time_limit_s, min_grace_s)
+    coordinator_approvals = raw.get("coordinator_approvals", False)
+    if not isinstance(coordinator_approvals, bool):
+        raise _bad("coordinator_approvals must be a boolean")
     return CompositionDef(
         title=title, coordinator=coordinator, team=tuple(team), goal=goal,
         expected=expected, end_mode=mode, time_limit_s=limit, grace_s=grace,
         session_config=_session_config(raw.get("session_config")),
+        coordinator_approvals=coordinator_approvals,
     )
 
 
@@ -655,6 +663,14 @@ def composition_brief(c: Composition, members: list[dict[str, Any]]) -> str:
         f'"{c.composition_id}", session_id="{c.session_id}", partial=false) (partial=true'
         " for an incomplete report).",
     ])
+    if d.coordinator_approvals:
+        tail += (
+            "\n\nApprovals: the operator lets you decide your team members' approval"
+            f' requests with approval_list(session_id="{c.session_id}") and'
+            " approval_decide, and set a member's mode to always or definition with"
+            " approval_mode (never auto, never for your own requests, and definition only"
+            " over a mode you set yourself: the operator's override stays)."
+        )
     budget = BRIEF_MAX_BYTES - len(head.encode()) - len(tail.encode()) - len(
         team_head.encode()) - 2
 

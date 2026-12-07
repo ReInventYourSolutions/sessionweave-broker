@@ -5,6 +5,54 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-07
+
+Approvals: an agent asks before it acts, a decider answers. Cooperative: nothing
+intercepts operations; only the definition's limits (files, folders, network) are enforced.
+Root (privileged, `swv-root`) commands are refused by the Runner (0.11.0) while the agent's
+definition mode is not `auto`: cooperative approvals never widen what runs as root.
+See the guide's new §19.
+
+- **Definition field `approval: {mode, types}`** with mode `auto`, `by_type` or `always`;
+  the old `{policy, patterns}` is accepted only for `auto` (`listed`/`always` are refused:
+  save again with `approval.mode`). Deploying `by_type`/`always` to a Runner without the
+  `approvals` feature is 409 `launcher_capability_missing`.
+- **Approval requests** (`ApprovalManager`, RAM only): `POST /v1/sessions/{sid}/approvals`,
+  `GET .../approvals[/{rid}?wait=]`, `POST .../approvals/{rid}/approve|deny`,
+  `PUT /v1/sessions/{sid}/launches/{launch_id}/approval-mode` (`definition`, `auto`,
+  `always`; `auto` approves the pending ones). Timeout `SW_APPROVAL_TIMEOUT_S` (1800 s),
+  pending max `SW_APPROVAL_PENDING_MAX` (5), 60 requests a minute per agent. Deciders:
+  creator, supervisor, owner account and admin tokens. New error codes `approval_decided`,
+  `approval_forbidden`, `approval_not_launched_agent`, `approval_pending_limit`,
+  `approval_invalid`.
+- **Events**: account `approval.pending` (no description), `approval.decided`,
+  `approval.mode`; session event `approval.decided` to the requesting agent.
+- **MCP tools** (66 to 71): `approval_request`, `approval_wait`, `approval_list`,
+  `approval_decide`, `approval_mode`.
+- **CLI**: `sessionweave-accounts session-approvals`, `session-approve`, `session-deny`,
+  `session-approval-mode`.
+- **Coordinator opt-in**: a composition definition's `coordinator_approvals: true` (default
+  `false`) makes its coordinator a decider of the other agents' requests (`decided_by.role`
+  and `by_role` `coordinator`): it may set `always`, or `definition` over a non-`auto`
+  definition, never `auto`, and never decides its own requests. Its brief says so.
+  It never gives an agent more autonomy than the operator delegated: `definition` only over
+  an override the coordinator set itself (each launch records who set its override); an
+  operator's, supervisor's or admin's override stays (`approval_forbidden`).
+- **Member restart/replace keeps an `always` override**: restarting a composition member,
+  or replacing it with the same profile, carries over its `always` override and who set it
+  (`auto` never carries over); another profile starts at `definition`. An `always` set by
+  the operator, a supervisor or the admin is also kept per session and profile: every new
+  launch of that profile in the session, on any machine (also a fresh
+  `agents_launch` by the coordinator) starts with it, over a coordinator's carried
+  override; one of those deciders setting another mode clears it.
+- **Redaction**: `password`/`token`/`secret`/`key` values are also redacted after `:` and
+  in JSON (`"token": "..."`, also `"token"=...`; after a quoted name an unquoted value stops
+  at `}`/`]`, a `name=value` one does not); a request type that matches one of the definition's listed
+  types is kept as is (a long label is no longer `[REDACTED]`), and `type_listed` is decided
+  before redaction.
+- Skill 0.28.0: "Approvals" (asking before acting, waiting, deciding). SDK range widened to
+  `sessionweave-sdk>=0.13.0,<0.17`. Guide written against broker 0.39.0 and SDK 0.16.0.
+
 ## [0.38.0]
 
 Composed sessions: a user composes a session from the agent registry (coordinator, team,

@@ -69,10 +69,10 @@ def _cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, Any,
 
 def test_me_and_my_tokens(app: TestClient, capsys: pytest.CaptureFixture[str]) -> None:
     aid, token, tid = _account(app)
-    code, out, _ = _cli(["--token", token, "me"], capsys)
+    code, out, _ = _cli([f"--token={token}", "me"], capsys)
     assert code == 0 and out["account_id"] == aid
     assert [t["token_id"] for t in out["tokens"]] == [tid]
-    code, out, _ = _cli(["--token", token, "my-tokens"], capsys)
+    code, out, _ = _cli([f"--token={token}", "my-tokens"], capsys)
     assert code == 0 and [t["token_id"] for t in out["tokens"]] == [tid]
 
 
@@ -90,7 +90,7 @@ def test_my_token_create_prints_plaintext_once_and_it_works(
 ) -> None:
     aid, token, _ = _account(app)
     code, out, err = _cli(
-        ["--token", token, "my-token-create", "--label", "laptop",
+        [f"--token={token}", "my-token-create", "--label", "laptop",
          "--network-policy", "first_use", "--network", "10.0.0.0/8"], capsys,
     )
     assert code == 0, err
@@ -99,12 +99,12 @@ def test_my_token_create_prints_plaintext_once_and_it_works(
     assert out["network_policy"] == "first_use" and out["approved_networks"] == ["10.0.0.0/8"]
     assert err == ""
     # (that one is network-bound; a plain one is usable from the test client)
-    code, out, _ = _cli(["--token", token, "my-token-create", "--label", "plain"], capsys)
+    code, out, _ = _cli([f"--token={token}", "my-token-create", "--label", "plain"], capsys)
     new = out["token"]
-    code, me, _ = _cli(["--token", new, "me"], capsys)
+    code, me, _ = _cli([f"--token={new}", "me"], capsys)
     assert code == 0 and me["account_id"] == aid
     # Listing never shows a plaintext.
-    code, listed, _ = _cli(["--token", new, "my-tokens"], capsys)
+    code, listed, _ = _cli([f"--token={new}", "my-tokens"], capsys)
     assert new not in json.dumps(listed) and token not in json.dumps(listed)
 
 
@@ -113,13 +113,13 @@ def test_my_token_create_with_revoke_replaces_the_old_token(
 ) -> None:
     _, token, tid = _account(app)
     code, out, err = _cli(
-        ["--token", token, "my-token-create", "--label", "next", "--revoke", tid], capsys
+        [f"--token={token}", "my-token-create", "--label", "next", "--revoke", tid], capsys
     )
     assert code == 0, err
     assert out["revoked_token_id"] == tid
-    code, _, err = _cli(["--token", token, "me"], capsys)
+    code, _, err = _cli([f"--token={token}", "me"], capsys)
     assert code == 1 and "invalid_account_token" in err
-    code, me, _ = _cli(["--token", out["token"], "my-tokens"], capsys)
+    code, me, _ = _cli([f"--token={out["token"]}", "my-tokens"], capsys)
     old = next(t for t in me["tokens"] if t["token_id"] == tid)
     assert old["revoked_at"] is not None
 
@@ -129,10 +129,10 @@ def test_my_token_create_revoke_unknown_id_mints_nothing(
 ) -> None:
     _, token, _ = _account(app)
     code, out, err = _cli(
-        ["--token", token, "my-token-create", "--label", "x", "--revoke", "nope"], capsys
+        [f"--token={token}", "my-token-create", "--label", "x", "--revoke", "nope"], capsys
     )
     assert code == 1 and out is None and "token_not_found" in err and "nope" not in err
-    code, listed, _ = _cli(["--token", token, "my-tokens"], capsys)
+    code, listed, _ = _cli([f"--token={token}", "my-tokens"], capsys)
     assert len(listed["tokens"]) == 1
 
 
@@ -140,32 +140,32 @@ def test_my_token_revoke_and_networks(
     app: TestClient, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _, token, _ = _account(app)
-    _, made, _ = _cli(["--token", token, "my-token-create", "--label", "b"], capsys)
-    code, out, _ = _cli(["--token", token, "my-token-networks", made["token_id"]], capsys)
+    _, made, _ = _cli([f"--token={token}", "my-token-create", "--label", "b"], capsys)
+    code, out, _ = _cli([f"--token={token}", "my-token-networks", made["token_id"]], capsys)
     assert code == 0 and out == {"network_policy": "any", "approved_networks": []}
     code, out, _ = _cli(
-        ["--token", token, "my-token-networks", made["token_id"], "--policy", "approved_only",
+        [f"--token={token}", "my-token-networks", made["token_id"], "--policy", "approved_only",
          "--network", "192.0.2.0/24"], capsys,
     )
     assert code == 0 and out["network_policy"] == "approved_only"
     assert out["approved_networks"] == ["192.0.2.0/24"]
     code, out, _ = _cli(
-        ["--token", token, "my-token-networks", made["token_id"], "--no-networks"], capsys
+        [f"--token={token}", "my-token-networks", made["token_id"], "--no-networks"], capsys
     )
     assert code == 0 and out["approved_networks"] == []
-    code, out, err = _cli(["--token", token, "my-token-revoke", made["token_id"]], capsys)
+    code, out, err = _cli([f"--token={token}", "my-token-revoke", made["token_id"]], capsys)
     assert code == 0 and out is None and err == ""
-    code, _, err = _cli(["--token", made["token"], "me"], capsys)
+    code, _, err = _cli([f"--token={made['token']}", "me"], capsys)
     assert code == 1 and "invalid_account_token" in err
 
 
 def test_my_approvals_approve_deny(app: TestClient, capsys: pytest.CaptureFixture[str]) -> None:
     _, token, _ = _account(app)
-    code, out, _ = _cli(["--token", token, "my-approvals"], capsys)
+    code, out, _ = _cli([f"--token={token}", "my-approvals"], capsys)
     assert code == 0 and out == {"approvals": []}
-    code, _, err = _cli(["--token", token, "my-approve", "apr_missing"], capsys)
+    code, _, err = _cli([f"--token={token}", "my-approve", "apr_missing"], capsys)
     assert code == 1 and "approval_not_found" in err
-    code, _, err = _cli(["--token", token, "my-deny", "apr_missing"], capsys)
+    code, _, err = _cli([f"--token={token}", "my-deny", "apr_missing"], capsys)
     assert code == 1 and "approval_not_found" in err
 
 
@@ -181,7 +181,7 @@ def test_admin_command_with_account_token_only_is_a_clear_error(
     app: TestClient, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _, token, _ = _account(app)
-    code, out, err = _cli(["--token", token, "list"], capsys)
+    code, out, err = _cli([f"--token={token}", "list"], capsys)
     assert code == 1 and out is None
     assert "admin token" in err and "--admin-token" in err and token not in err
 
@@ -190,7 +190,7 @@ def test_account_token_passed_as_admin_token_is_named(
     app: TestClient, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _, token, _ = _account(app)
-    code, _, err = _cli(["--admin-token", token, "list"], capsys)
+    code, _, err = _cli([f"--admin-token={token}", "list"], capsys)
     assert code == 1 and "account token" in err and "--token" in err and token not in err
 
 
@@ -220,7 +220,7 @@ def test_admin_token_create_with_revoke(
     )
     assert code == 0, err
     assert out["revoked_token_id"] == tid and out["token"].startswith("swa_")
-    code, _, err = _cli(["--token", token, "me"], capsys)
+    code, _, err = _cli([f"--token={token}", "me"], capsys)
     assert code == 1 and "invalid_account_token" in err
     code, out2, _ = _cli(["--admin-token", ADMIN, "token-create", aid, "--label", "x",
                           "--revoke", "nope"], capsys)
@@ -244,7 +244,7 @@ def test_revoke_failure_after_mint_still_prints_the_new_token(
 
     monkeypatch.setattr(_Proxy, "request", failing)
     code, out, err = _cli(
-        ["--token", token, "my-token-create", "--label", "n", "--revoke", tid], capsys
+        [f"--token={token}", "my-token-create", "--label", "n", "--revoke", tid], capsys
     )
     assert code == 1
     assert out["token"].startswith("swa_") and "revoked_token_id" not in out

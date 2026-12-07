@@ -118,6 +118,15 @@ class Launch:
     stop_ack: asyncio.Event | None = field(default=None, repr=False)
     # Set once the launch leaves ``pending`` (started, joined or final).
     settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    # Approvals: the definition's mode and types (from the stored definition at
+    # launch; ``auto`` for a TOML profile) and the live override (``definition``,
+    # ``auto`` or ``always``) a decider may set.
+    approval_definition_mode: str = "auto"
+    approval_types: tuple[str, ...] = ()
+    approval_mode: str = "definition"
+    # Who set the override (``{"role", "account_id"}``), None without one: an
+    # opted-in coordinator may lift (``definition``) only an override it set.
+    approval_mode_by: dict[str, Any] | None = None
 
     def public(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -205,6 +214,37 @@ class LaunchManager:
         self.reconnect_grace_s = reconnect_grace_from_env()
         # Told of joins and final statuses (the composition manager).
         self.observer: LaunchObserver | None = None
+        # ``always`` overrides the operator (supervisor, admin) set, per
+        # (session, profile): applied to every new launch of that profile in
+        # that session, on any machine (a restart, a replace, a fresh
+        # agents_launch), so the coordinator cannot shed them by launching the
+        # agent again. Only the restrictive ``always`` is kept (an operator's
+        # ``auto`` is for that launch only). RAM only.
+        self._operator_overrides: dict[tuple[str, str], dict[str, Any]] = {}
+
+    # --- approval overrides ---
+
+    @staticmethod
+    def _override_key(lch: Launch) -> tuple[str, str]:
+        return (lch.session_id, lch.profile_id)
+
+    def record_operator_always(self, lch: Launch, by: dict[str, Any]) -> None:
+        """An operator, supervisor or admin set ``always`` on ``lch``: new
+        launches of its profile in its session (any machine) start with it."""
+        self._operator_overrides[self._override_key(lch)] = dict(by)
+
+    def clear_operator_always(self, lch: Launch) -> None:
+        """An operator, supervisor or admin set another mode on ``lch``: new
+        launches of its profile start without the recorded ``always``."""
+        self._operator_overrides.pop(self._override_key(lch), None)
+
+    def operator_always(self, lch: Launch) -> dict[str, Any] | None:
+        """Who set the recorded ``always`` for ``lch``'s profile in its session."""
+        return self._operator_overrides.get(self._override_key(lch))
+
+    def _forget_overrides(self, session_id: str) -> None:
+        for k in [k for k in self._operator_overrides if k[0] == session_id]:
+            del self._operator_overrides[k]
 
     # --- queries ---
 
@@ -238,12 +278,16 @@ class LaunchManager:
         broker_url: str | None,
         owner_name: str | None,
         coordinator_of: str | None = None,
+        approval_override: tuple[str, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """Reserve a slot, mint the credential and send the order (the caller
         has checked the coordinator right). ``coordinator_of``: the launch of a
         composition's coordinator (the order says so; joining makes the agent
         the session's coordinator). In a composed session only the owner's
-        machines are candidates."""
+        machines are candidates. ``approval_override``: the approval mode
+        override and its setter carried over from a restarted member; an
+        ``always`` the operator recorded for this profile in this session wins
+        over it."""
         task, sel = _parse_body(body)
         self._prune()
         sid = sess.session_id
@@ -286,11 +330,29 @@ class LaunchManager:
             as_coordinator=coordinator_of is not None, composition_id=coordinator_of,
             **self._launchers.owner_fields(lnc.owner_account_id, lnc.owner_name, sess),
         )
+        recorded = self.operator_always(lch)
+        if recorded is not None:
+            approval_override = ("always", recorded)
+        if approval_override is not None:
+            lch.approval_mode = approval_override[0]
+            lch.approval_mode_by = None if approval_override[1] is None \
+                else dict(approval_override[1])
         self._launches[launch_id] = lch
         lch.timer = asyncio.get_running_loop().call_later(
             self.join_timeout_s, self._on_timeout, launch_id
         )
         self._account_event(lch, "agent.launched")
+        from sessionweave.launchers import owner_key  # import cycle
+
+        mode, types = await self._approval_of(owner_key(lnc), lch.launcher_key, prof["id"])
+        lch.approval_definition_mode, lch.approval_types = mode, types
+        if lch.status != "pending":
+            # Stopped or failed while the definition was read: send no order.
+            return {
+                "launch_id": launch_id, "status": lch.status,
+                "launcher_id": lch.launcher_id, "machine": lch.machine,
+                "owner": lch.owner, "own": lch.own,
+            }
         order: dict[str, Any] = {
             "type": "launch",
             "launch_id": launch_id,
@@ -326,6 +388,37 @@ class LaunchManager:
             "launcher_id": lch.launcher_id, "machine": lch.machine,
             "owner": lch.owner, "own": lch.own,
         }
+
+    async def _approval_of(
+        self, owner: str, launcher_key: str | None, profile_id: str
+    ) -> tuple[str, tuple[str, ...]]:
+        """The approval mode and types of a launch, from the stored definition
+        of (launch owner, launcher key, profile id): a valid row gives its own;
+        a row present but rejected or invalid gives ``always`` (fail closed); no
+        row (a TOML profile, a v1 launcher, no DB) gives ``auto``."""
+        from sessionweave.definitions import DefinitionError, normalise_approval
+
+        store = getattr(self._deps, "machines", None)
+        if store is None or launcher_key is None:
+            return "auto", ()
+        try:
+            row = await store.get_definition(owner, launcher_key, profile_id)
+        except ToolError as exc:
+            if exc.code is ErrorCode.DEFINITION_NOT_FOUND:
+                return "auto", ()
+            log.warning("approval of %s/%s unreadable (%s): always", launcher_key,
+                        profile_id, exc.code.value)
+            return "always", ()
+        except Exception:
+            log.exception("approval of %s/%s unreadable: always", launcher_key, profile_id)
+            return "always", ()
+        if row.state == "rejected":
+            return "always", ()
+        try:
+            appr = normalise_approval(row.definition.get("approval", {}))
+        except DefinitionError:
+            return "always", ()
+        return str(appr["mode"]), tuple(str(t) for t in appr["types"])
 
     # --- join (called by session_join with a launch credential) ---
 
@@ -592,12 +685,14 @@ class LaunchManager:
         # Records stay (final) until pruned, so a reconnecting launcher that
         # still reports one is told session_ended.
         self._stop_session(session_id, "session_ended")
+        self._forget_overrides(session_id)
         self._deps.compositions.on_session_ended(session_id, reason)
 
     def session_cold(self, session_id: str) -> None:
         """A persisted session left RAM (idle TTL): it can be resumed, but its
         launched agents are stopped rather than left running unsupervised."""
         self._stop_session(session_id, "session_cold")
+        self._forget_overrides(session_id)
         self._deps.compositions.on_session_ended(session_id, "session_cold")
 
     def _stop_session(self, session_id: str, reason: str) -> None:
@@ -650,6 +745,12 @@ class LaunchManager:
         lch.ended_at = time.monotonic()
         lch.settled.set()
         self._cancel_timer(lch)
+        approvals = getattr(self._deps, "approvals", None)
+        if approvals is not None:
+            try:
+                approvals.cancel_for_launch(lch.launch_id)
+            except Exception:
+                log.exception("could not cancel the approvals of %s", lch.launch_id)
         self._release_slot(lch)
         sess = self._deps.registry.get(lch.session_id)
         if sess is not None:

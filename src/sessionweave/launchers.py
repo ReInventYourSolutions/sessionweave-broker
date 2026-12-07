@@ -88,7 +88,9 @@ KNOWN_CAPABILITIES = frozenset({"definitions", "browse", "processes"})
 # capabilities they are kept in config mode and without a persistence DB.
 # ``composition``: honours ``coordinator: true`` launch orders (coordinator
 # tools for the agent) and serves ``report_info`` / ``report_read``.
-KNOWN_FEATURES = frozenset({"composition"})
+# ``approvals``: understands the definition's ``approval`` ``{mode, types}``
+# (a launcher without it only knows the legacy ``{policy, patterns}``).
+KNOWN_FEATURES = frozenset({"composition", "approvals"})
 # Owner key of open-mode (ownerless) launchers, machines and definitions.
 OPEN_OWNER = ""
 # Requests relayed to a launcher (remote browse, process list): how long the

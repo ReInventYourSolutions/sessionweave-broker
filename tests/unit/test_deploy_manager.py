@@ -367,3 +367,33 @@ async def test_access_warnings_shown_at_deploy(tmp_path: Path) -> None:
         assert row.warnings == [LIST_IS_GUIDANCE, "launcher's own"]
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_launcher_without_approvals_after_the_check_is_not_sent_by_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The launcher read at the start of the deploy had the feature; the one the frame
+    would go to (re-fetched after the store write) lacks it: the row is rejected with
+    the upgrade text and nothing is sent."""
+    store, machines, dm = await _setup(tmp_path)
+    try:
+        sent: list[object] = []
+
+        async def send_json(frame: object) -> None:
+            sent.append(frame)
+
+        new = SimpleNamespace(v2=SimpleNamespace(features=frozenset({"approvals"})),
+                              profiles={}, running={}, launcher_id="l1")
+        old = SimpleNamespace(v2=SimpleNamespace(features=frozenset()), launcher_id="l1",
+                              conn=SimpleNamespace(send_json=send_json))
+        monkeypatch.setattr(dm._launchers, "by_key", lambda *_a: new)
+        monkeypatch.setattr(dm, "_ready_launcher", lambda *_a: old)
+        raw = {**_DEF, "approval": {"mode": "by_type", "types": ["creating files"]}}
+        out = await dm.deploy(OPEN_OWNER, KEY, "obs", raw)
+        assert sent == []
+        assert out["state"] == "rejected"
+        row = await machines.get_definition(OPEN_OWNER, KEY, "obs")
+        assert row.state == "rejected" and "upgrade the Runner" in row.problems[0]
+    finally:
+        await store.close()

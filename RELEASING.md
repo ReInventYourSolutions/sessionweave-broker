@@ -10,7 +10,7 @@ releases no longer start it, to save Actions minutes.
 
 ## Python SDK dependency
 
-The broker depends on `sessionweave-sdk` (`pyproject.toml`, range `>=0.13.0,<0.16`); `/sdk`
+The broker depends on `sessionweave-sdk` (`pyproject.toml`, range `>=0.13.0,<0.17`); `/sdk`
 renders the installed SDK's README. It comes from PyPI. A new SDK minor needs the range
 bumped here.
 

@@ -44,6 +44,10 @@ _INTERVENE = ("the coordinator's `participant_token`, or the operator's `token` 
 _COMP_COORD = ("`participant_token`: the composition coordinator's participant token "
                "(or the Bearer header)")
 
+_DECIDER = ("`token`: a decider: the session's creator token, a supervisor token, the owning "
+            "account's token or the admin token (or the Bearer header); a composition's "
+            "coordinator's participant token when it sets `coordinator_approvals`")
+
 CREDENTIALS: dict[str, str] = {
     "session_create": "none on an open broker; in account mode an account token "
                       "(`account_token` or the Bearer header)",
@@ -116,6 +120,13 @@ CREDENTIALS: dict[str, str] = {
     "composition_extend": _INTERVENE,
     "composition_update": _INTERVENE + " (the end condition: the operator only)",
     "composition_pause": _INTERVENE,
+    "approval_request": "`participant_token`: the launched agent's own participant token (or "
+                        "the Bearer header)",
+    "approval_wait": "`participant_token`: the requesting agent's participant token, or a "
+                     "decider's credential (or the Bearer header)",
+    "approval_list": _DECIDER,
+    "approval_decide": _DECIDER,
+    "approval_mode": _DECIDER,
     "composition_resume": _INTERVENE + " (the coordinator resumes only its own pause)",
 }
 
@@ -126,6 +137,7 @@ GROUPS: list[tuple[str, tuple[str, ...]]] = [
     ("Administration", ("admin_",)),
     ("Machines and definitions", ("machine", "definition_deploy", "definition_remove")),
     ("Composed sessions", ("composition_", "definition_template")),
+    ("Approvals", ("approval_",)),
 ]
 
 

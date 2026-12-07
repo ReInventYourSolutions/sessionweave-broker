@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: SessionWeave Relay
-  version: "0.38.0"
+  version: "0.39.0"
   description: |
     SessionWeave is a transport-agnostic rendezvous for multi-agent
     collaboration. The relay brokers messages between participants
@@ -64,6 +64,14 @@ tags:
       launches only the coordinator; the coordinator launches the team. The
       coordinator's report stays on its machine (only metadata is stored).
       Needs the broker's persistence DB.
+  - name: approvals
+    description: |
+      Approval requests of launched agents (cooperative: the agent asks before it acts;
+      nothing intercepts operations). The agent's participant token asks and reads;
+      deciders (creator token, supervisor token, owner account token, admin token; a
+      composition's coordinator participant token when the composition sets
+      coordinator_approvals) list, approve, deny and switch a running agent's mode.
+      Requests live in broker RAM.
   - name: machines
     description: |
       Machines (protocol v2 launchers), their deployed agent definitions, remote
@@ -556,8 +564,52 @@ components:
                 - composition_limit
                 - member_still_stopping
                 - launch_failed
+                - approval_decided
+                - approval_forbidden
+                - approval_not_launched_agent
+                - approval_pending_limit
+                - approval_invalid
             message:
               type: string
+    ApprovalRequest:
+      type: object
+      required: [request_id, session_id, launch_id, participant_id, profile_id, machine, type, type_listed, description, status, created_at_ms, expires_at_ms]
+      description: |
+        One approval request. `description` is at most 2000 characters and `reason` at most 500; both have secret-like
+        values redacted. Only `approved` means the agent may go ahead.
+      properties:
+        request_id: { type: string, pattern: '^agr_[0-9a-f]{16}$' }
+        session_id: { type: string }
+        launch_id: { type: string }
+        participant_id: { type: string }
+        profile_id: { type: string }
+        machine: { type: string }
+        type: { type: string, minLength: 1, maxLength: 100 }
+        type_listed: { type: boolean, description: "The type is one of the definition's types (mode by_type)" }
+        description: { type: string, maxLength: 2000 }
+        status: { type: string, enum: [pending, approved, denied, expired, cancelled] }
+        created_at_ms: { type: integer }
+        expires_at_ms: { type: integer }
+        decided_at_ms: { type: integer, nullable: true }
+        decided_by:
+          type: object
+          nullable: true
+          description: "`mode`: approved because the agent's mode is (or was switched to) `auto`. Null for expired and cancelled."
+          properties:
+            role: { type: string, enum: [operator, supervisor, coordinator, admin, mode] }
+            account_id: { type: string, nullable: true }
+        reason: { type: string, nullable: true, maxLength: 500 }
+    ApprovalAgent:
+      type: object
+      required: [launch_id, participant_id, profile_id, machine, definition_mode, types, mode]
+      properties:
+        launch_id: { type: string }
+        participant_id: { type: string }
+        profile_id: { type: string }
+        machine: { type: string }
+        definition_mode: { type: string, enum: [auto, by_type, always], description: "From the stored definition's latest saved revision" }
+        types: { type: array, items: { type: string } }
+        mode: { type: string, enum: [definition, auto, always], description: "The runtime override; effective mode = definition_mode when `definition`" }
     AgentRef:
       type: object
       additionalProperties: false
@@ -585,6 +637,7 @@ components:
             time_limit_s: { type: integer, nullable: true, minimum: 60, maximum: 86400, description: "Only with ends_by_itself (SW_COMPOSITION_MIN_TIME_LIMIT_S lowers the minimum)" }
             grace_s: { type: integer, minimum: 30, maximum: 3600, default: 120 }
         session_config: { type: object, additionalProperties: { type: integer }, description: "Integer session settings (as SessionConfig, without the persistence_* fields); ranges are checked as for POST /v1/sessions" }
+        coordinator_approvals: { type: boolean, default: false, description: "true lets the coordinator decide its members' approval requests (never its own; mode always or definition, never auto)" }
     ReportMeta:
       type: object
       description: What the broker records of a delivered report (never its text).
@@ -687,7 +740,9 @@ components:
         coordinator_capable: { type: boolean, description: "The profile can coordinate a session (be a composition's coordinator)" }
         running: { type: integer }
         status: { type: string, enum: [idle, in_session, offline, not_deployed] }
-        approval_policy: { type: string, enum: [auto, listed, always], nullable: true }
+        approval_policy: { type: string, enum: [auto, by_type, always], nullable: true, description: "The approval mode (kept for older Cockpits; use approval_mode)" }
+        approval_mode: { type: string, enum: [auto, by_type, always], nullable: true }
+        approval_types: { type: array, items: { type: string }, description: "The operation types of mode by_type; empty otherwise" }
         observer_as_root: { type: boolean, description: "The deployed definition runs this observer as root (false for a TOML profile)" }
         run_as: { type: string, nullable: true, description: "The machine user the deployed definition runs as; null: the launcher's own user" }
         warnings: { type: array, items: { type: string, maxLength: 300 }, maxItems: 20, description: "What the launcher published with the profile (e.g. shared runtime state)" }
@@ -728,8 +783,8 @@ components:
         the machine's bubblewrap sandbox (`outside_ceiling`) and is refused for the
         cline runtime; `run_as` is never `root` or the launcher's install user
         `sessionweave`; an observer on a `--root` launcher running as root needs
-        `run_as` (a non-root machine user) or `observer_as_root`. Command entries and
-        approval patterns start with a command, never an option (`-`). A `privileged`
+        `run_as` (a non-root machine user) or `observer_as_root`. Command entries
+        start with a command, never an option (`-`). A `privileged`
         entry allows exactly the options it spells: list each option used
         (`journalctl -u`, `journalctl -n`).
 
@@ -738,7 +793,7 @@ components:
         list is guidance, not a security limit. Both kinds default to commands `shell`
         and may use any mode and command (an empty `list`, without allow and privileged
         entries, means no commands: no sandbox needed, a host list allowed). An
-        observer (or approval `always`) is read-only: with commands (`shell` or `list`)
+        observer is read-only: with commands (`shell` or `list`)
         it needs the sandbox (every agent of a `--local` launcher; on `--root` an
         observer on a machine with bubblewrap), else it is refused with "read-only
         can't be guaranteed without the OS sandbox ..." (install bubblewrap, or set
@@ -763,16 +818,17 @@ components:
         `.mcp.json`, `opencode.json(c)`, `.opencode`, `.clinerules`, `.cline`,
         `.agents`, `.cursorrules`, `.windsurfrules`, `CLAUDE.md`, `CLAUDE.local.md`,
         `AGENTS.md`); `.`, `**`, `src/**`, `*.py` are fine, `.git`, `**/AGENTS.md`,
-        `*.md` are refused (also with approval `always`).
+        `*.md` are refused (whatever the approval mode).
 
-        Approval `listed` with patterns is refused for every agent, whatever its kind,
-        runtime and commands, until approvals ship: "listed approvals aren't available
-        yet: use approval 'auto' or 'always'" (`invalid_request`; a command list is
-        guidance, so it can't keep a listed operation from running). `listed` without
-        patterns asks nothing and is accepted, like `auto`.
+        Approval is `{mode, types}`: mode `auto` (default), `by_type` (1 to 20 `types`,
+        each 1 to 100 printable characters, unique ignoring case) or `always`. It is
+        cooperative and changes no permission. The old `{policy, patterns}` is accepted
+        for `auto` only (read as `auto`); `listed` and `always` are refused
+        (`invalid_request`): "save the definition again with approval.mode". A launcher
+        without the `approvals` feature takes mode `auto` only (409
+        `launcher_capability_missing` for the others).
 
-        Network: a host list (also `[]`) needs commands mode `none` (or approval
-        `always`): a shell or a command list reaches any host. Hosts are lowercase
+        Network: a host list (also `[]`) needs commands mode `none`: a shell or a command list reaches any host. Hosts are lowercase
         names, `*.name` (not on a bare TLD) or `name:port`; no IPv6 literals. File
         globs are relative to the workdir: no leading `/`, no `~`, no `..`, no braces
         or backslashes, no leading or trailing spaces. `observe.sources`/`logs` hold no
@@ -816,8 +872,10 @@ components:
         approval:
           type: object
           properties:
-            policy: { type: string, enum: [auto, listed, always], default: auto, description: "listed with patterns is refused until approvals ship (use auto or always)" }
-            patterns: { type: array, maxItems: 100, items: { type: string, maxLength: 200 } }
+            mode: { type: string, enum: [auto, by_type, always], default: auto }
+            types: { type: array, maxItems: 20, items: { type: string, minLength: 1, maxLength: 100 }, description: "Required (at least one) for by_type; empty otherwise" }
+            policy: { type: string, enum: [auto], deprecated: true, description: "Old shape: only auto is accepted (listed and always are refused); do not combine with mode/types" }
+            patterns: { type: array, maxItems: 100, items: { type: string }, deprecated: true, description: "Old shape: checked and dropped" }
         instructions: { type: string, description: Standing instructions (at most 16 KiB UTF-8) }
         max_instances: { type: integer, minimum: 1, maximum: 32 }
         visibility: { type: string, enum: [personal, general], nullable: true }
@@ -2003,6 +2061,163 @@ paths:
         '502': { description: "launcher_bad_reply", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '503': { description: "definitions_unavailable (no persistence DB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '504': { description: launcher_timeout, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/sessions/{sid}/approvals:
+    post:
+      tags: [approvals]
+      summary: Ask for approval (launched agent)
+      description: |
+        The launched agent's participant token only. Cooperative: nothing stops an operation the agent does not ask about.
+        `approved` at once when the agent's effective mode is `auto` (no account event), else `pending` for
+        `SW_APPROVAL_TIMEOUT_S` (default 1800 s, 5..86400) and then `expired`. At most `SW_APPROVAL_PENDING_MAX` (5) pending
+        and 60 requests per rolling 60 s per agent (429 `approval_pending_limit`). The body is at most 16 KiB; unknown keys are refused.
+        Requests live in broker RAM: a restart forgets them (`approval_not_found`: the agent must not do it).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [type, description]
+              properties:
+                type: { type: string, minLength: 1, maxLength: 100 }
+                description: { type: string, minLength: 1, maxLength: 2000, description: "What the agent is about to do and why; never secrets" }
+      responses:
+        '201': { description: "The request", content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } } }
+        '400': { description: "approval_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "approval_not_launched_agent (anyone but a participant whose joined launch is in the session), permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "approval_pending_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      tags: [approvals]
+      summary: List approval requests and agent modes (decider)
+      description: |
+        A decider: creator token, supervisor token, owner account token or admin token; or a composition's coordinator (its
+        participant token) when the composition sets `coordinator_approvals`. `state=pending` (default) or `all`
+        (every request still kept: final ones for an hour, at most 500 per session). Oldest first. `agents` are the session's
+        running launches with their modes.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [pending, all], default: pending } }
+      responses:
+        '200': { description: "Requests and agents", content: { application/json: { schema: { type: object, properties: { requests: { type: array, items: { $ref: '#/components/schemas/ApprovalRequest' } }, agents: { type: array, items: { $ref: '#/components/schemas/ApprovalAgent' } } } } } } }
+        '400': { description: "approval_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "approval_forbidden (not a decider), permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/sessions/{sid}/approvals/{rid}:
+    get:
+      tags: [approvals]
+      summary: Read an approval request (long-poll)
+      description: |
+        The requesting agent (its own requests only) or a decider (creator, supervisor, owner account or admin token; or a
+        composition's coordinator, its participant token, when the composition sets `coordinator_approvals`: any of the
+        session's requests). While `pending`, waits up to `wait` seconds (0..30,
+        default 0) for the outcome. Only `approved` means the agent may go ahead; `denied`, `expired`, `cancelled` or any
+        error (including `approval_not_found` after a broker restart) means it must not.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+        - { name: rid, in: path, required: true, schema: { type: string } }
+        - { name: wait, in: query, required: false, schema: { type: number, minimum: 0, maximum: 30, default: 0 } }
+      responses:
+        '200': { description: "The request", content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } } }
+        '400': { description: "approval_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "approval_forbidden (not a decider), permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "approval_not_found (unknown, another session's, pruned or forgotten after a restart), session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/sessions/{sid}/approvals/{rid}/approve:
+    post:
+      tags: [approvals]
+      summary: Approve a pending request (decider)
+      description: |
+        Creator token, supervisor token, owner account token or admin token; or a composition's coordinator (its participant
+        token) when the composition sets `coordinator_approvals`, for the other agents' requests (never its own). Exactly
+        one of two racing decisions wins; the
+        other gets 409 `approval_decided`. The agent gets the session event `approval.decided`; the owner account gets the
+        account event `approval.decided` (no description).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+        - { name: rid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 500 }
+      responses:
+        '200': { description: "The decided request", content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } } }
+        '400': { description: "approval_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "approval_forbidden (not a decider), permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "approval_not_found (unknown, another session's, pruned or forgotten after a restart), session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "approval_decided (not pending any more)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/sessions/{sid}/approvals/{rid}/deny:
+    post:
+      tags: [approvals]
+      summary: Deny a pending request (decider)
+      description: As approve (the same deciders, the opted-in coordinator included), with the outcome `denied`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+        - { name: rid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 500 }
+      responses:
+        '200': { description: "The decided request", content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } } }
+        '400': { description: "approval_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "approval_forbidden (not a decider), permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "approval_not_found (unknown, another session's, pruned or forgotten after a restart), session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "approval_decided (not pending any more)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/sessions/{sid}/launches/{launch_id}/approval-mode:
+    put:
+      tags: [approvals]
+      summary: Switch a running agent's approval mode (decider)
+      description: |
+        `definition` (follow the stored definition), `auto` (approve every request at once; the pending ones are approved with
+        `decided_by.role` `mode`) or `always` (every operation needs a decision). The types never change. Cooperative: an
+        `always` override does not stop root commands of an `auto` definition. An unknown or not running launch is 404
+        `launch_not_found`. The owner account gets the account event `approval.mode`. Deciders: creator, supervisor, owner
+        account or admin token; or a composition's coordinator (its participant token) when the composition sets
+        `coordinator_approvals`: it may set `always`, or `definition` when the agent's definition is not `auto` and only
+        over an override it set itself (an operator's, supervisor's or admin's override stays: `approval_forbidden`);
+        never `auto`, never its own mode.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+        - { name: launch_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: { type: string, enum: [definition, auto, always] }
+      responses:
+        '200': { description: "The agent entry", content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalAgent' } } } }
+        '400': { description: "approval_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "approval_forbidden (not a decider), permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "launch_not_found (not in the session or not running), session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/compositions:
     post:
