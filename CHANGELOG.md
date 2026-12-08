@@ -13,8 +13,13 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   as a failed tick and slept a whole interval while the shutdown waited on it. Every write
   transaction now goes through `persistence.write_tx`, which keeps the original exception
   and also rolls back a transaction cancelled on its `BEGIN` (or, for session deletes and
-  event writes, cancelled anywhere: they rolled back only on `Exception`). The sweep loop
-  also stops when its task was cancelled even if a tick hid the cancellation.
+  event writes, cancelled anywhere: they rolled back only on `Exception`). A ROLLBACK that
+  fails while the transaction is still open is raised. The sweep loop also stops (before
+  the prune tick and before sleeping) when its task was cancelled even if an await hid it.
+- **Shutdown order:** the lifespan awaits the cancelled composition and approval background
+  tasks and the sweep loop, then drains the registry (which awaits its pending store
+  writes), and closes the store last; `PersistenceStore.close()` waits for the write
+  transaction in flight.
 
 ## [0.39.0] - 2026-12-07
 

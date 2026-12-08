@@ -102,11 +102,14 @@ async def write_tx(
     already queued on aiosqlite's worker thread and still runs, in order, before
     the ROLLBACK queued here. So a cancel on ``begin`` still opens the
     transaction (BEGIN sits inside the ``try`` so it is rolled back), and a
-    cancel on ``COMMIT`` still commits, leaving the ROLLBACK nothing to roll
-    back. Its "no transaction is active" error must not replace the original
-    exception: a ``CancelledError`` turned into an ``OperationalError`` is
-    swallowed by callers that log ordinary errors (the sweep loop did, and the
-    lifespan shutdown then waited on it forever)."""
+    cancel during ``COMMIT`` may still have committed: cancelled is not the
+    same as not written. The ROLLBACK then has nothing to roll back, and its
+    "no transaction is active" error must not replace the original exception:
+    a ``CancelledError`` turned into an ``OperationalError`` is swallowed by
+    callers that log ordinary errors (the sweep loop did, and the lifespan
+    shutdown then waited on it forever). A ROLLBACK that fails while the
+    transaction is still open is raised (the connection is stuck), and a
+    closed connection (aiosqlite's ``ValueError``) keeps the original too."""
     try:
         await conn.execute(begin)
         yield
@@ -114,9 +117,19 @@ async def write_tx(
     except BaseException:
         try:
             await conn.execute("ROLLBACK")
+        except ValueError:
+            pass  # connection closed: nothing to roll back on
         except aiosqlite.Error:
-            pass  # nothing left to roll back: re-raise what got us here
+            if _in_transaction(conn):
+                raise
         raise
+
+
+def _in_transaction(conn: aiosqlite.Connection) -> bool:
+    try:
+        return conn.in_transaction
+    except ValueError:  # closed
+        return False
 
 
 class PersistenceStore:
@@ -148,13 +161,16 @@ class PersistenceStore:
             self._read_pool.append(conn)
 
     async def close(self) -> None:
-        if self._write_conn is not None:
-            try:
-                await self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except aiosqlite.Error:
-                pass
-            await self._write_conn.close()
-            self._write_conn = None
+        # Under the write lock: a transaction in flight finishes (COMMIT or
+        # ROLLBACK) before the connection goes away.
+        async with self._write_tx_lock:
+            if self._write_conn is not None:
+                try:
+                    await self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except aiosqlite.Error:
+                    pass
+                await self._write_conn.close()
+                self._write_conn = None
         for conn in self._read_pool:
             await conn.close()
         self._read_pool = []

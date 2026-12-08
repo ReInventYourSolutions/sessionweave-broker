@@ -12,6 +12,7 @@ to sleep for the whole interval, so ``await sweep_task`` hung the shutdown.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from sessionweave.compositions import CompositionStore
 from sessionweave.config import load_deployment_defaults
 from sessionweave.connections import ConnectionManager
 from sessionweave.machines import MachineStore
-from sessionweave.persistence import PersistenceStore
+from sessionweave.persistence import PersistenceStore, write_tx
 from sessionweave.registry import SessionRegistry
 
 
@@ -144,3 +145,135 @@ async def test_cancelled_write_tx_raises_cancelled_and_leaves_no_tx(
     conn.execute = orig
     await _no_open_tx(store)
     await op(store)  # the next write transaction starts cleanly
+
+
+def _fail_rollback(store: PersistenceStore, exc: BaseException) -> None:
+    """Make ROLLBACK raise ``exc`` without running (the transaction stays open)."""
+    conn = store._write_conn
+    assert conn is not None
+    orig = conn.execute
+
+    def execute(stmt: str, *args: Any) -> Any:
+        if stmt == "ROLLBACK":
+            async def boom() -> None:
+                raise exc
+            return boom()
+        return orig(stmt, *args)
+
+    conn.execute = execute  # type: ignore[method-assign]
+
+
+async def test_write_tx_raises_a_failed_rollback_that_leaves_the_tx_open(store) -> None:
+    conn = store._write_conn
+    _fail_rollback(store, sqlite3.OperationalError("disk I/O error"))
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O") as info:
+        async with write_tx(conn):
+            raise RuntimeError("body failed")
+    assert isinstance(info.value.__context__, RuntimeError)
+    assert conn.in_transaction
+    await type(conn).execute(conn, "ROLLBACK")
+
+
+async def test_write_tx_keeps_the_original_error_when_the_connection_closed(store) -> None:
+    conn = store._write_conn
+    _fail_rollback(store, ValueError("Connection closed"))
+    with pytest.raises(RuntimeError, match="body failed"):
+        async with write_tx(conn):
+            raise RuntimeError("body failed")
+    await type(conn).execute(conn, "ROLLBACK")
+
+
+async def test_close_waits_for_the_write_transaction_in_flight(store) -> None:
+    conn = store._write_conn
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def writer() -> None:
+        async with store._write_tx_lock, write_tx(conn):
+            await conn.execute("CREATE TABLE t (x INTEGER)")
+            entered.set()
+            await release.wait()
+            await conn.execute("INSERT INTO t VALUES (1)")
+
+    w = asyncio.create_task(writer())
+    await entered.wait()
+    closing = asyncio.create_task(store.close())
+    await asyncio.sleep(0.05)
+    assert not closing.done() and store._write_conn is conn
+    release.set()
+    await asyncio.wait_for(asyncio.gather(w, closing), timeout=5)
+    assert store._write_conn is None
+    reopened = PersistenceStore(store._path)
+    await reopened.init(pool_size=1)
+    try:
+        async with reopened._read_pool[0].execute("SELECT x FROM t") as cur:
+            assert [tuple(r) async for r in cur] == [(1,)]
+    finally:
+        await reopened.close()
+
+
+async def test_sweep_loop_skips_the_tick_when_the_sweep_masks_the_cancel(
+    store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+
+    async def sweep_once(self: SessionRegistry, **kw: Any) -> int:
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            raise RuntimeError("masked") from None
+        return 0
+
+    ticks: list[int] = []
+
+    async def tick(now_ms: int) -> None:
+        ticks.append(now_ms)
+
+    monkeypatch.setattr(SessionRegistry, "sweep_expired_once", sweep_once)
+    loop = asyncio.create_task(_registry(store).sweep_expired_loop(
+        interval_seconds=3600, safety_seconds=0, on_tick=tick))
+    await started.wait()
+    loop.cancel()
+    await asyncio.wait({loop}, timeout=5)
+    assert loop.done() and ticks == []
+
+
+def test_lifespan_closes_the_store_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown order: cancelled background tasks finish, the registry drains,
+    then the store closes."""
+    from starlette.testclient import TestClient
+
+    from sessionweave.server import build_app
+
+    monkeypatch.setenv("SW_PERSISTENCE_DB_PATH", str(tmp_path / "life.db"))
+    order: list[str] = []
+    orig_close, orig_shutdown = PersistenceStore.close, SessionRegistry.shutdown
+
+    async def close(self: PersistenceStore) -> None:
+        order.append("store.close")
+        await orig_close(self)
+
+    async def shutdown(self: SessionRegistry, reason: str = "server_shutdown") -> None:
+        await orig_shutdown(self, reason)
+        order.append("registry.shutdown")
+
+    monkeypatch.setattr(PersistenceStore, "close", close)
+    monkeypatch.setattr(SessionRegistry, "shutdown", shutdown)
+    app = build_app()
+    with TestClient(app) as tc:
+        async def spawn() -> None:
+            async def background() -> None:
+                try:
+                    await asyncio.sleep(3600)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.05)  # e.g. a ROLLBACK still in flight
+                    order.append("background")
+                    raise
+            task = asyncio.create_task(background())
+            app.state.tool_deps.compositions._tasks.add(task)
+
+        assert tc.portal is not None
+        tc.portal.call(spawn)
+    assert order == ["background", "registry.shutdown", "store.close"]

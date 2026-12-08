@@ -53,6 +53,13 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def _cancel_requested() -> bool:
+    """Whether the current task has a pending cancel request, even one that an
+    await inside it caught and turned into an ordinary error."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 def _isoformat(dt: datetime) -> str:
     return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -640,6 +647,11 @@ class SessionRegistry:
                 raise
             except Exception:
                 pass
+            # A cancel that some await turned into an ordinary error would
+            # otherwise be lost: no prune tick, and no sleep holding the
+            # shutdown for a whole interval, once the task is being cancelled.
+            if _cancel_requested():
+                return
             if on_tick is not None:
                 try:
                     await on_tick(int(_time.time() * 1000))
@@ -647,11 +659,7 @@ class SessionRegistry:
                     raise
                 except Exception as exc:
                     logger.warning("periodic tick failed: %s", type(exc).__name__)
-            # A cancel that some await turned into an ordinary error would
-            # otherwise be lost here and the sleep below would hold the
-            # shutdown for a whole interval.
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
+            if _cancel_requested():
                 return
             try:
                 await asyncio.sleep(interval_seconds)
@@ -665,6 +673,10 @@ class SessionRegistry:
                 await self._loop_task
             except asyncio.CancelledError:
                 pass
+        # Store writes tick() scheduled (hot -> cold): finish before the
+        # lifespan closes the store.
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
         ended = list(self._sessions.values())
         for sess in ended:
             sess.broadcast_session_ended(reason=reason)

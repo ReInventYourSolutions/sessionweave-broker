@@ -490,14 +490,17 @@ class ApprovalManager:
             else:
                 self._spawn(self._account(req, "approval.decided", self._decided_data(req)))
 
-    def cancel_timers(self) -> None:
-        """Cancel every expiry timer and background task (shutdown)."""
-        for task in list(self._tasks):
+    def cancel_timers(self) -> list[asyncio.Task[None]]:
+        """Cancel every expiry timer and background task (shutdown); returns the
+        cancelled tasks, which the caller awaits before closing the store."""
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
         for req in self._requests.values():
             if req.timer is not None:
                 req.timer.cancel()
                 req.timer = None
+        return tasks
 
     # --- internals ---
 

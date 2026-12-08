@@ -2876,23 +2876,28 @@ def build_app() -> Starlette:
                 )
             )
         app.state.persistence_store = store
-        async with AsyncExitStack() as stack:
-            await registry.start()
-            stack.push_async_callback(_drain_registry, registry, state)
-            await stack.enter_async_context(mcp_app.router.lifespan_context(mcp_app))
-            try:
-                yield
-            finally:
-                tool_deps.compositions.cancel_timers()
-                tool_deps.approvals.cancel_timers()
-                if sweep_task is not None:
-                    sweep_task.cancel()
-                    try:
-                        await sweep_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                if store is not None:
-                    await store.close()
+        try:
+            async with AsyncExitStack() as stack:
+                await registry.start()
+                stack.push_async_callback(_drain_registry, registry, state)
+                await stack.enter_async_context(mcp_app.router.lifespan_context(mcp_app))
+                try:
+                    yield
+                finally:
+                    # Everything that may write to the store stops first.
+                    background = [
+                        *tool_deps.compositions.cancel_timers(),
+                        *tool_deps.approvals.cancel_timers(),
+                    ]
+                    if sweep_task is not None:
+                        sweep_task.cancel()
+                        background.append(sweep_task)
+                    await asyncio.gather(*background, return_exceptions=True)
+        finally:
+            # Last, after the registry drained (its shutdown awaits its own
+            # store writes).
+            if store is not None:
+                await store.close()
 
     cors_cfg = CORSConfig.from_env(os.environ)
     app = Starlette(
