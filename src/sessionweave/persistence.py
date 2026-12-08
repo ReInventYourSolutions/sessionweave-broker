@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import importlib.resources as ir
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -89,6 +90,48 @@ class SessionSnapshot:
     notes: list[dict[str, Any]] = field(default_factory=list)
 
 
+@asynccontextmanager
+async def write_tx(
+    conn: aiosqlite.Connection, begin: str = "BEGIN IMMEDIATE",
+) -> AsyncIterator[None]:
+    """One explicit transaction on the write connection (the caller holds
+    ``_write_tx_lock``): ``begin`` ... ``COMMIT``, or ROLLBACK on any exception,
+    cancellation included.
+
+    A cancelled ``await conn.execute(...)`` does not stop the statement: it is
+    already queued on aiosqlite's worker thread and still runs, in order, before
+    the ROLLBACK queued here. So a cancel on ``begin`` still opens the
+    transaction (BEGIN sits inside the ``try`` so it is rolled back), and a
+    cancel during ``COMMIT`` may still have committed: cancelled is not the
+    same as not written. The ROLLBACK then has nothing to roll back, and its
+    "no transaction is active" error must not replace the original exception:
+    a ``CancelledError`` turned into an ``OperationalError`` is swallowed by
+    callers that log ordinary errors (the sweep loop did, and the lifespan
+    shutdown then waited on it forever). A ROLLBACK that fails while the
+    transaction is still open is raised (the connection is stuck), and a
+    closed connection (aiosqlite's ``ValueError``) keeps the original too."""
+    try:
+        await conn.execute(begin)
+        yield
+        await conn.execute("COMMIT")
+    except BaseException:
+        try:
+            await conn.execute("ROLLBACK")
+        except ValueError:
+            pass  # connection closed: nothing to roll back on
+        except aiosqlite.Error:
+            if _in_transaction(conn):
+                raise
+        raise
+
+
+def _in_transaction(conn: aiosqlite.Connection) -> bool:
+    try:
+        return conn.in_transaction
+    except ValueError:  # closed
+        return False
+
+
 class PersistenceStore:
     def __init__(self, path: str) -> None:
         self._path = path
@@ -118,13 +161,16 @@ class PersistenceStore:
             self._read_pool.append(conn)
 
     async def close(self) -> None:
-        if self._write_conn is not None:
-            try:
-                await self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except aiosqlite.Error:
-                pass
-            await self._write_conn.close()
-            self._write_conn = None
+        # Under the write lock: a transaction in flight finishes (COMMIT or
+        # ROLLBACK) before the connection goes away.
+        async with self._write_tx_lock:
+            if self._write_conn is not None:
+                try:
+                    await self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except aiosqlite.Error:
+                    pass
+                await self._write_conn.close()
+                self._write_conn = None
         for conn in self._read_pool:
             await conn.close()
         self._read_pool = []
@@ -239,8 +285,7 @@ class PersistenceStore:
     async def delete_session(self, sid: str) -> None:
         assert self._write_conn is not None
         async with self._write_tx_lock:
-            await self._write_conn.execute("BEGIN")
-            try:
+            async with write_tx(self._write_conn, "BEGIN"):
                 await self._write_conn.execute(
                     "DELETE FROM buffered_notifications WHERE session_id = ?", (sid,))
                 await self._write_conn.execute(
@@ -253,10 +298,6 @@ class PersistenceStore:
                     "DELETE FROM session_tokens WHERE session_id = ?", (sid,))
                 await self._write_conn.execute(
                     "DELETE FROM sessions WHERE session_id = ?", (sid,))
-                await self._write_conn.execute("COMMIT")
-            except Exception:
-                await self._write_conn.execute("ROLLBACK")
-                raise
 
     async def update_last_activity(self, sid: str, last_activity_at: int) -> None:
         assert self._write_conn is not None
@@ -283,8 +324,7 @@ class PersistenceStore:
         import json as _json
         assert self._write_conn is not None
         async with self._write_tx_lock:
-            await self._write_conn.execute("BEGIN")
-            try:
+            async with write_tx(self._write_conn, "BEGIN"):
                 await self._write_conn.execute(
                     "INSERT INTO events (session_id, seq, kind, payload_json, ts)"
                     " VALUES (?, ?, ?, ?, ?)",
@@ -322,10 +362,6 @@ class PersistenceStore:
                     "UPDATE sessions SET last_activity_at = ? WHERE session_id = ?",
                     (ts, sid),
                 )
-                await self._write_conn.execute("COMMIT")
-            except Exception:
-                await self._write_conn.execute("ROLLBACK")
-                raise
 
     async def lookup_seq_by_command_id(self, sid: str, command_id: str) -> int | None:
         if not self._read_pool:

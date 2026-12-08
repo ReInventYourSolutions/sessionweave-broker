@@ -766,8 +766,12 @@ class CompositionManager:
 
     cancel_deadline = _cancel_timers
 
-    def cancel_timers(self) -> None:
-        """Cancel every timer (shutdown)."""
+    def cancel_timers(self) -> list[asyncio.Task[None]]:
+        """Cancel every timer and background task (shutdown); returns the
+        cancelled tasks, which the caller awaits before closing the store."""
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
         for cid in list(self._timers):
             self._cancel_timers(cid)
         for handle in self._close_timers.values():
@@ -777,6 +781,7 @@ class CompositionManager:
             for q in dialogue.questions.values():
                 if q.timer is not None:
                     q.timer.cancel()
+        return tasks
 
     # --- shared helpers of the interventions (composition_actions) -------------
 

@@ -24,7 +24,7 @@ from sessionweave.launchers import (
     key_secret_matches,
     new_key_secret,
 )
-from sessionweave.persistence import PersistenceStore
+from sessionweave.persistence import PersistenceStore, write_tx
 
 _COLUMNS = (
     "account_id, launcher_key, machine, mode, ceiling, capabilities_json, sandbox,"
@@ -167,8 +167,7 @@ class MachineStore:
         conn = self._write()
         issued: str | None = None
         async with self._store._write_tx_lock:
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
+            async with write_tx(conn):
                 async with conn.execute(
                     "SELECT launcher_key, key_secret_hash FROM launcher_machines"
                     " WHERE account_id = ?",
@@ -209,10 +208,6 @@ class MachineStore:
                     (account_id, key),
                 ) as cur:
                     row = await cur.fetchone()
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
         assert row is not None
         return _row(row), issued
 
@@ -268,18 +263,13 @@ class MachineStore:
                 stale = [r[0] async for r in cur if r[0] not in online_keys]
             if not stale:
                 return 0
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
+            async with write_tx(conn):
                 for key in stale:
                     for table in _MACHINE_TABLES:
                         await conn.execute(
                             f"DELETE FROM {table} WHERE account_id = ? AND launcher_key = ?",
                             (OPEN_OWNER, key),
                         )
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
         return len(stale)
 
     async def list_machines(self, account_id: str) -> list[Machine]:
@@ -304,14 +294,9 @@ class MachineStore:
     async def _delete(self, where: str, params: tuple[str, ...]) -> None:
         conn = self._write()
         async with self._store._write_tx_lock:
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
+            async with write_tx(conn):
                 for table in _MACHINE_TABLES:
                     await conn.execute(f"DELETE FROM {table} WHERE {where}", params)
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
 
     async def forget_machine(self, account_id: str, launcher_key: str) -> None:
         """Delete a machine and its deployed definitions (idempotent)."""
@@ -326,13 +311,8 @@ class MachineStore:
     async def _in_tx(self, fn: Callable[[Any], Awaitable[_T]]) -> _T:
         conn = self._write()
         async with self._store._write_tx_lock:
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
+            async with write_tx(conn):
                 result = await fn(conn)
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
         return result
 
     @staticmethod

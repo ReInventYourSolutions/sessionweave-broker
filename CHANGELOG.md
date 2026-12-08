@@ -5,6 +5,22 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+### Fixed
+
+- **Shutdown no longer hangs when it lands on the periodic prune's COMMIT.** A cancelled
+  `COMMIT` still runs on the database thread, so the rollback after it failed with "no
+  transaction is active" and that error replaced the cancellation; the sweep loop logged it
+  as a failed tick and slept a whole interval while the shutdown waited on it. Every write
+  transaction now goes through `persistence.write_tx`, which keeps the original exception
+  and also rolls back a transaction cancelled on its `BEGIN` (or, for session deletes and
+  event writes, cancelled anywhere: they rolled back only on `Exception`). A ROLLBACK that
+  fails while the transaction is still open is raised. The sweep loop also stops (before
+  the prune tick and before sleeping) when its task was cancelled even if an await hid it.
+- **Shutdown order:** the lifespan awaits the cancelled composition and approval background
+  tasks and the sweep loop, then drains the registry (which awaits its pending store
+  writes), and closes the store last; `PersistenceStore.close()` waits for the write
+  transaction in flight.
+
 ## [0.39.0] - 2026-12-07
 
 Approvals: an agent asks before it acts, a decider answers. Cooperative: nothing
