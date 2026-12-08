@@ -20,7 +20,7 @@ from typing import Any, Literal
 from sessionweave.access import hash_token
 from sessionweave.account_events import EventLog, Origin
 from sessionweave.errors import ErrorCode, ToolError
-from sessionweave.persistence import PersistenceStore
+from sessionweave.persistence import PersistenceStore, write_tx
 
 ACCOUNT_STATUSES: frozenset[str] = frozenset({"pending", "active", "disabled"})
 TOKEN_PREFIX = "swa_"
@@ -313,8 +313,7 @@ class AccountStore:
         audit) are deleted too."""
         conn = self._write_conn()
         async with self._store._write_tx_lock:
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
+            async with write_tx(conn):
                 await conn.execute(
                     "DELETE FROM composition_changes WHERE composition_id IN"
                     " (SELECT composition_id FROM compositions WHERE owner = ?)",
@@ -328,10 +327,6 @@ class AccountStore:
                     await conn.execute(
                         f"DELETE FROM {table} WHERE account_id = ?", (account_id,)
                     )
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
 
     # ----- tokens -----
 

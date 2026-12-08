@@ -647,6 +647,12 @@ class SessionRegistry:
                     raise
                 except Exception as exc:
                     logger.warning("periodic tick failed: %s", type(exc).__name__)
+            # A cancel that some await turned into an ordinary error would
+            # otherwise be lost here and the sleep below would hold the
+            # shutdown for a whole interval.
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                return
             try:
                 await asyncio.sleep(interval_seconds)
             except asyncio.CancelledError:

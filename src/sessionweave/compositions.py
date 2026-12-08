@@ -24,7 +24,7 @@ from typing import Any
 
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.launchers import _ID_RE, _KEY_RE
-from sessionweave.persistence import PersistenceStore
+from sessionweave.persistence import PersistenceStore, write_tx
 
 COMPOSITION_MAX_BYTES = 64 * 1024
 TITLE_MAX_CHARS = 200
@@ -499,8 +499,7 @@ class CompositionStore:
     async def _delete_where(self, where: str, params: tuple[Any, ...]) -> int:
         conn = self._write()
         async with self._store._write_tx_lock:
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
+            async with write_tx(conn):
                 await conn.execute(
                     "DELETE FROM composition_changes WHERE composition_id IN"
                     f" (SELECT composition_id FROM compositions WHERE {where})",
@@ -508,10 +507,6 @@ class CompositionStore:
                 )
                 cur = await conn.execute(f"DELETE FROM compositions WHERE {where}", params)
                 count = int(cur.rowcount or 0)
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
         return count
 
     async def prune(self, ended_before_ms: int) -> int:
@@ -534,8 +529,7 @@ class CompositionStore:
         check_change_data(data)
         conn = self._write()
         async with self._store._write_tx_lock:
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
+            async with write_tx(conn):
                 async with conn.execute(
                     "SELECT COALESCE(MAX(seq), 0) FROM composition_changes"
                     " WHERE composition_id = ?", (cid,),
@@ -552,10 +546,6 @@ class CompositionStore:
                     "DELETE FROM composition_changes WHERE composition_id = ? AND seq <= ?",
                     (cid, seq - CHANGES_KEPT),
                 )
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
         return seq
 
     async def changes(self, cid: str, limit: int = 100) -> list[dict[str, Any]]:
