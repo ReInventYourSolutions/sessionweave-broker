@@ -9,6 +9,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ### Fixed
 
+- Approval lists keep creation order for requests made in the same millisecond (the tie was broken by the random request id).
+
 - **Shutdown no longer hangs when it lands on the periodic prune's COMMIT.** A cancelled
   `COMMIT` still runs on the database thread, so the rollback after it failed with "no
   transaction is active" and that error replaced the cancellation; the sweep loop logged it

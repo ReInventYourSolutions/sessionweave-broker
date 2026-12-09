@@ -605,7 +605,8 @@ class ApprovalManager:
         self._prune()
         reqs = [r for r in self._of_session(sess.session_id)
                 if state == "all" or r.status == "pending"]
-        reqs.sort(key=lambda r: (r.created_at_ms, r.request_id))
+        # stable sort: requests made in the same millisecond keep their creation order
+        reqs.sort(key=lambda r: r.created_at_ms)
         agents = [agent_entry(lch) for lch in self._launches.launches_for(sess.session_id)
                   if lch.status in _ACTIVE_LAUNCH]
         return {"requests": [r.public() for r in reqs], "agents": agents}
