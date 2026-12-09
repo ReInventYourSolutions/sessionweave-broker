@@ -5,7 +5,11 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+## [0.39.1] - 2026-12-09
+
 ### Fixed
+
+- Approval lists keep creation order for requests made in the same millisecond (the tie was broken by the random request id).
 
 - **Shutdown no longer hangs when it lands on the periodic prune's COMMIT.** A cancelled
   `COMMIT` still runs on the database thread, so the rollback after it failed with "no
