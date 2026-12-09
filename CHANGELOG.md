@@ -5,6 +5,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+## [0.39.1] - 2026-12-09
+
 ### Fixed
 
 - **Shutdown no longer hangs when it lands on the periodic prune's COMMIT.** A cancelled
