@@ -12,8 +12,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   transcript mirror, owner and peer (`@rs-...`) messages and permission relay. REST under
   `/v1/remote-sessions` and `/v1/me/remote-sessions`; five MCP tools (`remote_session_list`,
   `remote_session_send`, `remote_session_rename`, `remote_session_transcript`,
-  `remote_session_permission_answer`; 71 -> 76); CLI `sessionweave-accounts remote-sessions`,
-  `remote-send`, `remote-rename`, `remote-transcript`; OpenAPI, guide §12.7/§16/§20 and the
+  `remote_session_permissions`, `remote_session_permission_answer`; 71 -> 77); CLI `sessionweave-accounts remote-sessions`,
+  `remote-send`, `remote-rename`, `remote-transcript`, `remote-permissions`; OpenAPI, guide §12.7/§16/§20 and the
   participant skill. `SW_REMOTE_OFFLINE_GRACE_S` (default 120) frees the ID of a plugin that
   stays offline.
 

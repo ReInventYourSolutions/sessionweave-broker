@@ -100,6 +100,7 @@ REQUIRED = {
     "remote_session_send": ["text", "to"],
     "remote_session_rename": ["new_id", "remote_session_id"],
     "remote_session_transcript": ["remote_session_id"],
+    "remote_session_permissions": ["remote_session_id"],
     "remote_session_permission_answer": ["decision", "remote_session_id", "request_id"],
     "machine_browse": ["key"],
     "machine_processes": ["key"],

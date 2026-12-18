@@ -2545,6 +2545,27 @@ def _build_fastmcp(
             _rsid(remote_session_id), RemotePrincipal("account", account.account_id),
             after, wait_s)
 
+    @_tool("remote_session_permissions")
+    async def remote_session_permissions_tool(
+        remote_session_id: RemoteSessionIdArg,
+        state: Annotated[Literal["pending", "all"], Field(description=
+            "pending (default): prompts still waiting for an answer; all: every one "
+            "the broker still keeps.")] = "pending",
+        account_token: AccountTokenArg = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List the permission prompts a remote session relayed to you.
+
+    Returns {"permissions": [{"request_id", "tool", "summary", "status",
+    "decision", "source"}]}; take a request_id from it to call
+    remote_session_permission_answer. Errors: remote_session_not_found (unknown,
+    ended or another account's ID: the same answer), plus those of account_me.
+    Same as REST GET /v1/remote-sessions/{rsid}/permissions.
+    """
+        _store, account = await _self(account_token, ctx)
+        return deps.remote_sessions.list_permissions(
+            _rsid(remote_session_id), RemotePrincipal("account", account.account_id), state)
+
     @_tool("remote_session_permission_answer")
     async def remote_session_permission_answer_tool(
         remote_session_id: RemoteSessionIdArg,

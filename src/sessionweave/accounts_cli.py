@@ -10,8 +10,8 @@ Two credentials, chosen by the command:
   owner account's token): start, show, report, close, answer, extend, update,
   pause, resume, members and orders; ``definition-template`` needs no credential;
 * the ``remote-*`` commands (``remote-sessions``, ``remote-send``, ``remote-rename``,
-  ``remote-transcript``) list and drive your account's remote sessions with an account
-  token; agent-written text is printed with control characters escaped;
+  ``remote-transcript``, ``remote-permissions``) list and drive your account's remote
+  sessions with an account token; agent-written text is printed with control characters escaped;
 * the ``session-approv*`` / ``session-deny`` commands decide an agent's approval
   requests in one session (``session-approvals``, ``session-approve``,
   ``session-deny``, ``session-approval-mode``): ``--token`` (or SW_ACCOUNT_TOKEN)
@@ -52,6 +52,7 @@ APPROVAL_COMMANDS = frozenset({
 # Remote sessions of the account (Claude Code / opencode / pi conversations).
 REMOTE_COMMANDS = frozenset({
     "remote-sessions", "remote-send", "remote-rename", "remote-transcript",
+    "remote-permissions",
 })
 USER_COMMANDS = frozenset({
     "me", "my-tokens", "my-token-create", "my-token-revoke", "my-token-networks",
@@ -186,6 +187,10 @@ def _remote_parsers(sub: Any) -> None:
     rn = sub.add_parser("remote-rename", help="[account] rename a remote session")
     rn.add_argument("rsid")
     rn.add_argument("new_id", help="the new name or ID (1-32 of a-z, 0-9, -)")
+    pm = sub.add_parser("remote-permissions",
+                        help="[account] list a remote session's permission prompts")
+    pm.add_argument("rsid")
+    pm.add_argument("--all", action="store_true", help="also the answered ones")
     tr = sub.add_parser("remote-transcript", help="[account] read a remote session's "
                                                   "conversation mirror")
     tr.add_argument("rsid")
@@ -202,6 +207,8 @@ def _remote_request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] 
     base = f"/v1/remote-sessions/{_q(args.rsid.strip().removeprefix('@').lower())}"
     if cmd == "remote-rename":
         return "PATCH", base, {"new_id": args.new_id}
+    if cmd == "remote-permissions":
+        return "GET", f"{base}/permissions?state={'all' if args.all else 'pending'}", None
     if cmd == "remote-transcript":
         return "GET", f"{base}/transcript?after={max(args.after, 0)}&wait={args.wait:g}", None
     body: dict[str, Any] = {"text": args.text}

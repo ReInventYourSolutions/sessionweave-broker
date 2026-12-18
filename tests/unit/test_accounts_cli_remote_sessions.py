@@ -81,3 +81,16 @@ def test_agent_text_in_listing_is_sanitized_and_credential_needed(
     assert code == 0 and "\x1b" not in out and "\x07" not in out and "\x9b" not in out
     code, _, err = _cli(["remote-sessions"], capsys)
     assert code == 1 and "account token is required" in err
+
+
+def test_permissions_listing(app: TestClient, capsys: pytest.CaptureFixture[str]) -> None:
+    _aid, tok, _ = _account(app)
+    reg = _reg(app, tok, name="perm", permissions=True)
+    r = app.post("/v1/remote-sessions/rs-perm/permissions",
+                 headers={"Authorization": f"Bearer {reg['participant_token']}"},
+                 json={"request_id": "p1", "tool": "Bash", "summary": "ls"})
+    assert r.status_code == 201, r.text
+    code, out, _ = _cli([f"--token={tok}", "remote-permissions", "rs-perm"], capsys)
+    assert code == 0 and [q["request_id"] for q in out["permissions"]] == ["p1"]
+    code, _, err = _cli([f"--token={tok}", "remote-permissions", "rs-nope"], capsys)
+    assert code == 1 and "remote_session_not_found" in err

@@ -78,12 +78,25 @@ async def test_remote_session_tools_round_trip(tmp_path: Path) -> None:
                            headers=bearer(reg["participant_token"]),
                            json={"request_id": "p1", "tool": "Bash", "summary": "ls"})
         assert ask.status_code == 201, ask.text
+        code, perms = await mcp_outcome(owner, "remote_session_permissions", {
+            "remote_session_id": "rs-gamma"})
+        assert code is None
+        assert [q["request_id"] for q in perms["permissions"]] == ["p1"], perms
+        code, _ = await mcp_outcome(stranger, "remote_session_permissions", {
+            "remote_session_id": "rs-gamma"})
+        assert code == "remote_session_not_found"
         code, ans = await mcp_outcome(owner, "remote_session_permission_answer", {
             "remote_session_id": "rs-gamma", "request_id": "p1", "decision": "allow"})
         assert code is None and ans["status"] == "answered" and ans["decision"] == "allow", ans
         code, _ = await mcp_outcome(owner, "remote_session_permission_answer", {
             "remote_session_id": "rs-gamma", "request_id": "p1", "decision": "deny"})
         assert code == "permission_answered"
+        code, perms = await mcp_outcome(owner, "remote_session_permissions", {
+            "remote_session_id": "rs-gamma"})
+        assert code is None and perms["permissions"] == []
+        code, perms = await mcp_outcome(owner, "remote_session_permissions", {
+            "remote_session_id": "rs-gamma", "state": "all"})
+        assert code is None and perms["permissions"][0]["decision"] == "allow"
 
         # another account sees nothing and learns nothing
         code, other = await mcp_outcome(stranger, "remote_session_list", {})

@@ -130,6 +130,7 @@ CREDENTIALS: dict[str, str] = {
     "remote_session_send": _ACCOUNT,
     "remote_session_rename": _ACCOUNT,
     "remote_session_transcript": _ACCOUNT,
+    "remote_session_permissions": _ACCOUNT,
     "remote_session_permission_answer": _ACCOUNT,
     "approval_mode": _DECIDER,
     "composition_resume": _INTERVENE + " (the coordinator resumes only its own pause)",
