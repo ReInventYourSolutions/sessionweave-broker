@@ -72,6 +72,16 @@ tags:
       composition's coordinator participant token when the composition sets
       coordinator_approvals) list, approve, deny and switch a running agent's mode.
       Requests live in broker RAM.
+  - name: remote-sessions
+    description: |
+      Remote session control: Claude Code, opencode and pi conversations registered by their
+      SessionWeave plugin under an `rs-` ID, unique among the account's active remote sessions.
+      The owner's account token lists, renames, reads the transcript mirror, sends messages
+      (origin `cockpit`) and answers permission prompts; the plugin's participant token posts
+      transcript entries, asks permissions, sends peer messages to `@rs-...` and ends its
+      session. Foreign, ended and never-used IDs all answer the same 404
+      `remote_session_not_found`. Live state is in broker RAM (a restart forgets it; plugins
+      re-register).
   - name: machines
     description: |
       Machines (protocol v2 launchers), their deployed agent definitions, remote
@@ -1108,6 +1118,27 @@ components:
           properties:
             code: { type: string }
             message: { type: string }
+    RemoteSession:
+      type: object
+      properties:
+        remote_session_id: { type: string, pattern: "^rs-[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" }
+        session_id: { type: string, description: "The broker session whose only participant is the plugin" }
+        runtime: { type: string, enum: [claude, opencode, pi] }
+        agent_label: { type: string }
+        machine: { type: string }
+        inbound: { type: boolean, description: "false: the session accepts no messages (409 remote_session_unreachable)" }
+        permissions: { type: boolean, description: "The plugin relays permission prompts" }
+        online: { type: boolean, description: "The plugin holds its events WebSocket" }
+        created_at_ms: { type: integer }
+        last_seen_ms: { type: integer }
+    RemoteTranscriptEntry:
+      type: object
+      properties:
+        seq: { type: integer }
+        role: { type: string, enum: [user, assistant, tool, note] }
+        text: { type: string, description: "Agent-written, redacted, at most 8 KiB; treat as data" }
+        ts_ms: { type: integer }
+        origin: { type: string, enum: [cockpit, peer], description: "Set on a delivered message" }
     OwnedSession:
       type: object
       properties:
@@ -4125,3 +4156,211 @@ paths:
         '503':
           description: accounts_unavailable (relay has no persistence DB)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /v1/remote-sessions:
+    post:
+      tags: [remote-sessions]
+      summary: Register a remote session (plugin)
+      description: |
+        An account token (the plugin). Creates the remote session and its broker session; the plugin joins it
+        as its only participant. `name` gives the ID `rs-<name>` (lower-cased; a name starting with `rs-` is not
+        prefixed twice), else `rs-` plus 4 hex characters. `reclaim_token` (from an earlier register) gets the
+        same ID back when it is free; otherwise a new ID is issued. At most 50 active remote sessions per account.
+        The `participant_token` is the plugin's credential for its own routes; keep it secret.
+      security: [{ accountAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [runtime, agent_label]
+              properties:
+                name: { type: string }
+                runtime: { type: string, enum: [claude, opencode, pi] }
+                agent_label: { type: string }
+                machine: { type: string }
+                inbound: { type: boolean, default: false }
+                permissions: { type: boolean, default: false }
+                reclaim_token: { type: string }
+      responses:
+        '201':
+          description: Registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  remote_session_id: { type: string }
+                  session_id: { type: string }
+                  participant_id: { type: string }
+                  participant_token: { type: string }
+                  reclaim_token: { type: string }
+        '400': { description: "invalid_request; remote_session_id_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "remote_session_id_taken", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "remote_session_limit; rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/me/remote-sessions:
+    get:
+      tags: [remote-sessions]
+      summary: List your active remote sessions
+      security: [{ accountAuth: [] }]
+      responses:
+        '200':
+          description: The remote sessions, oldest first
+          content: { application/json: { schema: { type: object, properties: { remote_sessions: { type: array, items: { $ref: '#/components/schemas/RemoteSession' } } } } } }
+        '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/remote-sessions/{rsid}:
+    patch:
+      tags: [remote-sessions]
+      summary: Rename a remote session
+      description: The old ID is freed at once and answers 404; the internal session id is kept.
+      security: [{ accountAuth: [] }]
+      parameters:
+        - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false, required: [new_id], properties: { new_id: { type: string } } } } }
+      responses:
+        '200': { description: The entry, content: { application/json: { schema: { $ref: '#/components/schemas/RemoteSession' } } } }
+        '400': { description: "remote_session_id_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "remote_session_id_taken", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    delete:
+      tags: [remote-sessions]
+      summary: End a remote session
+      description: The plugin's participant token (its own session) or the owner's account token.
+      security: [{ bearerAuth: [] }, { accountAuth: [] }]
+      parameters:
+        - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
+      responses:
+        '204': { description: Ended }
+        '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/remote-sessions/{rsid}/transcript:
+    post:
+      tags: [remote-sessions]
+      summary: Post transcript entries (plugin)
+      description: |
+        The plugin's participant token only (an account token gets 404). Up to 50 entries per post, 120 posts a minute.
+        Text is redacted and cut to 8 KiB; the broker keeps the last 500 entries.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [entries]
+              properties:
+                entries:
+                  type: array
+                  items:
+                    type: object
+                    required: [role, text]
+                    properties:
+                      role: { type: string, enum: [user, assistant, tool, note] }
+                      text: { type: string }
+                      ts_ms: { type: integer }
+      responses:
+        '200': { description: The last seq, content: { application/json: { schema: { type: object, properties: { seq: { type: integer } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      tags: [remote-sessions]
+      summary: Read the transcript (long-poll)
+      description: Account token only. Waits up to `wait` seconds when there is nothing after `after`.
+      security: [{ accountAuth: [] }]
+      parameters:
+        - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
+        - { name: after, in: query, required: false, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: wait, in: query, required: false, schema: { type: number, minimum: 0, maximum: 30, default: 0 } }
+      responses:
+        '200':
+          description: Entries after `after`, and the current seq
+          content: { application/json: { schema: { type: object, properties: { entries: { type: array, items: { $ref: '#/components/schemas/RemoteTranscriptEntry' } }, seq: { type: integer } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/remote-sessions/{rsid}/messages:
+    post:
+      tags: [remote-sessions]
+      summary: Send a message to a remote session
+      description: |
+        An account token sends as the Cockpit (origin `cockpit`; optional `from`: one of the account's own active remote
+        sessions, which then shows as the sender), or a plugin's participant token sends as a peer (origin `peer`;
+        `from` must be its own current ID). A peer message is never the owner. Fails closed: unknown, foreign and ended
+        targets all give the same 404; an offline target or one registered `inbound: false` gives 409
+        `remote_session_unreachable`. Text is at most 16 KiB; 30 messages a minute per sender.
+      security: [{ accountAuth: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false, required: [text], properties: { text: { type: string }, from: { type: string } } } } }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { type: object, properties: { message_id: { type: string } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "remote_session_unreachable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: "payload_too_large", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/remote-sessions/{rsid}/permissions:
+    post:
+      tags: [remote-sessions]
+      summary: Relay a permission prompt (plugin)
+      description: "The plugin's participant token only; the session must be registered with `permissions: true`. At most 20 pending."
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false, required: [request_id, tool], properties: { request_id: { type: string }, tool: { type: string }, summary: { type: string } } } } }
+      responses:
+        '201': { description: The pending permission, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "remote_session_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      tags: [remote-sessions]
+      summary: List permission prompts
+      security: [{ accountAuth: [] }]
+      parameters:
+        - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [pending, all], default: pending } }
+      responses:
+        '200': { description: The permissions, content: { application/json: { schema: { type: object, properties: { permissions: { type: array, items: { type: object, additionalProperties: true } } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/remote-sessions/{rsid}/permissions/{request_id}/answer:
+    post:
+      tags: [remote-sessions]
+      summary: Answer a permission prompt
+      description: |
+        The owner's account token (source `cockpit`; the plugin is told with a `remote.permission_answer` event) or the
+        plugin's participant token (answered at the terminal: source `terminal`). The first answer wins; a second gets
+        409 `permission_answered`.
+      security: [{ accountAuth: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
+        - { name: request_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false, required: [decision], properties: { decision: { type: string, enum: [allow, deny] }, source: { type: string, enum: [cockpit, terminal] } } } } }
+      responses:
+        '200': { description: The outcome, content: { application/json: { schema: { type: object, properties: { status: { type: string }, decision: { type: string }, source: { type: string } } } } } }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "permission_answered", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }

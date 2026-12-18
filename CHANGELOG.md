@@ -5,6 +5,18 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+### Added
+
+- **Remote session control.** The broker keeps a RAM registry of remote sessions (`rs-` IDs
+  per account: Claude Code, opencode and pi conversations registered by their plugin) with a
+  transcript mirror, owner and peer (`@rs-...`) messages and permission relay. REST under
+  `/v1/remote-sessions` and `/v1/me/remote-sessions`; five MCP tools (`remote_session_list`,
+  `remote_session_send`, `remote_session_rename`, `remote_session_transcript`,
+  `remote_session_permission_answer`; 71 -> 76); CLI `sessionweave-accounts remote-sessions`,
+  `remote-send`, `remote-rename`, `remote-transcript`; OpenAPI, guide §12.7/§16/§20 and the
+  participant skill. `SW_REMOTE_OFFLINE_GRACE_S` (default 120) frees the ID of a plugin that
+  stays offline.
+
 ## [0.39.1] - 2026-12-09
 
 ### Fixed

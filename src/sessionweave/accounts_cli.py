@@ -9,6 +9,9 @@ Two credentials, chosen by the command:
 * the ``composition*`` commands drive composed sessions as their operator (the
   owner account's token): start, show, report, close, answer, extend, update,
   pause, resume, members and orders; ``definition-template`` needs no credential;
+* the ``remote-*`` commands (``remote-sessions``, ``remote-send``, ``remote-rename``,
+  ``remote-transcript``) list and drive your account's remote sessions with an account
+  token; agent-written text is printed with control characters escaped;
 * the ``session-approv*`` / ``session-deny`` commands decide an agent's approval
   requests in one session (``session-approvals``, ``session-approve``,
   ``session-deny``, ``session-approval-mode``): ``--token`` (or SW_ACCOUNT_TOKEN)
@@ -46,10 +49,14 @@ COMPOSITION_COMMANDS = frozenset({
 APPROVAL_COMMANDS = frozenset({
     "session-approvals", "session-approve", "session-deny", "session-approval-mode",
 })
+# Remote sessions of the account (Claude Code / opencode / pi conversations).
+REMOTE_COMMANDS = frozenset({
+    "remote-sessions", "remote-send", "remote-rename", "remote-transcript",
+})
 USER_COMMANDS = frozenset({
     "me", "my-tokens", "my-token-create", "my-token-revoke", "my-token-networks",
     "my-approvals", "my-approve", "my-deny",
-}) | COMPOSITION_COMMANDS
+}) | COMPOSITION_COMMANDS | REMOTE_COMMANDS
 # Commands that need no credential.
 PUBLIC_COMMANDS = frozenset({"definition-template"})
 
@@ -163,7 +170,44 @@ def _parser() -> argparse.ArgumentParser:
     md.add_argument("approval_id")
     _composition_parsers(sub)
     _approval_parsers(sub)
+    _remote_parsers(sub)
     return p
+
+
+def _remote_parsers(sub: Any) -> None:
+    """The remote-session commands (account token)."""
+    sub.add_parser("remote-sessions", help="[account] list your remote sessions")
+    sd = sub.add_parser("remote-send", help="[account] send a message to a remote session "
+                                            "(as the Cockpit)")
+    sd.add_argument("rsid", help="the remote session ID, rs-<name>")
+    sd.add_argument("text")
+    sd.add_argument("--from", dest="from_rsid", metavar="RSID",
+                    help="send on behalf of one of your own remote sessions")
+    rn = sub.add_parser("remote-rename", help="[account] rename a remote session")
+    rn.add_argument("rsid")
+    rn.add_argument("new_id", help="the new name or ID (1-32 of a-z, 0-9, -)")
+    tr = sub.add_parser("remote-transcript", help="[account] read a remote session's "
+                                                  "conversation mirror")
+    tr.add_argument("rsid")
+    tr.add_argument("--after", type=int, default=0, metavar="N",
+                    help="only entries with seq greater than N (default 0)")
+    tr.add_argument("--wait", type=float, default=0, metavar="SECONDS",
+                    help="long-poll up to 30 s for a new entry")
+
+
+def _remote_request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]:
+    cmd = args.command
+    if cmd == "remote-sessions":
+        return "GET", "/v1/me/remote-sessions", None
+    base = f"/v1/remote-sessions/{_q(args.rsid.strip().removeprefix('@').lower())}"
+    if cmd == "remote-rename":
+        return "PATCH", base, {"new_id": args.new_id}
+    if cmd == "remote-transcript":
+        return "GET", f"{base}/transcript?after={max(args.after, 0)}&wait={args.wait:g}", None
+    body: dict[str, Any] = {"text": args.text}
+    if args.from_rsid:
+        body["from"] = args.from_rsid.strip().removeprefix("@").lower()
+    return "POST", f"{base}/messages", body
 
 
 def _approval_parsers(sub: Any) -> None:
@@ -414,6 +458,8 @@ def _user_request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | 
     cmd = args.command
     if cmd in COMPOSITION_COMMANDS:
         return _composition_request(args)
+    if cmd in REMOTE_COMMANDS:
+        return _remote_request(args)
     if cmd == "me":
         return "GET", "/v1/me", None
     if cmd == "my-tokens":
@@ -577,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "composition-report":
         return _write_report(resp, args.out)
-    if args.command in APPROVAL_COMMANDS:
+    if args.command in APPROVAL_COMMANDS or args.command in REMOTE_COMMANDS:
         print(terminal_safe(json.dumps(resp.json(), indent=2)))
         return 0
     _print_json(resp)
