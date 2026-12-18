@@ -257,3 +257,54 @@ def test_permission_flow_via_rest(app: TestClient) -> None:
     assert "remote_session.started" in kinds and "remote_session.permission" in kinds
 
 
+
+
+def test_outbound_only_session_refuses_messages(app: TestClient) -> None:
+    _a, tok, _ = _account(app)
+    reg = _reg(app, tok, name="quiet", inbound=False)
+    with _ws(app, reg):
+        r = app.post(f"{BASE}/rs-quiet/messages", headers=_h(tok), json={"text": "x"})
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "remote_session_unreachable"
+    assert app.get(f"{BASE}/rs-quiet/transcript", headers=_h(tok)).json()["entries"] == []
+
+
+def test_websocket_reconnect_within_grace_then_expiry(
+    app: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _a, tok, _ = _account(app)
+    reg = _reg(app, tok, name="blip")
+    mgr = app.app.state.tool_deps.remote_sessions  # type: ignore[attr-defined]
+    base = mgr.clock_ms()
+    now = [base]
+    monkeypatch.setattr(mgr, "clock_ms", lambda: now[0])
+
+    def entries() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = app.get(
+            "/v1/me/remote-sessions", headers=_h(tok)).json()["remote_sessions"]
+        return out
+
+    with _ws(app, reg):
+        assert entries()[0]["online"] is True
+    assert entries()[0]["online"] is False  # socket closed
+    now[0] += 60_000
+    app.portal.call(mgr.sweep)  # type: ignore[union-attr]
+    [e] = entries()
+    assert e["remote_session_id"] == "rs-blip" and e["session_id"] == reg["session_id"]
+    with _ws(app, reg) as ws:  # back within the grace, same token
+        assert entries()[0]["online"] is True
+        r = app.post(f"{BASE}/rs-blip/messages", headers=_h(tok), json={"text": "again"})
+        assert r.status_code == 202
+        assert _payload(_recv_until(ws, "remote.message"))["text"] == "again"
+        roster = app.get(f"/v1/sessions/{reg['session_id']}/participants",
+                         headers=_h(reg["participant_token"])).json()
+        assert reg["participant_id"] in str(roster)
+        now[0] += 300_000
+        app.portal.call(mgr.sweep)  # type: ignore[union-attr]
+        assert len(entries()) == 1  # connected: never expires
+    now[0] += 130_000
+    app.portal.call(mgr.sweep)  # type: ignore[union-attr]
+    assert entries() == []
+    assert app.post(f"{BASE}/rs-blip/messages", headers=_h(tok),
+                    json={"text": "x"}).status_code == 404
+    assert _reg(app, tok, name="blip")["remote_session_id"] == "rs-blip"

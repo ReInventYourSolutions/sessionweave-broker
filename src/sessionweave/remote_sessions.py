@@ -481,6 +481,10 @@ class RemoteSessionManager:
         target = self._by_id.get((principal.account_id, rsid))
         if target is None:
             raise _not_found()
+        if not target.inbound:
+            raise ToolError(
+                ErrorCode.REMOTE_SESSION_UNREACHABLE,
+                f"{target.rsid} does not accept messages (registered outbound-only)")
         sess = self._registry.get(target.session_id)
         if sess is None or not sess.has_subscribers(target.participant_id):
             raise ToolError(

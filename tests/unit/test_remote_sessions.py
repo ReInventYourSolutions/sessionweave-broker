@@ -594,3 +594,18 @@ def test_settings_from_env() -> None:
     assert remote_session_settings({"SW_REMOTE_OFFLINE_GRACE_S": "30"}).offline_grace_s == 30
     assert remote_session_settings({"SW_REMOTE_OFFLINE_GRACE_S": "1"}).offline_grace_s == 5
     assert remote_session_settings({"SW_REMOTE_OFFLINE_GRACE_S": "x"}).offline_grace_s == 120
+
+
+async def test_outbound_only_target_refuses_every_origin(w: _World) -> None:
+    quiet = await w.reg(name="quiet", inbound=False)
+    src = await w.reg(name="src")
+    await w.online(quiet)
+    for principal, origin, frm in ((ACC_A, "cockpit", None), (ACC_A, "cockpit", "rs-src"),
+                                   (w.plugin(src), "peer", "rs-src")):
+        with pytest.raises(ToolError) as exc:
+            await w.mgr.send("rs-quiet", principal=principal, origin=origin,
+                             from_rsid=frm, text="x")
+        assert _code(exc) is ErrorCode.REMOTE_SESSION_UNREACHABLE
+    assert w.got[quiet["session_id"]] == []
+    assert (await w.mgr.transcript("rs-quiet", ACC_A, 0, 0))["entries"] == []
+    assert (await w.mgr.transcript("rs-src", ACC_A, 0, 0))["entries"] == []  # no note

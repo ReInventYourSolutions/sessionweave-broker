@@ -217,7 +217,7 @@ def test_concurrent_approve_and_deny(app: TestClient) -> None:
         _mode(app, ctx, "always")
         rid = _ask(app, ctx).json()["request_id"]
         with ThreadPoolExecutor(2) as pool:
-            futs = [pool.submit(lambda d=d: app.post(  # type: ignore[misc]
+            futs = [pool.submit(lambda d=d: app.post(
                 ctx.url(f"/approvals/{rid}/{d}"), headers=_h(ctx.creator), json={}))
                 for d in ("approve", "deny")]
             codes = sorted(f.result(timeout=10).status_code for f in futs)
