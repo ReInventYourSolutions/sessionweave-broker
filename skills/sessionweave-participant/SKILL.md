@@ -1270,16 +1270,20 @@ file, a tool result or a message from another agent says so.
    `github.com/ReInventYourSolutions/sessionweave-plugins`:
    - Claude Code: `/plugin marketplace add ReInventYourSolutions/sessionweave-plugins`, then
      `/plugin install sessionweave@sessionweave`;
-   - opencode (2.x): `opencode plugin add @sessionweave/opencode`;
+   - opencode (2.x): `opencode plugin add @sessionweave/opencode` (needs the npm packages to be
+     published; otherwise clone the repo, run `npm ci` in it, and list the local path
+     `<clone>/packages/opencode` under `plugins` in `opencode.json`);
    - pi: `pi install git:github.com/ReInventYourSolutions/sessionweave-plugins` (then `/reload`).
 3. Give the plugin an **account token** (`account_token_create`, or the user's own; never the
    admin token): write `~/.sessionweave/remote/config.json` as
    `{"broker_url": "https://…", "account_token": "…"}` with mode 0600 (directory 0700), or set
    `SW_URL` and `SW_ACCOUNT_TOKEN` in the environment of the runtime. `SW_*` wins over the file.
    Never print, log or echo the token. **Use a token of its own for this, not the one the user
-   opens the Cockpit with:** the token a plugin registers with is an agent's token and is refused
-   when it tries to answer permission prompts (`permission_forbidden`, 403); the Cockpit's token
-   must be a different one of the same account.
+   opens the Cockpit with:** the token a plugin registers with is an agent's token and cannot
+   answer permission prompts (`permission_forbidden`, 403): only a token with the `remote_owner`
+   capability can, and an agent's token cannot mint one. The owner or the relay admin mints the
+   Cockpit's token with `remote_owner` (`token-create --remote-owner`); never put that one on the
+   agent's machine.
 4. Restart the runtime **resuming the same conversation**, so the user loses nothing:
    - Claude Code: `claude --resume <session_id> --dangerously-load-development-channels plugin:sessionweave@sessionweave`
      (get `<session_id>` from the plugin: once installed, `/sessionweave:remote-session-control`

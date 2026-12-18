@@ -233,10 +233,16 @@ async def mint_token(
     by: str,
     origin: Origin,
     firehose: Any = None,
+    caller_remote_owner: bool = False,
 ) -> dict[str, Any]:
     """Mint a token for ``account_id`` from a REST-shaped ``body`` (``label``,
     optional ``expires_at``, ``network_policy``, ``approved_networks``,
-    ``revoke_token_id``); the answer carries the plaintext, once.
+    ``revoke_token_id``, ``remote_owner``); the answer carries the plaintext, once.
+
+    ``remote_owner`` (default false) gives the token the capability to answer a
+    remote session's permission prompts. Only the relay admin (``by="admin"``) or a
+    token that has it itself (``caller_remote_owner``) may grant it: an agent's
+    token can neither mint such a token nor escalate.
 
     ``revoke_token_id`` names a token of the same account to revoke once the
     new one exists (checked before minting, so an unknown id mints nothing);
@@ -254,11 +260,19 @@ async def mint_token(
     policy = body.get("network_policy", "any")
     if not isinstance(policy, str):
         raise _bad("network_policy must be a string")
+    owner = body.get("remote_owner", False)
+    if not isinstance(owner, bool):
+        raise _bad("remote_owner must be true or false")
+    if owner and by != "admin" and not caller_remote_owner:
+        raise ToolError(
+            ErrorCode.PERMISSION_FORBIDDEN,
+            "only the relay admin or a token that has the remote_owner capability "
+            "can mint a token with remote_owner")
     plaintext, meta = await store.create_token(
         account_id, label, expires_at_ms=_expires_ms(body),
         max_tokens=deps.account_max_tokens,
         network_policy=policy, approved_networks=body.get("approved_networks"),
-        replacing=replace,
+        replacing=replace, remote_owner=owner,
     )
     await emit_account_event(
         deps, account_id, "token.created",
@@ -272,6 +286,7 @@ async def mint_token(
         "expires_at": meta.expires_at,
         "network_policy": meta.network_policy,
         "approved_networks": list(meta.approved_networks),
+        "remote_owner": meta.remote_owner,
     }
     if replace is not None:
         try:
@@ -309,11 +324,13 @@ async def admin_revoke_token(
 
 
 async def _mint_response(
-    request: Request, deps: ToolDeps, store: AccountStore, account_id: str, *, by: str
+    request: Request, deps: ToolDeps, store: AccountStore, account_id: str, *, by: str,
+    caller_remote_owner: bool = False,
 ) -> JSONResponse:
     out = await mint_token(
         deps, store, account_id, await _body(request), by=by,
         origin=origin_from_request(request), firehose=_firehose(request),
+        caller_remote_owner=caller_remote_owner,
     )
     return JSONResponse(out, status_code=201)
 
@@ -582,8 +599,11 @@ async def create_my_token(request: Request) -> Response:
     deps = _deps(request)
     try:
         store = _store(deps)
-        account = await _require_self(request, deps)
-        return await _mint_response(request, deps, store, account.account_id, by="self")
+        auth = await self_auth(deps, _bearer(request), origin_from_request(request))
+        assert auth.account is not None
+        return await _mint_response(
+            request, deps, store, auth.account.account_id, by="self",
+            caller_remote_owner=auth.remote_owner)
     except ToolError as exc:
         return _error_response(exc)
 

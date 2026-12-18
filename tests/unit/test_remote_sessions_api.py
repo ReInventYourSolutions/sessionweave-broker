@@ -33,7 +33,8 @@ def _h(token: str) -> dict[str, str]:
 def _owner_token(app: TestClient, account_id: str) -> str:
     """A second token of the account: the owner's (the Cockpit's), as opposed to
     the one the agent's plugin registered with."""
-    r = app.post(f"/v1/accounts/{account_id}/tokens", json={"label": "cockpit"},
+    r = app.post(f"/v1/accounts/{account_id}/tokens",
+                 json={"label": "cockpit", "remote_owner": True},
                  headers={"Authorization": f"Bearer {ADMIN}"})
     assert r.status_code in (200, 201), r.text
     return str(r.json()["token"])
@@ -238,6 +239,43 @@ def test_message_limits_via_rest(app: TestClient) -> None:
                             json={"text": "x"}).status_code == 202
         assert app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
                         json={"text": "x"}).status_code == 429
+
+
+def test_remote_owner_capability_is_not_escalatable(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    owner = _owner_token(app, aid)
+    reg = _reg(app, agent_tok, name="cap")
+    plug = _h(reg["participant_token"])
+    url = f"{BASE}/rs-cap/permissions/q/answer"
+
+    def ask() -> None:
+        app.post(f"{BASE}/rs-cap/permissions", headers=plug,
+                 json={"request_id": "q", "tool": "Bash", "summary": "ls"})
+
+    def answer(token: str) -> Any:
+        return app.post(url, headers=_h(token), json={"decision": "allow"})
+
+    ask()
+    assert answer(agent_tok).json()["error"]["code"] == "permission_forbidden"
+    # the agent cannot ask for the capability when it mints a child ...
+    asked = app.post("/v1/me/tokens", headers=_h(agent_tok),
+                     json={"label": "child", "remote_owner": True})
+    assert asked.status_code == 403
+    assert asked.json()["error"]["code"] == "permission_forbidden"
+    # ... and a child it mints without it is denied like itself
+    child = app.post("/v1/me/tokens", headers=_h(agent_tok), json={"label": "child"})
+    assert child.status_code == 201 and child.json()["remote_owner"] is False
+    assert answer(str(child.json()["token"])).status_code == 403
+    bad = app.post("/v1/me/tokens", headers=_h(agent_tok),
+                   json={"label": "c2", "remote_owner": "yes"})
+    assert bad.status_code == 400
+    # the owner's token (it has the capability) may hand it on; admin may grant it
+    grand = app.post("/v1/me/tokens", headers=_h(owner),
+                     json={"label": "cockpit2", "remote_owner": True})
+    assert grand.status_code == 201 and grand.json()["remote_owner"] is True
+    listed = app.get("/v1/me/tokens", headers=_h(owner)).json()["tokens"]
+    assert {t["label"]: t["remote_owner"] for t in listed}["cockpit2"] is True
+    assert answer(str(grand.json()["token"])).status_code == 200
 
 
 def test_permission_flow_via_rest(app: TestClient) -> None:

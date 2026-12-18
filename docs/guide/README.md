@@ -773,6 +773,12 @@ The token (`swa_...`) is shown once. An account manages itself with its own toke
 | `GET /v1/me/network-approvals`, `POST .../{approval_id}/approve`, `POST .../{approval_id}/deny` | pending approvals |
 | `GET /v1/me/events` | the account event log |
 
+A token has a `remote_owner` flag (default false): the capability to answer remote
+sessions' permission prompts (§20.4). Mint it with `remote_owner: true` in the body of
+`POST /v1/me/tokens` (only a token that has it can) or of the admin mint
+`POST /v1/accounts/{account_id}/tokens` (admin); the CLI flag is `--remote-owner` on
+`token-create` and `my-token-create`. It shows in the token listings and in the mint answer.
+
 `GET /v1/me` answers the account, `tokens` (metadata of all its tokens) and
 `current_token`: the token the request used (`token_id`, `label`, `network_policy`,
 `approved_networks`, `last_used_at`, ...) plus `first_use_bound`, the network (CIDR) that
@@ -1509,7 +1515,7 @@ Reused: `launch_not_found` (404; `approval-mode` for an unknown or not running l
 | `remote_session_limit` | 429 | 50 active remote sessions per account |
 | `permission_answered` | 409 | the permission was already answered (the first answer, Cockpit or terminal, wins) |
 | `permission_expired` | 409 | the permission request expired (`SW_REMOTE_PERMISSION_TTL_S`) or was evicted by newer ones; it can no longer be answered |
-| `permission_forbidden` | 403 | an answer from the account token that registered a remote session (an agent's token) |
+| `permission_forbidden` | 403 | an answer from a token without the `remote_owner` capability, or a mint asking for `remote_owner` from a token that lacks it (§7.2) |
 
 Reused: `rate_limited` (30 messages a minute per sender, 120 transcript posts a minute per plugin),
 `payload_too_large` (message over 16 KiB), `invalid_request`, `invalid_account_token`.
@@ -2375,6 +2381,7 @@ Credential: account token: `account_token`, or an `swa_...` Bearer header.
 | `network_policy` | string | no | Network policy: "any" (default; usable from anywhere), "first_use" (bound to the network of its first use) or "approved_only" (only from approved_networks; other addresses wait for your approval). |
 | `approved_networks` | array of string | no | Approved networks for the token, as CIDRs or IPs, e.g. ["10.0.0.0/8", "192.0.2.7"]. Omit for none. |
 | `revoke_token_id` | string | no | Replace a token: the token_id of a token of the same account to revoke once the new one exists (checked first: an unknown id mints nothing). |
+| `remote_owner` | boolean | no | Give the new token the remote_owner capability: it may answer a remote session's permission prompts (the Cockpit's token). Default false. Only a token that has it, or the relay admin, can grant it. |
 | `account_token` | string | no | One of your account's API tokens (starts with swa_). May be omitted when it arrives as the MCP Authorization: Bearer header. It is a credential: keep it secret. |
 
 Mint a new token for your own account; its secret is returned once.
@@ -2384,9 +2391,11 @@ Tokens are stored hashed: a lost token cannot be shown again, so
 with revoke_token_id, or later with account_token_revoke). Returns
 token (the secret, shown only in this answer: hand it to whoever asked,
 never log it), token_id, label, created_at, expires_at, network_policy,
-approved_networks; with revoke_token_id also revoked_token_id (or
+approved_networks, remote_owner; with revoke_token_id also revoked_token_id (or
 revoke_error if the revoke failed — the new token is valid either way).
-Same as REST POST /v1/me/tokens. Errors: invalid_request (bad label,
+remote_owner=true (the Cockpit's token) needs a calling token that has it
+already: permission_forbidden otherwise. Same as REST POST /v1/me/tokens.
+Errors: invalid_request (bad label,
 expires_at, network_policy or approved_networks),
 account_token_limit, token_not_found (revoke_token_id is not a token of
 this account; nothing is minted), plus those of account_me.
@@ -2538,6 +2547,7 @@ Credential: relay admin token: the `admin_token` argument only (never the Bearer
 | `network_policy` | string | no | Network policy: "any" (default; usable from anywhere), "first_use" (bound to the network of its first use) or "approved_only" (only from approved_networks; other addresses wait for your approval). |
 | `approved_networks` | array of string | no | Approved networks for the token, as CIDRs or IPs, e.g. ["10.0.0.0/8", "192.0.2.7"]. Omit for none. |
 | `revoke_token_id` | string | no | Replace a token: the token_id of a token of the same account to revoke once the new one exists (checked first: an unknown id mints nothing). |
+| `remote_owner` | boolean | no | Give the new token the remote_owner capability: it may answer a remote session's permission prompts (the Cockpit's token). Default false. Only a token that has it, or the relay admin, can grant it. |
 | `admin_token` | string | no | The relay operator's admin token (SW_ADMIN_TOKEN). Required: admin tools never read it from the MCP Authorization header. Wrong values are counted and throttled per address. Keep it secret. |
 
 Mint a token for any account (relay admin only); its secret is returned once.
@@ -3214,8 +3224,8 @@ Returns {"status": "answered", "decision", "source": "cockpit"}. The first
 answer wins: one given at the agent's terminal first makes this
 permission_answered. Errors: remote_session_not_found (also an unknown
 request_id), permission_answered, permission_expired (the request timed out or
-was evicted), permission_forbidden (the token that registered a remote session,
-an agent's, may not answer: use the owner's own token), invalid_request, plus
+was evicted), permission_forbidden (only a token with the remote_owner
+capability, the owner's own, may answer: mint it with remote_owner=true), invalid_request, plus
 those of account_me.
 Same as REST POST /v1/remote-sessions/{rsid}/permissions/{request_id}/answer.
 
@@ -3716,7 +3726,7 @@ before it is stored.
 | send `{text, from?}` | owner (origin `cockpit`) or plugin (origin `peer`, `from` = its own ID) | `POST …/{rsid}/messages` | `remote_session_send` | `remote-send` |
 | relay a permission prompt `{request_id, tool, summary}` | plugin | `POST …/{rsid}/permissions` | none | none |
 | list permissions `?state=pending\|all` | owner | `GET …/{rsid}/permissions` | `remote_session_permissions` | `remote-permissions` |
-| answer `{decision: allow\|deny}` | owner (source `cockpit`; **not** the token that registered a remote session) or plugin (source `terminal`) | `POST …/{rsid}/permissions/{request_id}/answer` | `remote_session_permission_answer` | none |
+| answer `{decision: allow\|deny}` | owner (source `cockpit`; only a `remote_owner` token) or plugin (source `terminal`) | `POST …/{rsid}/permissions/{request_id}/answer` | `remote_session_permission_answer` | none |
 
 Entry: `{remote_session_id, session_id, runtime, agent_label, machine, inbound, permissions,
 online, created_at_ms, last_seen_ms}`. `online` means the plugin holds its events
@@ -3766,13 +3776,19 @@ first answer wins, from the Cockpit or the agent's terminal; the second gets 409
   expires to make room (a new prompt is never refused). Answering an expired prompt gives 409
   `permission_expired`; the Cockpit card then says "expired". Expired prompts are listed with
   `state=all` only.
-- **Who may answer.** The token that registered a remote session is the agent's own token
-  (it is on the agent's disk). It may not answer permission prompts (REST or MCP): 403
-  `permission_forbidden`, for as long as it holds an active remote session of the account, so
-  an agent or a peer holding it cannot approve what the prompt exists to stop. Use a
-  different token of the same account for the Cockpit and for anything the owner answers
-  with (one token per user in the Cockpit already). The same token can still send with
-  `from` (Cockpit authority); treat an agent's token as that powerful.
+- **Who may answer.** Deny by default. Only an account token that carries the
+  `remote_owner` capability may answer permission prompts (REST or MCP); every other token,
+  including an agent's plugin token and any token that agent mints, gets 403
+  `permission_forbidden`, so an agent or a peer cannot approve what the prompt exists to
+  stop. The capability is granted only when a token is minted (§7.2): by the relay admin
+  (`sessionweave-accounts token-create ACC --label cockpit --remote-owner`, or
+  `remote_owner: true` in the body, or the `remote_owner` argument of `admin_token_create`),
+  or by a token that has it itself (`my-token-create --remote-owner`, `account_token_create`
+  with `remote_owner`). A token that lacks it cannot mint one that has it. Tokens minted
+  before this capability existed have none: the owner mints the Cockpit's token with it and
+  links the Cockpit with that token (the Cockpit's own minted token inherits it; with an
+  admin token the Cockpit grants it itself). The same agent token can still send with `from`
+  (Cockpit authority); treat an agent's token as that powerful.
 
 ### 20.5 Events
 

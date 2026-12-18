@@ -63,7 +63,9 @@ def _rsid(request: Request) -> str:
 async def _account(request: Request, deps: ToolDeps) -> RemotePrincipal:
     auth = await self_auth(deps, _bearer(request), origin_from_request(request))
     assert auth.account is not None
-    return RemotePrincipal("account", auth.account.account_id, token_id=auth.token_id)
+    return RemotePrincipal(
+        "account", auth.account.account_id, token_id=auth.token_id,
+        remote_owner=auth.remote_owner)
 
 
 async def _either(request: Request, deps: ToolDeps) -> RemotePrincipal:

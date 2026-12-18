@@ -20,8 +20,10 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   A reclaim keeps the transcript and `seq` (an open Cockpit chat goes on) and a plugin that lost its
   reclaim token (broker restart) gets its previous ID back by name when it is free. Pending
   permission prompts expire (`SW_REMOTE_PERMISSION_TTL_S`, default 600) and the oldest is evicted
-  at the cap of 20 instead of refusing a new one (409 `permission_expired`); the account token that
-  registered a remote session cannot answer permission prompts (403 `permission_forbidden`); the
+  at the cap of 20 instead of refusing a new one (409 `permission_expired`); only a token with the new `remote_owner`
+  capability (the Cockpit's; the admin or such a token mints it: `--remote-owner`, migration
+  010; existing tokens get none) can answer permission prompts, any other is 403
+  `permission_forbidden`, and a token without it cannot mint one with it; the
   owner's `@rs-x` in a chat reaches that chat's plugin as the informational event `remote.sent`;
   REST paths accept `@` and upper case.
 - Participant skill 0.29.0: §4.11 Remote session control (setup per runtime, outbound-only fallback, peer-message rule, `remote_send`).

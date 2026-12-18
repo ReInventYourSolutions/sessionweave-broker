@@ -344,6 +344,11 @@ TokenPolicyArg = Annotated[str | None, Field(
                 "(bound to the network of its first use) or \"approved_only\" (only "
                 "from approved_networks; other addresses wait for your approval).")]
 
+RemoteOwnerArg = Annotated[bool | None, Field(
+    description="Give the new token the remote_owner capability: it may answer a remote "
+                "session's permission prompts (the Cockpit's token). Default false. Only "
+                "a token that has it, or the relay admin, can grant it.")]
+
 TokenNetworksArg = Annotated[list[str] | None, Field(
     description="Approved networks for the token, as CIDRs or IPs, e.g. "
                 '["10.0.0.0/8", "192.0.2.7"]. Omit for none.')]
@@ -1489,11 +1494,13 @@ def _build_fastmcp(
     def _mint_body(
         label: str, expires_at: str | None, network_policy: str | None,
         approved_networks: list[str] | None, revoke_token_id: str | None,
+        remote_owner: bool | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"label": label}
         for key, value in (
             ("expires_at", expires_at), ("network_policy", network_policy),
             ("approved_networks", approved_networks), ("revoke_token_id", revoke_token_id),
+            ("remote_owner", remote_owner),
         ):
             if value is not None:
                 body[key] = value
@@ -1543,6 +1550,7 @@ def _build_fastmcp(
         network_policy: TokenPolicyArg = None,
         approved_networks: TokenNetworksArg = None,
         revoke_token_id: RevokeTokenIdArg = None,
+        remote_owner: RemoteOwnerArg = None,
         account_token: AccountTokenArg = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -1553,18 +1561,22 @@ def _build_fastmcp(
     with revoke_token_id, or later with account_token_revoke). Returns
     token (the secret, shown only in this answer: hand it to whoever asked,
     never log it), token_id, label, created_at, expires_at, network_policy,
-    approved_networks; with revoke_token_id also revoked_token_id (or
+    approved_networks, remote_owner; with revoke_token_id also revoked_token_id (or
     revoke_error if the revoke failed — the new token is valid either way).
-    Same as REST POST /v1/me/tokens. Errors: invalid_request (bad label,
+    remote_owner=true (the Cockpit's token) needs a calling token that has it
+    already: permission_forbidden otherwise. Same as REST POST /v1/me/tokens.
+    Errors: invalid_request (bad label,
     expires_at, network_policy or approved_networks),
     account_token_limit, token_not_found (revoke_token_id is not a token of
     this account; nothing is minted), plus those of account_me.
     """
-        store, account = await _self(account_token, ctx)
+        store, auth = await _self_auth(account_token, ctx)
         return await accounts_api.mint_token(
-            deps, store, account.account_id,
-            _mint_body(label, expires_at, network_policy, approved_networks, revoke_token_id),
+            deps, store, auth.account.account_id,
+            _mint_body(label, expires_at, network_policy, approved_networks,
+                       revoke_token_id, remote_owner),
             by="self", origin=current_origin(_client_ip(ctx)), firehose=firehose,
+            caller_remote_owner=auth.remote_owner,
         )
 
     @_tool("account_token_revoke")
@@ -1724,6 +1736,7 @@ def _build_fastmcp(
         network_policy: TokenPolicyArg = None,
         approved_networks: TokenNetworksArg = None,
         revoke_token_id: RevokeTokenIdArg = None,
+        remote_owner: RemoteOwnerArg = None,
         admin_token: AdminTokenArg = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -1741,7 +1754,8 @@ def _build_fastmcp(
         store = _admin(admin_token, ctx)
         return await accounts_api.mint_token(
             deps, store, account_id,
-            _mint_body(label, expires_at, network_policy, approved_networks, revoke_token_id),
+            _mint_body(label, expires_at, network_policy, approved_networks,
+                       revoke_token_id, remote_owner),
             by="admin", origin=current_origin(_client_ip(ctx)), firehose=firehose,
         )
 
@@ -2583,15 +2597,16 @@ def _build_fastmcp(
     answer wins: one given at the agent's terminal first makes this
     permission_answered. Errors: remote_session_not_found (also an unknown
     request_id), permission_answered, permission_expired (the request timed out or
-    was evicted), permission_forbidden (the token that registered a remote session,
-    an agent's, may not answer: use the owner's own token), invalid_request, plus
+    was evicted), permission_forbidden (only a token with the remote_owner
+    capability, the owner's own, may answer: mint it with remote_owner=true), invalid_request, plus
     those of account_me.
     Same as REST POST /v1/remote-sessions/{rsid}/permissions/{request_id}/answer.
     """
         _store, auth = await _self_auth(account_token, ctx)
         return await deps.remote_sessions.answer_permission(
             _rsid(remote_session_id),
-            RemotePrincipal("account", auth.account.account_id, token_id=auth.token_id),
+            RemotePrincipal("account", auth.account.account_id, token_id=auth.token_id,
+                            remote_owner=auth.remote_owner),
             request_id, decision, None)
 
     @_tool("approval_request")

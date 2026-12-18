@@ -86,6 +86,10 @@ async def test_remote_session_tools_round_trip(tmp_path: Path) -> None:
         code, _ = await mcp_outcome(stranger, "remote_session_permissions", {
             "remote_session_id": "rs-gamma"})
         assert code == "remote_session_not_found"
+        # an agent cannot mint itself the capability either
+        code, _ = await mcp_outcome(agent, "account_token_create", {
+            "label": "sneaky", "remote_owner": True})
+        assert code == "permission_forbidden"
         # the token that registered the remote sessions (an agent's) may not answer
         code, _ = await mcp_outcome(agent, "remote_session_permission_answer", {
             "remote_session_id": "rs-gamma", "request_id": "p1", "decision": "allow"})

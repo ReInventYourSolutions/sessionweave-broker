@@ -42,7 +42,7 @@ async def seeded_relay(
     ptoken, _ = await accounts.create_token(pending.account_id, "p")
     revoked, rec = await accounts.create_token(acc.account_id, "r")
     await accounts.revoke_token(acc.account_id, rec.token_id)
-    owner_token, _ = await accounts.create_token(acc.account_id, "owner")
+    owner_token, _ = await accounts.create_token(acc.account_id, "owner", remote_owner=True)
     await store.close()
     env = {"SW_ADMIN_TOKEN": ADMIN, **(env_extra or {})}
     if mode is not None:

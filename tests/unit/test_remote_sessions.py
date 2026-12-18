@@ -26,7 +26,9 @@ from sessionweave.remote_sessions import (
 )
 
 A, B = "acc_a", "acc_b"
-ACC_A, ACC_B = RemotePrincipal("account", A), RemotePrincipal("account", B)
+# the owners' (Cockpit) tokens: they have the remote_owner capability
+ACC_A = RemotePrincipal("account", A, remote_owner=True)
+ACC_B = RemotePrincipal("account", B, remote_owner=True)
 
 
 class _Clock:
@@ -729,35 +731,24 @@ async def test_pending_cap_evicts_the_oldest_instead_of_refusing(w: _World) -> N
     assert _code(exc) is ErrorCode.PERMISSION_EXPIRED
 
 
-async def test_registering_token_cannot_answer_permissions(w: _World) -> None:
+async def test_only_a_remote_owner_token_answers_permissions(w: _World) -> None:
     out = await w.reg(name="own", token_id="tok_agent")
     plugin = w.plugin(out)
     await w.mgr.ask_permission("rs-own", plugin, "r", "Bash", "x")
-    agent = RemotePrincipal("account", A, token_id="tok_agent")
-    with pytest.raises(ToolError) as exc:
-        await w.mgr.answer_permission("rs-own", agent, "r", "allow", None)
-    assert _code(exc) is ErrorCode.PERMISSION_FORBIDDEN
-    # another agent's token (it registered a session of its own) is refused too
-    await w.reg(name="peer", token_id="tok_other")
-    with pytest.raises(ToolError) as exc:
-        await w.mgr.answer_permission(
-            "rs-own", RemotePrincipal("account", A, token_id="tok_other"), "r", "allow", None)
-    assert _code(exc) is ErrorCode.PERMISSION_FORBIDDEN
-    # the owner's own token (never registered anything) answers
-    owner = RemotePrincipal("account", A, token_id="tok_owner")
+    # deny by default: an agent's token, any other token, and an unknown caller
+    for who in (RemotePrincipal("account", A, token_id="tok_agent"),
+                RemotePrincipal("account", A, token_id="tok_never_registered"),
+                RemotePrincipal("account", A)):
+        with pytest.raises(ToolError) as exc:
+            await w.mgr.answer_permission("rs-own", who, "r", "allow", None)
+        assert _code(exc) is ErrorCode.PERMISSION_FORBIDDEN
+    owner = RemotePrincipal("account", A, token_id="tok_owner", remote_owner=True)
     res = await w.mgr.answer_permission("rs-own", owner, "r", "allow", None)
     assert res["status"] == "answered"
     # the plugin's terminal answers are unaffected
     await w.mgr.ask_permission("rs-own", plugin, "r2", "Bash", "x")
     assert (await w.mgr.answer_permission("rs-own", plugin, "r2", "deny", "terminal"))[
         "source"] == "terminal"
-    # once the agent's sessions have ended, its token is an ordinary one again
-    await w.mgr.end(ACC_A, "rs-own", reason="test")
-    await w.mgr.end(ACC_A, "rs-peer", reason="test")
-    again = await w.reg(name="own2")
-    await w.mgr.ask_permission("rs-own2", w.plugin(again), "z", "Bash", "x")
-    res = await w.mgr.answer_permission("rs-own2", agent, "z", "allow", None)
-    assert res["status"] == "answered"
 
 
 async def test_cockpit_send_from_tells_the_sender(w: _World) -> None:

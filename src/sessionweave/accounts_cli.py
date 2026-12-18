@@ -85,6 +85,9 @@ def _token_create_args(tc: argparse.ArgumentParser) -> None:
                     help="approved network (CIDR or IP); repeatable")
     tc.add_argument("--revoke", metavar="TOKEN_ID",
                     help="after minting, revoke this token (replace it); checked first")
+    tc.add_argument("--remote-owner", action="store_true",
+                    help="let the token answer remote sessions' permission prompts "
+                         "(the Cockpit's token); only the admin or a token that has it can grant")
 
 
 def _networks_args(tn: argparse.ArgumentParser) -> None:
@@ -314,6 +317,8 @@ def _create_body(args: argparse.Namespace) -> dict[str, Any]:
         body["network_policy"] = args.network_policy
     if args.network:
         body["approved_networks"] = args.network
+    if getattr(args, "remote_owner", False):
+        body["remote_owner"] = True
     return body
 
 

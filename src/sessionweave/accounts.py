@@ -56,7 +56,7 @@ def session_creation_mode(env: Mapping[str, str]) -> Literal["open", "account"]:
 _ACCOUNT_COLS = "account_id, name, status, contact, created_by, created_at"
 _TOKEN_COLS = (
     "token_id, account_id, label, created_at, expires_at, revoked_at,"
-    " network_policy, approved_networks, last_used_at, last_used_ip"
+    " network_policy, approved_networks, last_used_at, last_used_ip, remote_owner"
 )
 NETWORK_POLICIES: frozenset[str] = frozenset({"any", "first_use", "approved_only"})
 APPROVAL_TTL_MS = 24 * 3_600_000
@@ -98,12 +98,14 @@ class AccountToken:
     approved_networks: tuple[str, ...] = ()
     last_used_at: int | None = None
     last_used_ip: str | None = None
+    # May answer a remote session's permission prompts (the Cockpit's token).
+    remote_owner: bool = False
 
     @classmethod
     def from_row(cls, row: Any) -> AccountToken:
         return cls(
             row[0], row[1], row[2], row[3], row[4], row[5],
-            row[6], tuple(json.loads(row[7])), row[8], row[9],
+            row[6], tuple(json.loads(row[7])), row[8], row[9], bool(row[10]),
         )
 
     def to_public(self) -> dict[str, Any]:
@@ -112,6 +114,7 @@ class AccountToken:
             "approved_networks": list(self.approved_networks),
             "last_used_at": self.last_used_at,
             "last_used_ip": self.last_used_ip,
+            "remote_owner": self.remote_owner,
             "token_id": self.token_id,
             "account_id": self.account_id,
             "label": self.label,
@@ -134,6 +137,8 @@ class AuthResult:
     # The network (CIDR) this very authentication bound a fresh first_use
     # token to, else None.
     first_use_bound: str | None = None
+    # The calling token has the remote-owner capability.
+    remote_owner: bool = False
 
 
 def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -340,6 +345,7 @@ class AccountStore:
         network_policy: str = "any",
         approved_networks: list[str] | None = None,
         replacing: str | None = None,
+        remote_owner: bool = False,
     ) -> tuple[str, AccountToken]:
         """Mint a token; the plaintext is returned here and never stored.
 
@@ -368,6 +374,7 @@ class AccountStore:
             revoked_at=None,
             network_policy=network_policy,
             approved_networks=tuple(networks),
+            remote_owner=remote_owner,
         )
         conn = self._write_conn()
         async with self._store._write_tx_lock:
@@ -389,10 +396,10 @@ class AccountStore:
                 await conn.execute(
                     "INSERT INTO account_tokens (token_id, account_id, token_hash,"
                     " label, created_at, expires_at, revoked_at, network_policy,"
-                    " approved_networks) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                    " approved_networks, remote_owner) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
                     (meta.token_id, account_id, hash_token(plaintext), label,
                      meta.created_at, expires_at_ms, network_policy,
-                     json.dumps(networks)),
+                     json.dumps(networks), int(remote_owner)),
                 )
             except sqlite3.IntegrityError as exc:  # account deleted concurrently
                 raise _not_found(account_id) from exc
@@ -540,7 +547,7 @@ class AccountStore:
         async with self._read().execute(
             "SELECT a.account_id, a.name, a.status, a.contact, a.created_by,"
             " a.created_at, t.token_id, t.label, t.revoked_at, t.expires_at,"
-            " t.network_policy, t.approved_networks, t.last_used_at"
+            " t.network_policy, t.approved_networks, t.last_used_at, t.remote_owner"
             " FROM account_tokens t JOIN accounts a ON a.account_id = t.account_id"
             " WHERE t.token_hash = ?",
             (hash_token(token),),
@@ -576,7 +583,7 @@ class AccountStore:
             await self._touch(token_id, row[12], now_ms, origin)
         return AuthResult(
             account, token_id, token_label=label, account_id=account.account_id,
-            expires_at=row[9], first_use_bound=bound,
+            expires_at=row[9], first_use_bound=bound, remote_owner=bool(row[13]),
         )
 
     async def _reject(

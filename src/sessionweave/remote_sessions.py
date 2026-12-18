@@ -89,6 +89,8 @@ class RemotePrincipal:
     session_id: str | None = None
     # The account token that made the call (None when unknown, e.g. tests).
     token_id: str | None = None
+    # The calling account token has the remote_owner capability (the Cockpit's).
+    remote_owner: bool = False
 
 
 @dataclass
@@ -651,13 +653,12 @@ class RemoteSessionManager:
         source: Any,
     ) -> dict[str, Any]:
         rec = self._lookup(principal, rsid)
-        if principal.role == "account" and principal.token_id is not None \
-                and self._registered_by(principal.account_id, principal.token_id):
+        if principal.role == "account" and not principal.remote_owner:
             raise ToolError(
                 ErrorCode.PERMISSION_FORBIDDEN,
-                "this account token registered a remote session (an agent's token): "
-                "permission prompts are answered with a different token, the owner's "
-                "(the Cockpit's)")
+                "this token may not answer remote permission prompts: only a token with "
+                "the remote_owner capability (the owner's, the Cockpit's) can; the "
+                "owner or the relay admin mints one with remote_owner=true")
         if decision not in ("allow", "deny"):
             raise _invalid("decision must be allow or deny")
         expected = "cockpit" if principal.role == "account" else "terminal"
@@ -708,10 +709,6 @@ class RemoteSessionManager:
         for q in rec.asked.values():
             if q.status == "pending" and q.created_at_ms <= cutoff:
                 q.status = "expired"
-
-    def _registered_by(self, account_id: str, token_id: str) -> bool:
-        return any(r.registered_by == token_id for r in self._by_id.values()
-                   if r.account_id == account_id)
 
     # --- liveness ---
 
