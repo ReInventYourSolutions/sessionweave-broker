@@ -30,6 +30,15 @@ def _h(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _owner_token(app: TestClient, account_id: str) -> str:
+    """A second token of the account: the owner's (the Cockpit's), as opposed to
+    the one the agent's plugin registered with."""
+    r = app.post(f"/v1/accounts/{account_id}/tokens", json={"label": "cockpit"},
+                 headers={"Authorization": f"Bearer {ADMIN}"})
+    assert r.status_code in (200, 201), r.text
+    return str(r.json()["token"])
+
+
 def _reg(app: TestClient, token: str, **body: Any) -> dict[str, Any]:
     r = app.post(BASE, headers=_h(token), json={
         "runtime": "claude", "agent_label": "claude@box", "machine": "box",
@@ -232,8 +241,9 @@ def test_message_limits_via_rest(app: TestClient) -> None:
 
 
 def test_permission_flow_via_rest(app: TestClient) -> None:
-    _a, tok, _ = _account(app)
-    reg = _reg(app, tok, name="perm")
+    aid, agent_tok, _ = _account(app)
+    tok = _owner_token(app, aid)
+    reg = _reg(app, agent_tok, name="perm")
     plug = _h(reg["participant_token"])
     with _ws(app, reg) as ws:
         ask = app.post(f"{BASE}/rs-perm/permissions", headers=plug,
@@ -251,6 +261,15 @@ def test_permission_flow_via_rest(app: TestClient) -> None:
         assert again.json()["error"]["code"] == "permission_answered"
         second = app.post(url, headers=_h(tok), json={"decision": "deny"})
         assert second.status_code == 409
+        # the agent's own token (it registered a remote session) cannot answer
+        app.post(f"{BASE}/rs-perm/permissions", headers=plug,
+                 json={"request_id": "q2", "tool": "Bash", "summary": "ls"})
+        forbidden = app.post(f"{BASE}/rs-perm/permissions/q2/answer",
+                             headers=_h(agent_tok), json={"decision": "allow"})
+        assert forbidden.status_code == 403
+        assert forbidden.json()["error"]["code"] == "permission_forbidden"
+        pend = app.get(f"{BASE}/rs-perm/permissions", headers=_h(tok)).json()["permissions"]
+        assert [p["request_id"] for p in pend] == ["q2"]
     # account events carry the permission notification
     events = app.get("/v1/me/events?limit=50", headers=_h(tok)).json()["events"]
     kinds = [e["kind"] for e in events]
@@ -323,3 +342,23 @@ def test_transcript_entries_carry_the_sender(app: TestClient) -> None:
     assert got[0]["from_rsid"] == "rs-src" and got[0]["from_label"] == "Claude A"
     assert got[0]["origin"] == "peer"
     assert "from_rsid" not in got[1] and got[1]["origin"] == "cockpit"
+
+
+def test_rest_paths_accept_at_and_case(app: TestClient) -> None:
+    _aid, tok, _ = _account(app)
+    reg = _reg(app, tok, name="norm")
+    other = _reg(app, tok, name="norm2")
+    plug = _h(reg["participant_token"])
+    with _ws(app, other):
+        for form in ("RS-Norm2", "@rs-norm2", " rs-norm2"):
+            sent = app.post(f"{BASE}/{form.strip()}/messages", headers=_h(tok),
+                            json={"text": "hi"})
+            assert sent.status_code == 202, (form, sent.text)
+        peer = app.post(f"{BASE}/@RS-Norm2/messages", headers=plug,
+                        json={"text": "yo", "from": "@RS-NORM"})
+        assert peer.status_code == 202, peer.text
+    assert app.get(f"{BASE}/RS-NORM/transcript", headers=_h(tok)).status_code == 200
+    assert app.post(f"{BASE}/@Rs-Norm/transcript", headers=plug, json={
+        "entries": [{"role": "user", "text": "a"}]}).status_code == 200
+    assert app.patch(f"{BASE}/@RS-Norm", headers=_h(tok), json={"new_id": "n3"}).status_code == 200
+    assert app.delete(f"{BASE}/RS-N3", headers=_h(tok)).status_code == 204

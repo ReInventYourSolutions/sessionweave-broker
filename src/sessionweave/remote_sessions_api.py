@@ -51,10 +51,19 @@ async def _json(request: Request, allowed: tuple[str, ...]) -> dict[str, Any]:
     return body
 
 
+def rsid_of(raw: Any) -> Any:
+    """An ID as a person writes it: no leading @, lower case (like MCP and CLI)."""
+    return raw.strip().removeprefix("@").lower() if isinstance(raw, str) else raw
+
+
+def _rsid(request: Request) -> str:
+    return str(rsid_of(request.path_params["rsid"]))
+
+
 async def _account(request: Request, deps: ToolDeps) -> RemotePrincipal:
     auth = await self_auth(deps, _bearer(request), origin_from_request(request))
     assert auth.account is not None
-    return RemotePrincipal("account", auth.account.account_id)
+    return RemotePrincipal("account", auth.account.account_id, token_id=auth.token_id)
 
 
 async def _either(request: Request, deps: ToolDeps) -> RemotePrincipal:
@@ -79,7 +88,8 @@ async def _register(request: Request, deps: ToolDeps) -> Response:
         "name", "runtime", "agent_label", "machine", "inbound", "permissions",
         "reclaim_token"))
     return JSONResponse(
-        await deps.remote_sessions.register(principal.account_id, body), status_code=201)
+        await deps.remote_sessions.register(
+            principal.account_id, body, token_id=principal.token_id), status_code=201)
 
 
 async def _list(request: Request, deps: ToolDeps) -> Response:
@@ -91,13 +101,13 @@ async def _rename(request: Request, deps: ToolDeps) -> Response:
     principal = await _account(request, deps)
     body = await _json(request, ("new_id",))
     return JSONResponse(await deps.remote_sessions.rename(
-        principal.account_id, request.path_params["rsid"], body.get("new_id")))
+        principal.account_id, _rsid(request), body.get("new_id")))
 
 
 async def _end(request: Request, deps: ToolDeps) -> Response:
     principal = await _either(request, deps)
     await deps.remote_sessions.end(
-        principal, request.path_params["rsid"],
+        principal, _rsid(request),
         reason="ended_by_plugin" if principal.role == "plugin" else "ended_by_owner")
     return Response(status_code=204)
 
@@ -108,7 +118,7 @@ async def _post_transcript(request: Request, deps: ToolDeps) -> Response:
         raise ToolError(ErrorCode.REMOTE_SESSION_NOT_FOUND, "no such remote session")
     body = await _json(request, ("entries",))
     seq = await deps.remote_sessions.append_transcript(
-        request.path_params["rsid"], plugin, body.get("entries"))
+        _rsid(request), plugin, body.get("entries"))
     return JSONResponse({"seq": seq})
 
 
@@ -122,16 +132,16 @@ async def _get_transcript(request: Request, deps: ToolDeps) -> Response:
         raise _invalid("wait must be a number of seconds from 0 to 30")
     principal = await _account(request, deps)
     return JSONResponse(await deps.remote_sessions.transcript(
-        request.path_params["rsid"], principal, int(after_raw), wait))
+        _rsid(request), principal, int(after_raw), wait))
 
 
 async def _send(request: Request, deps: ToolDeps) -> Response:
     principal = await _either(request, deps)
     body = await _json(request, ("text", "from"))
     out = await deps.remote_sessions.send(
-        request.path_params["rsid"], principal=principal,
+        _rsid(request), principal=principal,
         origin="peer" if principal.role == "plugin" else "cockpit",
-        from_rsid=body.get("from"), text=body.get("text"))
+        from_rsid=rsid_of(body.get("from")), text=body.get("text"))
     return JSONResponse(out, status_code=202)
 
 
@@ -141,7 +151,7 @@ async def _ask(request: Request, deps: ToolDeps) -> Response:
         raise ToolError(ErrorCode.REMOTE_SESSION_NOT_FOUND, "no such remote session")
     body = await _json(request, ("request_id", "tool", "summary"))
     out = await deps.remote_sessions.ask_permission(
-        request.path_params["rsid"], plugin, body.get("request_id"), body.get("tool"),
+        _rsid(request), plugin, body.get("request_id"), body.get("tool"),
         body.get("summary", ""))
     return JSONResponse(out, status_code=201)
 
@@ -150,7 +160,7 @@ async def _answer(request: Request, deps: ToolDeps) -> Response:
     principal = await _either(request, deps)
     body = await _json(request, ("decision", "source"))
     out = await deps.remote_sessions.answer_permission(
-        request.path_params["rsid"], principal, request.path_params["request_id"],
+        _rsid(request), principal, request.path_params["request_id"],
         body.get("decision"), body.get("source"))
     return JSONResponse(out)
 
@@ -158,7 +168,7 @@ async def _answer(request: Request, deps: ToolDeps) -> Response:
 async def _permissions(request: Request, deps: ToolDeps) -> Response:
     principal = await _account(request, deps)
     return JSONResponse(deps.remote_sessions.list_permissions(
-        request.path_params["rsid"], principal,
+        _rsid(request), principal,
         request.query_params.get("state") or "pending"))
 
 

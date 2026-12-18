@@ -47,9 +47,10 @@ class _World:
     got: dict[str, list[tuple[str, dict[str, Any]]]]
 
     async def reg(self, account: str = A, **body: Any) -> dict[str, Any]:
+        token_id = body.pop("token_id", None)
         body = {"runtime": "claude", "agent_label": "claude@box", "machine": "box",
                 "inbound": True, "permissions": True, **body}
-        return await self.mgr.register(account, body)
+        return await self.mgr.register(account, body, token_id=token_id)
 
     async def online(self, out: dict[str, Any]) -> None:
         sess = self.registry.get(out["session_id"])
@@ -626,3 +627,185 @@ async def test_transcript_entry_records_sender_at_send_time(w: _World) -> None:
     assert (peer["origin"], peer["from_rsid"], peer["from_label"]) == ("peer", "rs-src", "Claude A")
     assert (withfrom["origin"], withfrom["from_rsid"]) == ("cockpit", "rs-src")
     assert "from_rsid" not in plain and "from_label" not in plain
+
+
+# --- final-review fixes -----------------------------------------------------------
+
+
+def _slow_registry(w: _World, before_create: Any) -> None:
+    """Run ``before_create()`` inside every registry.create (the registry has slots)."""
+    real = w.mgr._registry
+
+    class Slow:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        async def create(self, *a: Any, **k: Any) -> Any:
+            await before_create()
+            return await real.create(*a, **k)
+
+    w.mgr._registry = Slow()  # type: ignore[assignment]
+
+
+async def test_reclaim_keeps_transcript_seq_and_long_polls(w: _World) -> None:
+    first = await w.reg(name="resume")
+    await w.mgr.append_transcript(
+        "rs-resume", w.plugin(first),
+        [{"role": "user", "text": "one"}, {"role": "assistant", "text": "two"}])
+    waiter = asyncio.create_task(w.mgr.transcript("rs-resume", ACC_A, 2, 5))
+    await asyncio.sleep(0)
+    again = await w.reg(reclaim_token=first["reclaim_token"])
+    assert again["remote_session_id"] == "rs-resume"
+    assert again["session_id"] != first["session_id"]
+    # nothing was lost, and the ID never stopped answering
+    page = await w.mgr.transcript("rs-resume", ACC_A, 0, 0)
+    assert [e["text"] for e in page["entries"]] == ["one", "two"] and page["seq"] == 2
+    seq = await w.mgr.append_transcript(
+        "rs-resume", w.plugin(again), [{"role": "user", "text": "three"}])
+    assert seq == 3
+    got = await asyncio.wait_for(waiter, 2)
+    assert [e["text"] for e in got["entries"]] == ["three"]
+
+
+async def test_reclaim_never_404s_while_the_new_session_is_created(w: _World) -> None:
+    first = await w.reg(name="gap")
+    seen: list[bool] = []
+
+    async def before_create() -> None:
+        try:
+            w.mgr.list_permissions("rs-gap", ACC_A)  # a Cockpit poll in the window
+            seen.append(True)
+        except ToolError:
+            seen.append(False)
+
+    _slow_registry(w, before_create)
+    await w.reg(reclaim_token=first["reclaim_token"])
+    assert seen == [True]
+
+
+async def test_resume_with_lost_reclaim_token_gets_the_name_back(w: _World) -> None:
+    # (a broker restart forgets the reclaim tokens; the plugin sends the old ID as name)
+    got = await w.reg(name="rs-server-b", reclaim_token="forgotten-after-restart")
+    assert got["remote_session_id"] == "rs-server-b"
+    # taken meanwhile: a new ID, not a 409
+    other = await w.reg(account=A, name="rs-server-b", reclaim_token="forgotten-too")
+    assert other["remote_session_id"] != "rs-server-b"
+    assert re.fullmatch(r"rs-[0-9a-f]{4}", other["remote_session_id"])
+    # without a reclaim token a taken name stays a conflict
+    with pytest.raises(ToolError) as exc:
+        await w.reg(name="rs-server-b")
+    assert _code(exc) is ErrorCode.REMOTE_SESSION_ID_TAKEN
+
+
+async def test_permission_expires_after_the_ttl(w: _World) -> None:
+    out = await w.reg(name="ttl")
+    plugin = w.plugin(out)
+    await w.mgr.ask_permission("rs-ttl", plugin, "r1", "Bash", "x")
+    w.clock.now += 599_000
+    assert [p["request_id"] for p in w.mgr.list_permissions("rs-ttl", ACC_A)["permissions"]] \
+        == ["r1"]
+    w.clock.now += 2_000
+    assert w.mgr.list_permissions("rs-ttl", ACC_A)["permissions"] == []
+    [gone] = w.mgr.list_permissions("rs-ttl", ACC_A, "all")["permissions"]
+    assert gone["status"] == "expired" and gone["decision"] is None
+    with pytest.raises(ToolError) as exc:
+        await w.mgr.answer_permission("rs-ttl", ACC_A, "r1", "allow", "cockpit")
+    assert _code(exc) is ErrorCode.PERMISSION_EXPIRED
+    assert not any(n == "remote.permission_answer" for n, _ in w.got.get(out["session_id"], []))
+
+
+async def test_pending_cap_evicts_the_oldest_instead_of_refusing(w: _World) -> None:
+    out = await w.reg(name="cap")
+    plugin = w.plugin(out)
+    for i in range(20):
+        await w.mgr.ask_permission("rs-cap", plugin, f"r{i}", "Bash", "x")
+        w.clock.now += 1
+    fresh = await w.mgr.ask_permission("rs-cap", plugin, "r20", "Bash", "x")
+    assert fresh["status"] == "pending"
+    pending = [p["request_id"] for p in w.mgr.list_permissions("rs-cap", ACC_A)["permissions"]]
+    assert pending == [f"r{i}" for i in range(1, 21)]
+    with pytest.raises(ToolError) as exc:
+        await w.mgr.answer_permission("rs-cap", ACC_A, "r0", "allow", "cockpit")
+    assert _code(exc) is ErrorCode.PERMISSION_EXPIRED
+
+
+async def test_registering_token_cannot_answer_permissions(w: _World) -> None:
+    out = await w.reg(name="own", token_id="tok_agent")
+    plugin = w.plugin(out)
+    await w.mgr.ask_permission("rs-own", plugin, "r", "Bash", "x")
+    agent = RemotePrincipal("account", A, token_id="tok_agent")
+    with pytest.raises(ToolError) as exc:
+        await w.mgr.answer_permission("rs-own", agent, "r", "allow", None)
+    assert _code(exc) is ErrorCode.PERMISSION_FORBIDDEN
+    # another agent's token (it registered a session of its own) is refused too
+    await w.reg(name="peer", token_id="tok_other")
+    with pytest.raises(ToolError) as exc:
+        await w.mgr.answer_permission(
+            "rs-own", RemotePrincipal("account", A, token_id="tok_other"), "r", "allow", None)
+    assert _code(exc) is ErrorCode.PERMISSION_FORBIDDEN
+    # the owner's own token (never registered anything) answers
+    owner = RemotePrincipal("account", A, token_id="tok_owner")
+    res = await w.mgr.answer_permission("rs-own", owner, "r", "allow", None)
+    assert res["status"] == "answered"
+    # the plugin's terminal answers are unaffected
+    await w.mgr.ask_permission("rs-own", plugin, "r2", "Bash", "x")
+    assert (await w.mgr.answer_permission("rs-own", plugin, "r2", "deny", "terminal"))[
+        "source"] == "terminal"
+    # once the agent's sessions have ended, its token is an ordinary one again
+    await w.mgr.end(ACC_A, "rs-own", reason="test")
+    await w.mgr.end(ACC_A, "rs-peer", reason="test")
+    again = await w.reg(name="own2")
+    await w.mgr.ask_permission("rs-own2", w.plugin(again), "z", "Bash", "x")
+    res = await w.mgr.answer_permission("rs-own2", agent, "z", "allow", None)
+    assert res["status"] == "answered"
+
+
+async def test_cockpit_send_from_tells_the_sender(w: _World) -> None:
+    src = await w.reg(name="src", agent_label="Claude A")
+    dst = await w.reg(name="dst", agent_label="Claude B")
+    await w.online(src)
+    await w.online(dst)
+    res = await w.mgr.send("rs-dst", principal=ACC_A, origin="cockpit", from_rsid="rs-src",
+                           text="please look at the tests token=abcd1234efgh")
+    [(_name, data)] = [e for e in w.got[src["session_id"]] if e[0] == "remote.sent"]
+    assert data["message_id"] == res["message_id"]
+    assert data["to"] == "rs-dst" and data["to_label"] == "Claude B"
+    assert data["text"].startswith("please look at the tests") and "abcd1234" not in data["text"]
+    # a peer send by the sender's own agent is not echoed back to it
+    before = len(w.got[src["session_id"]])
+    await w.mgr.send("rs-dst", principal=w.plugin(src), origin="peer", from_rsid="rs-src",
+                     text="by the agent")
+    assert not any(n == "remote.sent" for n, _ in w.got[src["session_id"]][before:])
+    # nor does a plain Cockpit send (no sender)
+    await w.mgr.send("rs-dst", principal=ACC_A, origin="cockpit", from_rsid=None, text="plain")
+    assert [n for n, _ in w.got[src["session_id"]]].count("remote.sent") == 1
+
+
+async def test_placeholder_is_not_found(w: _World) -> None:
+    gate = asyncio.Event()
+    _slow_registry(w, gate.wait)
+    task = asyncio.create_task(w.reg(name="slow"))
+    await asyncio.sleep(0)
+    with pytest.raises(ToolError) as exc:
+        await w.mgr.rename(A, "rs-slow", "other")
+    assert _code(exc) is ErrorCode.REMOTE_SESSION_NOT_FOUND
+    with pytest.raises(ToolError) as exc:
+        await w.mgr.end(ACC_A, "rs-slow", reason="test")
+    assert _code(exc) is ErrorCode.REMOTE_SESSION_NOT_FOUND
+    gate.set()
+    assert (await task)["remote_session_id"] == "rs-slow"
+
+
+async def test_session_grace_outlasts_the_remote_grace(w: _World) -> None:
+    out = await w.reg(name="grace")
+    sess = w.registry.get(out["session_id"])
+    assert sess is not None
+    assert sess.config.offline_grace_seconds >= 120 + 60 or \
+        sess.config.offline_grace_seconds == 3600
+
+
+def test_permission_ttl_setting() -> None:
+    assert remote_session_settings({}).permission_ttl_s == 600
+    assert remote_session_settings({"SW_REMOTE_PERMISSION_TTL_S": "90"}).permission_ttl_s == 90
+    assert remote_session_settings({"SW_REMOTE_PERMISSION_TTL_S": "1"}).permission_ttl_s == 30
+    assert remote_session_settings({"SW_REMOTE_PERMISSION_TTL_S": "x"}).permission_ttl_s == 600

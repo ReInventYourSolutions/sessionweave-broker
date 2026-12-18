@@ -10,13 +10,20 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 - **Remote session control.** The broker keeps a RAM registry of remote sessions (`rs-` IDs
   per account: Claude Code, opencode and pi conversations registered by their plugin) with a
   transcript mirror, owner and peer (`@rs-...`) messages and permission relay. REST under
-  `/v1/remote-sessions` and `/v1/me/remote-sessions`; five MCP tools (`remote_session_list`,
+  `/v1/remote-sessions` and `/v1/me/remote-sessions`; six MCP tools (`remote_session_list`,
   `remote_session_send`, `remote_session_rename`, `remote_session_transcript`,
   `remote_session_permissions`, `remote_session_permission_answer`; 71 -> 77); CLI `sessionweave-accounts remote-sessions`,
-  `remote-send`, `remote-rename`, `remote-transcript`, `remote-permissions`; OpenAPI, guide §12.7/§16/§20 and the
+  `remote-send`, `remote-rename`, `remote-transcript`, `remote-permissions`; OpenAPI, guide §12.7/§16/§17/§20 and the
   participant skill. `SW_REMOTE_OFFLINE_GRACE_S` (default 120) frees the ID of a plugin that
   stays offline. A delivered message
   entry in the transcript carries the sender (`from_rsid`, `from_label`) when there is one.
+  A reclaim keeps the transcript and `seq` (an open Cockpit chat goes on) and a plugin that lost its
+  reclaim token (broker restart) gets its previous ID back by name when it is free. Pending
+  permission prompts expire (`SW_REMOTE_PERMISSION_TTL_S`, default 600) and the oldest is evicted
+  at the cap of 20 instead of refusing a new one (409 `permission_expired`); the account token that
+  registered a remote session cannot answer permission prompts (403 `permission_forbidden`); the
+  owner's `@rs-x` in a chat reaches that chat's plugin as the informational event `remote.sent`;
+  REST paths accept `@` and upper case.
 - Participant skill 0.29.0: §4.11 Remote session control (setup per runtime, outbound-only fallback, peer-message rule, `remote_send`).
 
 ## [0.39.1] - 2026-12-09

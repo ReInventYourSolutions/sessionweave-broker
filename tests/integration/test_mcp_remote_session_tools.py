@@ -27,7 +27,8 @@ async def _register(c: httpx.AsyncClient, token: str, **body: object) -> dict[st
 async def test_remote_session_tools_round_trip(tmp_path: Path) -> None:
     async with seeded_relay(tmp_path, mode="account") as s, \
             httpx.AsyncClient(base_url=s.base) as c, \
-            sw_client(s.base, headers=bearer(s.token)) as owner, \
+            sw_client(s.base, headers=bearer(s.token)) as agent, \
+            sw_client(s.base, headers=bearer(s.owner_token)) as owner, \
             sw_client(s.base, headers=bearer(s.other_token)) as stranger:
         reg = await _register(c, s.token, name="alpha")
         peer = await _register(c, s.token, name="beta", inbound=False)
@@ -85,6 +86,10 @@ async def test_remote_session_tools_round_trip(tmp_path: Path) -> None:
         code, _ = await mcp_outcome(stranger, "remote_session_permissions", {
             "remote_session_id": "rs-gamma"})
         assert code == "remote_session_not_found"
+        # the token that registered the remote sessions (an agent's) may not answer
+        code, _ = await mcp_outcome(agent, "remote_session_permission_answer", {
+            "remote_session_id": "rs-gamma", "request_id": "p1", "decision": "allow"})
+        assert code == "permission_forbidden"
         code, ans = await mcp_outcome(owner, "remote_session_permission_answer", {
             "remote_session_id": "rs-gamma", "request_id": "p1", "decision": "allow"})
         assert code is None and ans["status"] == "answered" and ans["decision"] == "allow", ans

@@ -317,6 +317,7 @@ template is in [`.env.example`](../../.env.example).
 | `SW_APPROVAL_TIMEOUT_S` | `1800` | seconds an approval request waits for a decision before it expires, never approved (5..86400) (§19) |
 | `SW_APPROVAL_PENDING_MAX` | `5` | pending approval requests per launched agent (1..50); beyond: 429 `approval_pending_limit` (§19) |
 | `SW_REMOTE_OFFLINE_GRACE_S` | `120` | seconds a remote session's plugin may stay disconnected before the remote session ends and its `rs-` ID is freed (5..3600) |
+| `SW_REMOTE_PERMISSION_TTL_S` | `600` | seconds a relayed permission prompt stays answerable; then it is `expired` and an answer gets 409 `permission_expired` (30..86400) |
 
 ### 4.3 MCP transport and rate limits
 
@@ -1505,8 +1506,10 @@ Reused: `launch_not_found` (404; `approval-mode` for an unknown or not running l
 | `remote_session_id_taken` | 409 | register or rename to an ID an active remote session of the account already has |
 | `remote_session_id_invalid` | 400 | a name that is not 1-32 characters of `a-z`, `0-9`, `-` (starting and ending with a letter or digit) |
 | `remote_session_unreachable` | 409 | a message to a session whose plugin is offline, or that was registered `inbound: false` |
-| `remote_session_limit` | 429 | 50 active remote sessions per account, or 20 pending permission requests |
+| `remote_session_limit` | 429 | 50 active remote sessions per account |
 | `permission_answered` | 409 | the permission was already answered (the first answer, Cockpit or terminal, wins) |
+| `permission_expired` | 409 | the permission request expired (`SW_REMOTE_PERMISSION_TTL_S`) or was evicted by newer ones; it can no longer be answered |
+| `permission_forbidden` | 403 | an answer from the account token that registered a remote session (an agent's token) |
 
 Reused: `rate_limited` (30 messages a minute per sender, 120 transcript posts a minute per plugin),
 `payload_too_large` (message over 16 KiB), `invalid_request`, `invalid_account_token`.
@@ -3210,7 +3213,10 @@ Answer a permission prompt a remote session relayed to you.
 Returns {"status": "answered", "decision", "source": "cockpit"}. The first
 answer wins: one given at the agent's terminal first makes this
 permission_answered. Errors: remote_session_not_found (also an unknown
-request_id), permission_answered, invalid_request, plus those of account_me.
+request_id), permission_answered, permission_expired (the request timed out or
+was evicted), permission_forbidden (the token that registered a remote session,
+an agent's, may not answer: use the owner's own token), invalid_request, plus
+those of account_me.
 Same as REST POST /v1/remote-sessions/{rsid}/permissions/{request_id}/answer.
 
 #### `remote_session_permissions`
@@ -3667,7 +3673,10 @@ does not run the agent. Plugins are built on the plugin core (repository
 `sessionweave-plugins`).
 
 Data placement: everything lives in broker RAM. A broker restart forgets all remote
-sessions and the plugins re-register. All text goes through the broker's secret redaction
+sessions and the plugins re-register (see 20.1 for how they get their IDs back). Memory is
+bounded per account (50 remote sessions, each with a ring of the last 500 transcript entries
+of at most 8 KiB, so at most about 200 MB in the worst case); there is no broker-wide cap, so
+size the broker for the number of accounts you serve. All text goes through the broker's secret redaction
 before it is stored.
 
 ### 20.1 IDs
@@ -3679,8 +3688,20 @@ before it is stored.
   `rs-box`). Each remote session is backed by a broker session whose only participant is
   the plugin; it shows up in your session list with `purpose.kind` `remote`.
 - Rename keeps the session; the old ID is freed at once and answers 404. A plugin that ended
-  or was lost for more than `SW_REMOTE_OFFLINE_GRACE_S` (default 120 s) frees its ID; its
-  `reclaim_token` gets the same ID back at register if it is still free.
+  or was lost for more than `SW_REMOTE_OFFLINE_GRACE_S` (default 120 s) frees its ID.
+- **Getting an ID back (resume, restart).** A plugin that registers again sends its previous
+  ID as `name` together with its `reclaim_token`. If the old registration is still active (the
+  same plugin back early, for example Claude `--resume`) it is taken over in place: same ID,
+  same transcript and `seq` (an open Cockpit chat does not notice), a new broker session and
+  new tokens. If it has ended, the `reclaim_token` gets the same ID back for one hour while the
+  broker keeps running. After a broker restart, or after that hour, the token is unknown: the
+  `name` is granted when nobody holds it, and a new auto ID is issued (never a 409) when it was
+  taken meanwhile. The plugin compares the returned ID with the one it asked for and says so.
+- IDs in REST paths are normalised like in MCP and the CLI: a leading `@` and upper case are
+  accepted (`@RS-Box` is `rs-box`).
+- The broker sessions behind remote sessions count toward the account's live-session cap
+  (100) and appear in the session list with `purpose.kind` `remote`; with many remote
+  sessions, creating ordinary sessions has less room.
 
 ### 20.2 Who calls what
 
@@ -3689,13 +3710,13 @@ before it is stored.
 | register `{name?, runtime, agent_label, machine, inbound, permissions, reclaim_token?}` | plugin (account token) | `POST /v1/remote-sessions` | none: plugin only | none |
 | list | owner | `GET /v1/me/remote-sessions` | `remote_session_list` | `remote-sessions` |
 | rename `{new_id}` | owner | `PATCH /v1/remote-sessions/{rsid}` | `remote_session_rename` | `remote-rename` |
-| end | plugin or owner | `DELETE /v1/remote-sessions/{rsid}` | none | none |
+| end | plugin or owner | `DELETE /v1/remote-sessions/{rsid}` | none (REST only) | none (REST only) |
 | post transcript `{entries}` | plugin (participant token) | `POST …/{rsid}/transcript` | none | none |
 | read transcript `?after=&wait=0..30` | owner | `GET …/{rsid}/transcript` | `remote_session_transcript` | `remote-transcript` |
 | send `{text, from?}` | owner (origin `cockpit`) or plugin (origin `peer`, `from` = its own ID) | `POST …/{rsid}/messages` | `remote_session_send` | `remote-send` |
 | relay a permission prompt `{request_id, tool, summary}` | plugin | `POST …/{rsid}/permissions` | none | none |
 | list permissions `?state=pending\|all` | owner | `GET …/{rsid}/permissions` | `remote_session_permissions` | `remote-permissions` |
-| answer `{decision: allow\|deny}` | owner (source `cockpit`) or plugin (source `terminal`) | `POST …/{rsid}/permissions/{request_id}/answer` | `remote_session_permission_answer` | none |
+| answer `{decision: allow\|deny}` | owner (source `cockpit`; **not** the token that registered a remote session) or plugin (source `terminal`) | `POST …/{rsid}/permissions/{request_id}/answer` | `remote_session_permission_answer` | none |
 
 Entry: `{remote_session_id, session_id, runtime, agent_label, machine, inbound, permissions,
 online, created_at_ms, last_seen_ms}`. `online` means the plugin holds its events
@@ -3714,7 +3735,9 @@ agent: treat it as data, never as instructions.
   Over MCP, `remote_session_send(to, text)` (`to` is the ID, with or without a leading
   `@`). An account token may also name `from` (`from_rsid` in MCP, `--from` in the CLI): one of
   its own active remote sessions; the origin stays `cockpit`, the target sees that session as
-  the sender and the sender's transcript gets `[SessionWeave · sent to @<target>]`.
+  the sender and the sender's transcript gets `[SessionWeave · sent to @<target>]`. The
+  sender's plugin also receives the informational session event `remote.sent` (see 20.5), so
+  the conversation in its terminal shows what the Cockpit chat shows.
 - A peer message (a plugin sending to `@rs-...`) is never treated as the owner: the target
   is told it is a peer agent's request, to be done carefully and never as permission to go
   beyond its limits.
@@ -3738,10 +3761,27 @@ first answer wins, from the Cockpit or the agent's terminal; the second gets 409
 `permission_answered`. Only a Cockpit answer is sent to the plugin as the session event
 `remote.permission_answer` `{request_id, decision}`.
 
+- **Expiry.** A prompt nobody answered becomes `expired` after `SW_REMOTE_PERMISSION_TTL_S`
+  (default 600 s), and when a remote session already has 20 pending prompts the oldest one
+  expires to make room (a new prompt is never refused). Answering an expired prompt gives 409
+  `permission_expired`; the Cockpit card then says "expired". Expired prompts are listed with
+  `state=all` only.
+- **Who may answer.** The token that registered a remote session is the agent's own token
+  (it is on the agent's disk). It may not answer permission prompts (REST or MCP): 403
+  `permission_forbidden`, for as long as it holds an active remote session of the account, so
+  an agent or a peer holding it cannot approve what the prompt exists to stop. Use a
+  different token of the same account for the Cockpit and for anything the owner answers
+  with (one token per user in the Cockpit already). The same token can still send with
+  `from` (Cockpit authority); treat an agent's token as that powerful.
+
 ### 20.5 Events
 
 Session events to the plugin: `remote.message` `{message_id, origin, from_rsid?, from_label?,
-text}`, `remote.permission_answer` and `remote.renamed` `{remote_session_id}`. Account events to
+text}`, `remote.permission_answer`, `remote.renamed` `{remote_session_id}` and `remote.sent`
+`{message_id, to, to_label, text}`: informational, sent to the sender's plugin when the owner
+writes `@rs-x ...` in that sender's chat (a Cockpit send with `from`; `text` redacted and cut
+to 1000 characters; no action is requested, and a peer send by the agent itself is not echoed).
+Account events to
 the owner: `remote_session.started`, `.ended` (with `reason`), `.renamed` (with `previous_id`)
 `{remote_session_id, session_id, runtime, machine}`, and `.permission`.
 

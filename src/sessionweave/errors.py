@@ -80,6 +80,8 @@ class ErrorCode(StrEnum):
     REMOTE_SESSION_UNREACHABLE = "remote_session_unreachable"
     REMOTE_SESSION_LIMIT = "remote_session_limit"
     PERMISSION_ANSWERED = "permission_answered"
+    PERMISSION_EXPIRED = "permission_expired"
+    PERMISSION_FORBIDDEN = "permission_forbidden"
 
 
 @dataclass(slots=True)

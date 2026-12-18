@@ -2582,12 +2582,16 @@ def _build_fastmcp(
     Returns {"status": "answered", "decision", "source": "cockpit"}. The first
     answer wins: one given at the agent's terminal first makes this
     permission_answered. Errors: remote_session_not_found (also an unknown
-    request_id), permission_answered, invalid_request, plus those of account_me.
+    request_id), permission_answered, permission_expired (the request timed out or
+    was evicted), permission_forbidden (the token that registered a remote session,
+    an agent's, may not answer: use the owner's own token), invalid_request, plus
+    those of account_me.
     Same as REST POST /v1/remote-sessions/{rsid}/permissions/{request_id}/answer.
     """
-        _store, account = await _self(account_token, ctx)
+        _store, auth = await _self_auth(account_token, ctx)
         return await deps.remote_sessions.answer_permission(
-            _rsid(remote_session_id), RemotePrincipal("account", account.account_id),
+            _rsid(remote_session_id),
+            RemotePrincipal("account", auth.account.account_id, token_id=auth.token_id),
             request_id, decision, None)
 
     @_tool("approval_request")

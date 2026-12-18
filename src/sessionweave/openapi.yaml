@@ -4167,7 +4167,10 @@ paths:
         An account token (the plugin). Creates the remote session and its broker session; the plugin joins it
         as its only participant. `name` gives the ID `rs-<name>` (lower-cased; a name starting with `rs-` is not
         prefixed twice), else `rs-` plus 4 hex characters. `reclaim_token` (from an earlier register) gets the
-        same ID back when it is free; otherwise a new ID is issued. At most 50 active remote sessions per account.
+        same ID back when it is free; otherwise a new ID is issued. When the broker no longer knows the `reclaim_token`
+        (it restarted, or an hour passed), `name` (the previous ID) is granted if free, else a new ID is issued, never
+        a 409. A reclaim of a still active registration keeps its transcript and `seq`. At most 50 active remote
+        sessions per account.
         The `participant_token` is the plugin's credential for its own routes; keep it secret.
       security: [{ accountAuth: [] }]
       requestBody:
@@ -4202,7 +4205,7 @@ paths:
         '400': { description: "invalid_request; remote_session_id_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: "remote_session_id_taken", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '429': { description: "remote_session_limit; rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "remote_session_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/me/remote-sessions:
     get:
@@ -4353,7 +4356,9 @@ paths:
       description: |
         The owner's account token (source `cockpit`; the plugin is told with a `remote.permission_answer` event) or the
         plugin's participant token (answered at the terminal: source `terminal`). The first answer wins; a second gets
-        409 `permission_answered`.
+        409 `permission_answered`; an expired request (`SW_REMOTE_PERMISSION_TTL_S`, or evicted by newer ones) gets 409
+        `permission_expired`. The account token that registered a remote session (an agent's) gets 403
+        `permission_forbidden`: the owner answers with a different token.
       security: [{ accountAuth: [] }, { bearerAuth: [] }]
       parameters:
         - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
@@ -4365,4 +4370,5 @@ paths:
         '200': { description: The outcome, content: { application/json: { schema: { type: object, properties: { status: { type: string }, decision: { type: string }, source: { type: string } } } } } }
         '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '409': { description: "permission_answered", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "permission_answered or permission_expired", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }

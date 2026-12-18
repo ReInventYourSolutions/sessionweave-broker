@@ -869,17 +869,19 @@ class Session:
             return payload
 
     async def emit_event(
-        self, kind: str, payload: dict[str, Any], recipients: Iterable[str] | None = None
+        self, kind: str, payload: dict[str, Any], recipients: Iterable[str] | None = None,
+        *, mirror_payload: dict[str, Any] | None = None,
     ) -> None:
         """Record and deliver a broker event to ``recipients`` (current
-        participants only; None = everyone) and mirror it to the firehose."""
+        participants only; None = everyone) and mirror it to the firehose
+        (``mirror_payload``, when given, is what the firehose sees instead)."""
         async with self.lock:
             if recipients is None:
                 targets = list(self._participants)
             else:
                 targets = [pid for pid in recipients if pid in self._participants]
             await self._dispatch_event(kind=kind, payload=payload, recipients=targets)
-            self._mirror_firehose(kind, payload)
+            self._mirror_firehose(kind, payload if mirror_payload is None else mirror_payload)
 
     async def _persist_coordinator_cleared(self) -> None:
         """Write a coordinator cleared by a departure (caller holds the lock)."""

@@ -10,8 +10,12 @@ to that participant; the plugin holds the participant events WebSocket, and
 "online" means exactly that. A plugin disconnected for more than
 ``SW_REMOTE_OFFLINE_GRACE_S`` (120 s) ends its remote session and frees the ID.
 
-RAM only, like approvals: a broker restart forgets every remote session (the
-plugin registers again, with its ``reclaim_token`` to get the same ID back).
+RAM only, like approvals: a broker restart forgets every remote session and
+every reclaim token. The plugin registers again, sending its previous ID as
+``name`` together with its ``reclaim_token``: the ID is granted when nobody
+holds it (an ID taken meanwhile gives a new one). The ``reclaim_token`` alone
+gets the same ID back for an hour (``KEEP_RECLAIM_MS``) while the broker runs;
+a reclaim keeps the transcript and its ``seq``, so an open Cockpit chat goes on.
 
 Fail closed: an unknown, foreign, ended or never-used ID is always the same
 ``remote_session_not_found``, for owners and peers alike, so nothing leaks.
@@ -51,6 +55,7 @@ RATE_WINDOW_MS = 60_000
 MAX_PER_ACCOUNT = 50
 WAIT_MAX_S = 30.0
 PENDING_PERMISSIONS_MAX = 20
+SENT_TEXT_MAX_CHARS = 1000
 KEEP_RECLAIM_MS = 3_600_000
 RECLAIM_MAX = 5000
 LABEL_MAX_CHARS = 80
@@ -82,6 +87,8 @@ class RemotePrincipal:
     role: Literal["account", "plugin"]
     account_id: str
     session_id: str | None = None
+    # The account token that made the call (None when unknown, e.g. tests).
+    token_id: str | None = None
 
 
 @dataclass
@@ -90,7 +97,7 @@ class _Permission:
     tool: str
     summary: str
     created_at_ms: int
-    status: str = "pending"
+    status: str = "pending"  # pending, answered or expired
     decision: str | None = None
     source: str | None = None
     answered_at_ms: int | None = None
@@ -118,6 +125,9 @@ class _Remote:
     permissions: bool
     created_at_ms: int
     last_seen_ms: int
+    # The account token that registered this remote session: it may not answer
+    # permission prompts (an agent's own token is not the owner's).
+    registered_by: str | None = None
     seq: int = 0
     ring: collections.deque[dict[str, Any]] = field(
         default_factory=lambda: collections.deque(maxlen=RING_SIZE))
@@ -210,7 +220,9 @@ class RemoteSessionManager:
 
     # --- registry ---
 
-    async def register(self, account_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def register(
+        self, account_id: str, body: dict[str, Any], *, token_id: str | None = None
+    ) -> dict[str, Any]:
         runtime = body.get("runtime")
         if runtime not in RUNTIMES:
             raise _invalid(f"runtime must be one of {list(RUNTIMES)}")
@@ -244,6 +256,11 @@ class RemoteSessionManager:
                 wanted = None  # taken by another: a new ID
         if rsid is None:
             rsid = wanted
+            if reclaim_hash is not None and entry is None \
+                    and rsid is not None and (account_id, rsid) in self._by_id:
+                # A plugin that lost its token (broker restart, over an hour) asks
+                # for its previous ID: taken meanwhile means a new one, not an error.
+                rsid = None
         if rsid is not None and reclaimed is None and (account_id, rsid) in self._by_id:
             raise ToolError(ErrorCode.REMOTE_SESSION_ID_TAKEN,
                             f"{rsid} is already used by an active remote session")
@@ -255,29 +272,29 @@ class RemoteSessionManager:
         if rsid is None:
             rsid = self._auto_id(account_id)
         if reclaimed is not None:
-            # Free the old registration at once; the new one takes its ID.
-            await self._end(reclaimed, "reclaimed")
-            if (account_id, rsid) in self._by_id:  # pragma: no cover - raced
-                raise ToolError(ErrorCode.REMOTE_SESSION_ID_TAKEN, f"{rsid} was just taken")
-
+            return await self._rebind(reclaimed, runtime, label, machine, inbound,
+                                      permissions, now, token_id)
         return await self._create(account_id, rsid, runtime, label, machine,
-                                  inbound, permissions, now)
+                                  inbound, permissions, now, token_id)
 
-    async def _create(
-        self, account_id: str, rsid: str, runtime: str, label: str, machine: str,
-        inbound: bool, permissions: bool, now: int,
-    ) -> dict[str, Any]:
-        # Reserve the ID before the first await.
-        reclaim_token = secrets.token_urlsafe(24)
-        reclaim_hash = hash_token(reclaim_token)
-        placeholder = _Remote(
-            account_id, rsid, "", "", b"", reclaim_hash, runtime, label, machine,
-            inbound, permissions, now, now)
-        self._by_id[(account_id, rsid)] = placeholder
+    def _session_overrides(self) -> dict[str, Any]:
+        """The broker session must outlive the remote grace: its generic
+        participant grace would otherwise evict the plugin first."""
+        want = self.settings.offline_grace_s + 60
+        bounds = self._registry._defaults.bounds
+        return {"offline_grace_seconds": min(max(want, bounds.offline_grace_seconds_min),
+                                              bounds.offline_grace_seconds_max)}
+
+    async def _open_session(
+        self, account_id: str, rsid: str, runtime: str, label: str
+    ) -> tuple[str, str, str]:
+        """A broker session of the account with the plugin as its only
+        participant: ``(session_id, participant_id, participant_token)``."""
+        sid, *_ = await self._registry.create(
+            self._session_overrides(),
+            purpose={"title": f"remote session {rsid}", "kind": "remote"},
+            owner_account_id=account_id)
         try:
-            sid, *_ = await self._registry.create(
-                {}, purpose={"title": f"remote session {rsid}", "kind": "remote"},
-                owner_account_id=account_id)
             sess = await self._registry.get_or_raise(sid)
             from sessionweave.http_api import HTTPParticipantHandle
 
@@ -290,10 +307,30 @@ class RemoteSessionManager:
             token, p.issued_token = p.issued_token, None
             assert token is not None
         except BaseException:
+            with contextlib.suppress(Exception):
+                await self._registry.end_session(sid, "remote_session_register_failed")
+            raise
+        return sid, p.participant_id, token
+
+    async def _create(
+        self, account_id: str, rsid: str, runtime: str, label: str, machine: str,
+        inbound: bool, permissions: bool, now: int, token_id: str | None = None,
+    ) -> dict[str, Any]:
+        # Reserve the ID before the first await.
+        reclaim_token = secrets.token_urlsafe(24)
+        reclaim_hash = hash_token(reclaim_token)
+        placeholder = _Remote(
+            account_id, rsid, "", "", b"", reclaim_hash, runtime, label, machine,
+            inbound, permissions, now, now, token_id)
+        self._by_id[(account_id, rsid)] = placeholder
+        try:
+            sid, participant_id, token = await self._open_session(
+                account_id, rsid, runtime, label)
+        except BaseException:
             self._by_id.pop((account_id, rsid), None)
             raise
         placeholder.session_id = sid
-        placeholder.participant_id = p.participant_id
+        placeholder.participant_id = participant_id
         placeholder.token_hash = hash_token(token)
         self._by_token[placeholder.token_hash] = placeholder
         self._reclaim[reclaim_hash] = _Reclaim(account_id, rsid)
@@ -301,7 +338,55 @@ class RemoteSessionManager:
         await self._emit(account_id, "remote_session.started", self._event_data(placeholder))
         return {
             "remote_session_id": rsid, "session_id": sid,
-            "participant_id": p.participant_id, "participant_token": token,
+            "participant_id": participant_id, "participant_token": token,
+            "reclaim_token": reclaim_token,
+        }
+
+    async def _rebind(
+        self, rec: _Remote, runtime: str, label: str, machine: str, inbound: bool,
+        permissions: bool, now: int, token_id: str | None,
+    ) -> dict[str, Any]:
+        """The same plugin registers again with its reclaim token while its old
+        registration is still active (Claude ``--resume``, an opencode or pi
+        restart). The record stays in place the whole time: the ID never answers
+        404, and the transcript, its ``seq`` and the Cockpit's long-polls carry
+        on. Only the broker session, the tokens and the plugin's fields change."""
+        key = (rec.account_id, rec.rsid)
+        old_sid, old_token_hash, old_reclaim = rec.session_id, rec.token_hash, rec.reclaim_hash
+        old_data = self._event_data(rec)
+        sid, participant_id, token = await self._open_session(
+            rec.account_id, rec.rsid, runtime, label)
+        if self._by_id.get(key) is not rec or rec.session_id != old_sid:
+            with contextlib.suppress(Exception):
+                await self._registry.end_session(sid, "remote_session_register_failed")
+            raise ToolError(ErrorCode.REMOTE_SESSION_ID_TAKEN,
+                            f"{rec.rsid} was just taken")
+        # Synchronous swap: no await until the record is consistent again.
+        reclaim_token = secrets.token_urlsafe(24)
+        reclaim_hash = hash_token(reclaim_token)
+        self._by_token.pop(old_token_hash, None)
+        self._reclaim.pop(old_reclaim, None)
+        self._sent.pop(("rs", old_sid), None)
+        rec.session_id, rec.participant_id = sid, participant_id
+        rec.token_hash, rec.reclaim_hash = hash_token(token), reclaim_hash
+        rec.runtime, rec.agent_label, rec.machine = runtime, label, machine
+        rec.inbound, rec.permissions = inbound, permissions
+        rec.created_at_ms = rec.last_seen_ms = now
+        rec.registered_by = token_id
+        rec.asked.clear()  # the earlier conversation's prompts can no longer be answered
+        rec.posted.clear()
+        self._by_token[rec.token_hash] = rec
+        self._reclaim[reclaim_hash] = _Reclaim(rec.account_id, rec.rsid)
+        try:
+            await self._registry.end_session(old_sid, "remote_session_reclaimed")
+        except Exception:
+            log.exception("could not end the session of remote session %s", rec.rsid)
+        await self._emit(rec.account_id, "remote_session.ended",
+                         {**old_data, "reason": "reclaimed"})
+        await self._emit(rec.account_id, "remote_session.started", self._event_data(rec))
+        return {
+            "remote_session_id": rec.rsid, "session_id": sid,
+            "participant_id": participant_id, "participant_token": token,
             "reclaim_token": reclaim_token,
         }
 
@@ -321,7 +406,7 @@ class RemoteSessionManager:
 
     async def rename(self, account_id: str, rsid: str, new_id: Any) -> dict[str, Any]:
         rec = self._by_id.get((account_id, rsid))
-        if rec is None:
+        if rec is None or not rec.session_id:  # unknown, or still being created
             raise _not_found()
         target = normalize_id(new_id)
         if target == rec.rsid:
@@ -470,7 +555,7 @@ class RemoteSessionManager:
             if from_rsid is not None:
                 sender = self._by_id.get((principal.account_id, from_rsid)) \
                     if isinstance(from_rsid, str) else None
-                if sender is None:
+                if sender is None or not sender.session_id:
                     raise _not_found()
         if not isinstance(text, str) or not text.strip():
             raise _invalid("text must be non-empty text")
@@ -482,7 +567,7 @@ class RemoteSessionManager:
         self._rate(self._sent.setdefault(key, collections.deque()), self.clock_ms(),
                    MESSAGES_PER_MIN, f"at most {MESSAGES_PER_MIN} messages per minute")
         target = self._by_id.get((principal.account_id, rsid))
-        if target is None:
+        if target is None or not target.session_id:
             raise _not_found()
         if not target.inbound:
             raise ToolError(
@@ -498,13 +583,37 @@ class RemoteSessionManager:
         if sender is not None:
             data["from_rsid"] = sender.rsid
             data["from_label"] = sender.agent_label
-        await sess.emit_event("remote.message", data, [target.participant_id])
-        self._append(target, "user", self._store_text(text), self.clock_ms(), origin,
-                     sender)
+        stored = self._store_text(text)
+        # The firehose copy carries the redacted text, like the transcript.
+        await sess.emit_event("remote.message", data, [target.participant_id],
+                              mirror_payload={**data, "text": stored})
+        self._append(target, "user", stored, self.clock_ms(), origin, sender)
         if sender is not None and sender is not target:
             self._append(sender, "note", f"[SessionWeave · sent to @{target.rsid}]",
                          self.clock_ms())
+            if origin == "cockpit":
+                await self._tell_sender(sender, target, message_id, stored)
         return {"message_id": message_id}
+
+    async def _tell_sender(
+        self, sender: _Remote, target: _Remote, message_id: str, stored: str
+    ) -> None:
+        """The owner wrote ``@rs-x`` in the sender's own chat: tell the sender's
+        plugin (informational ``remote.sent``), so the conversation in the
+        terminal shows what the Cockpit shows. Best effort."""
+        sess = self._registry.get(sender.session_id)
+        if sess is None:
+            return
+        text = stored if len(stored) <= SENT_TEXT_MAX_CHARS \
+            else stored[:SENT_TEXT_MAX_CHARS - 1] + "…"
+        try:
+            await sess.emit_event(
+                "remote.sent",
+                {"message_id": message_id, "to": target.rsid,
+                 "to_label": target.agent_label, "text": text},
+                [sender.participant_id])
+        except Exception:
+            log.exception("could not deliver remote.sent")
 
     # --- permissions ---
 
@@ -521,10 +630,12 @@ class RemoteSessionManager:
         text = _clean_text(summary, "summary", SUMMARY_MAX_CHARS, required=False)
         if request_id in rec.asked:
             raise _invalid("this request_id was already used")
-        if sum(1 for q in rec.asked.values() if q.status == "pending") \
-                >= PENDING_PERMISSIONS_MAX:
-            raise ToolError(ErrorCode.REMOTE_SESSION_LIMIT,
-                            f"at most {PENDING_PERMISSIONS_MAX} pending permission requests")
+        self._expire_permissions(rec)
+        pending = [q for q in rec.asked.values() if q.status == "pending"]
+        if len(pending) >= PENDING_PERMISSIONS_MAX:
+            # Never refuse a fresh prompt: the oldest one that nobody answered
+            # in time makes room (its card says "expired").
+            pending[0].status = "expired"
         if len(rec.asked) >= 200:  # drop the oldest answered ones
             for rid in [r for r, q in rec.asked.items() if q.status != "pending"][:100]:
                 del rec.asked[rid]
@@ -540,6 +651,13 @@ class RemoteSessionManager:
         source: Any,
     ) -> dict[str, Any]:
         rec = self._lookup(principal, rsid)
+        if principal.role == "account" and principal.token_id is not None \
+                and self._registered_by(principal.account_id, principal.token_id):
+            raise ToolError(
+                ErrorCode.PERMISSION_FORBIDDEN,
+                "this account token registered a remote session (an agent's token): "
+                "permission prompts are answered with a different token, the owner's "
+                "(the Cockpit's)")
         if decision not in ("allow", "deny"):
             raise _invalid("decision must be allow or deny")
         expected = "cockpit" if principal.role == "account" else "terminal"
@@ -548,8 +666,13 @@ class RemoteSessionManager:
         perm = rec.asked.get(request_id) if isinstance(request_id, str) else None
         if perm is None:
             raise _not_found("permission request")
+        self._expire_permissions(rec)
         # No await from the check to the change: of two racing answers exactly
         # one wins, the other sees an answered request.
+        if perm.status == "expired":
+            raise ToolError(
+                ErrorCode.PERMISSION_EXPIRED,
+                "this permission request expired: the agent no longer waits for it")
         if perm.status != "pending":
             raise ToolError(ErrorCode.PERMISSION_ANSWERED,
                             "this permission request is already answered")
@@ -573,9 +696,22 @@ class RemoteSessionManager:
         rec = self._lookup(principal, rsid, account_only=True)
         if state not in ("pending", "all"):
             raise _invalid("state must be pending or all")
+        self._expire_permissions(rec)
         perms = [q.public() for q in rec.asked.values()
                  if state == "all" or q.status == "pending"]
         return {"permissions": perms}
+
+    def _expire_permissions(self, rec: _Remote) -> None:
+        """Pending prompts older than the TTL become ``expired``: the agent has
+        long stopped waiting, and an answer would not reach anything."""
+        cutoff = self.clock_ms() - self.settings.permission_ttl_s * 1000
+        for q in rec.asked.values():
+            if q.status == "pending" and q.created_at_ms <= cutoff:
+                q.status = "expired"
+
+    def _registered_by(self, account_id: str, token_id: str) -> bool:
+        return any(r.registered_by == token_id for r in self._by_id.values()
+                   if r.account_id == account_id)
 
     # --- liveness ---
 
@@ -591,6 +727,7 @@ class RemoteSessionManager:
         for rec in list(self._by_id.values()):
             if not rec.session_id:
                 continue  # still being created
+            self._expire_permissions(rec)
             sess = self._registry.get(rec.session_id)
             if sess is None:
                 await self._end(rec, "session_gone")
@@ -646,7 +783,8 @@ class RemoteSessionManager:
                 or (account_only and principal.role != "account"):
             raise _not_found()
         rec = self._by_id.get((principal.account_id, rsid)) if isinstance(rsid, str) else None
-        if rec is None or (principal.role == "plugin" and rec.session_id != principal.session_id):
+        if rec is None or not rec.session_id \
+                or (principal.role == "plugin" and rec.session_id != principal.session_id):
             raise _not_found()
         return rec
 
