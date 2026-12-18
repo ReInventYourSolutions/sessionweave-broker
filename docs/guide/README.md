@@ -3271,22 +3271,22 @@ Credential: account token: `account_token`, or an `swa_...` Bearer header.
 |---|---|---|---|
 | `to` | string | yes | The target remote session ID of your account, rs-<name> (a leading @ is accepted). |
 | `text` | string | yes | The message, at most 16 KiB. With a remote_owner token it is injected as a message from the Cockpit; otherwise as one from a peer. |
-| `from_rsid` | string | no | One of your own active remote sessions that this message is sent on behalf of; the target sees it as coming from that session. Required unless the token has remote_owner, and then it must be a session registered by this same token. |
+| `from_rsid` | string | no | One of your own active remote sessions that this message is sent on behalf of; the target sees it as coming from that session. Required unless the token has remote_owner; without remote_owner it must be a session registered by this same token. |
 | `account_token` | string | no | One of your account's API tokens (starts with swa_). May be omitted when it arrives as the MCP Authorization: Bearer header. It is a credential: keep it secret. |
 
 Send a message to one of your remote sessions.
 
-    Returns {"message_id"}; delivery is asynchronous (read the answer with
-    remote_session_transcript). With a remote_owner token the origin is the
-    Cockpit (the owner); with any other account token (an agent's) the message
-    goes out as a peer and from_rsid is required: one of the remote sessions
-    that this same token registered. Errors: permission_forbidden (a
-    non-remote_owner token without a valid own from_rsid),
+Returns {"message_id"}; delivery is asynchronous (read the answer with
+remote_session_transcript). With a remote_owner token the origin is the
+Cockpit (the owner); with any other account token (an agent's) the message
+goes out as a peer and from_rsid is required: one of the remote sessions
+that this same token registered. Errors: permission_forbidden (a
+non-remote_owner token without a valid own from_rsid),
 remote_session_not_found (unknown, ended or another account's
-    ID: the same answer), remote_session_unreachable (the plugin is offline, or
-    the session was registered outbound-only), rate_limited (30 messages a
-    minute), payload_too_large, plus those of account_me. Same as REST POST
-    /v1/remote-sessions/{rsid}/messages.
+ID: the same answer), remote_session_unreachable (the plugin is offline, or
+the session was registered outbound-only), rate_limited (30 messages a
+minute), payload_too_large, plus those of account_me. Same as REST POST
+/v1/remote-sessions/{rsid}/messages.
 
 #### `remote_session_transcript`
 

@@ -2492,8 +2492,8 @@ def _build_fastmcp(
         from_rsid: Annotated[str | None, Field(description=
             "One of your own active remote sessions that this message is sent on "
             "behalf of; the target sees it as coming from that session. Required "
-            "unless the token has remote_owner, and then it must be a session "
-            "registered by this same token.")] = None,
+            "unless the token has remote_owner; without remote_owner it must be a "
+            "session registered by this same token.")] = None,
         account_token: AccountTokenArg = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -2505,7 +2505,7 @@ def _build_fastmcp(
     goes out as a peer and from_rsid is required: one of the remote sessions
     that this same token registered. Errors: permission_forbidden (a
     non-remote_owner token without a valid own from_rsid),
-remote_session_not_found (unknown, ended or another account's
+    remote_session_not_found (unknown, ended or another account's
     ID: the same answer), remote_session_unreachable (the plugin is offline, or
     the session was registered outbound-only), rate_limited (30 messages a
     minute), payload_too_large, plus those of account_me. Same as REST POST
