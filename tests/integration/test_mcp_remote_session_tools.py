@@ -56,6 +56,14 @@ async def test_remote_session_tools_round_trip(tmp_path: Path) -> None:
             code, _ = await mcp_outcome(owner, "remote_session_send", {
                 "to": "rs-alpha", "text": "x", "from_rsid": "rs-nope"})
             assert code == "remote_session_not_found"
+            # the agent's own token (no remote_owner) sends as a peer, from its own
+            # session only
+            code, _ = await mcp_outcome(agent, "remote_session_send", {
+                "to": "rs-alpha", "text": "x"})
+            assert code == "permission_forbidden"
+            code, sent = await mcp_outcome(agent, "remote_session_send", {
+                "to": "rs-alpha", "text": "as a peer", "from_rsid": "rs-beta"})
+            assert code is None and "message_id" in sent, sent
 
         code, _ = await mcp_outcome(owner, "remote_session_send", {
             "to": "rs-beta", "text": "x"})
@@ -66,6 +74,7 @@ async def test_remote_session_tools_round_trip(tmp_path: Path) -> None:
         assert code is None
         assert [e["text"] for e in tr["entries"]][:1] == ["run the tests"]
         assert tr["entries"][0]["origin"] == "cockpit"
+        assert [e["origin"] for e in tr["entries"] if e["text"] == "as a peer"] == ["peer"]
 
         code, ren = await mcp_outcome(owner, "remote_session_rename", {
             "remote_session_id": "rs-alpha", "new_id": "gamma"})
@@ -112,7 +121,7 @@ async def test_remote_session_tools_round_trip(tmp_path: Path) -> None:
         assert code is None and other["remote_sessions"] == []
         code, _ = await mcp_outcome(stranger, "remote_session_send", {
             "to": "rs-gamma", "text": "x"})
-        assert code == "remote_session_not_found"
+        assert code == "permission_forbidden"  # not an owner token, no own from
         code, _ = await mcp_outcome(stranger, "remote_session_rename", {
             "remote_session_id": "rs-gamma", "new_id": "mine"})
         assert code == "remote_session_not_found"

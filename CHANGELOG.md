@@ -26,6 +26,11 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   `permission_forbidden`, and a token without it cannot mint one with it; the
   owner's `@rs-x` in a chat reaches that chat's plugin as the informational event `remote.sent`;
   REST paths accept `@` and upper case.
+- Owner authority only from `remote_owner` tokens: `POST /v1/remote-sessions/{rsid}/messages`, `remote_session_send`
+  and `remote-send` send with origin `cockpit` (and create `remote.sent`) only with a `remote_owner` token. Any other
+  account token (an agent's) sends as origin `peer`, and `from` is required: an active remote session registered by that
+  same token; otherwise 403 `permission_forbidden`. A Cockpit link made before migration 010 must re-mint a token with
+  `--remote-owner` and relink.
 - Participant skill 0.29.0: §4.11 Remote session control (setup per runtime, outbound-only fallback, peer-message rule, `remote_send`).
 
 ## [0.39.1] - 2026-12-09

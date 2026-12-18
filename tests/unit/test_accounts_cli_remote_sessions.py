@@ -47,7 +47,9 @@ def _post(app: TestClient, reg: dict[str, Any], entries: list[dict[str, Any]]) -
 
 def test_list_rename_transcript_and_send(app: TestClient,
                                          capsys: pytest.CaptureFixture[str]) -> None:
-    _aid, tok, _ = _account(app)
+    aid, tok, _ = _account(app)
+    owner = app.post(f"/v1/accounts/{aid}/tokens", json={"label": "cockpit", "remote_owner": True},
+                     headers={"Authorization": f"Bearer {ADMIN}"}).json()["token"]
     reg = _reg(app, tok, name="box1")
     reg["rsid"] = reg["remote_session_id"]
     code, out, _ = _cli([f"--token={tok}", "remote-sessions"], capsys)
@@ -66,9 +68,15 @@ def test_list_rename_transcript_and_send(app: TestClient,
     code, out, _ = _cli([f"--token={tok}", "remote-rename", "rs-box1", "box2"], capsys)
     assert code == 0 and out["remote_session_id"] == "rs-box2"
 
-    code, _, err = _cli([f"--token={tok}", "remote-send", "rs-box2", "hello"], capsys)
+    code, _, err = _cli([f"--token={owner}", "remote-send", "rs-box2", "hello"], capsys)
     assert code == 1 and "remote_session_unreachable" in err  # no events socket
-    code, _, err = _cli([f"--token={tok}", "remote-send", "rs-box1", "hello"], capsys)
+    # an agent's token (no remote_owner) cannot send as the owner, with or without --from
+    code, _, err = _cli([f"--token={tok}", "remote-send", "rs-box2", "hello"], capsys)
+    assert code == 1 and "permission_forbidden" in err
+    code, _, err = _cli([f"--token={tok}", "remote-send", "rs-box2", "hello", "--from", "rs-zzz"],
+                        capsys)
+    assert code == 1 and "permission_forbidden" in err
+    code, _, err = _cli([f"--token={owner}", "remote-send", "rs-box1", "hello"], capsys)
     assert code == 1 and "remote_session_not_found" in err
 
 

@@ -182,11 +182,15 @@ def _remote_parsers(sub: Any) -> None:
     """The remote-session commands (account token)."""
     sub.add_parser("remote-sessions", help="[account] list your remote sessions")
     sd = sub.add_parser("remote-send", help="[account] send a message to a remote session "
-                                            "(as the Cockpit)")
+                                            "(as the Cockpit with a "
+                                            "--remote-owner token; any other token sends as a "
+                                            "peer and needs --from)")
     sd.add_argument("rsid", help="the remote session ID, rs-<name>")
     sd.add_argument("text")
     sd.add_argument("--from", dest="from_rsid", metavar="RSID",
-                    help="send on behalf of one of your own remote sessions")
+                    help="send on behalf of one of your own remote sessions "
+                         "(required unless the token has remote_owner: it must "
+                         "be one this token registered)")
     rn = sub.add_parser("remote-rename", help="[account] rename a remote session")
     rn.add_argument("rsid")
     rn.add_argument("new_id", help="the new name or ID (1-32 of a-z, 0-9, -)")

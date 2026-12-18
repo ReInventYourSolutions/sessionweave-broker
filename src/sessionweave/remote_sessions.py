@@ -541,9 +541,12 @@ class RemoteSessionManager:
         from_rsid: str | None, text: Any,
     ) -> dict[str, Any]:
         """Deliver ``text`` to the remote session ``rsid`` of the caller's
-        account. ``origin`` ``cockpit`` is an account token (``from_rsid``
-        optional: one of the account's own remote sessions); ``peer`` is a
-        plugin, which must name its own remote session in ``from_rsid``."""
+        account. A ``remote_owner`` account token sends with origin ``cockpit``
+        (``from_rsid`` optional: one of the account's own remote sessions); any
+        other account token sends as ``peer`` and must name in ``from_rsid`` a
+        remote session it registered itself; a plugin sends as ``peer`` from its
+        own remote session. ``origin`` is what the caller asks for; for an
+        account token it is decided here."""
         sender: _Remote | None = None
         if principal.role == "plugin":
             if origin != "peer":
@@ -551,14 +554,28 @@ class RemoteSessionManager:
             sender = self._plugin_rec(principal)
             if sender is None or from_rsid != sender.rsid:
                 raise _not_found()
-        else:
-            if origin != "cockpit":
-                raise _invalid("an account sends with origin cockpit")
+        elif principal.remote_owner:
+            origin = "cockpit"
             if from_rsid is not None:
                 sender = self._by_id.get((principal.account_id, from_rsid)) \
                     if isinstance(from_rsid, str) else None
                 if sender is None or not sender.session_id:
                     raise _not_found()
+        else:
+            # Owner authority comes only from a remote_owner token. Any other
+            # account token (an agent's) sends as a peer, and only as one of
+            # the remote sessions that this very token registered.
+            origin = "peer"
+            sender = self._by_id.get((principal.account_id, from_rsid)) \
+                if isinstance(from_rsid, str) else None
+            if (principal.token_id is None or sender is None or not sender.session_id
+                    or sender.registered_by != principal.token_id):
+                raise ToolError(
+                    ErrorCode.PERMISSION_FORBIDDEN,
+                    "this token may not send as the owner: only a token with the "
+                    "remote_owner capability (the owner's, the Cockpit's) can. An "
+                    "agent's token sends as a peer: pass `from` naming an active "
+                    "remote session that this token registered")
         if not isinstance(text, str) or not text.strip():
             raise _invalid("text must be non-empty text")
         if len(text.encode("utf-8")) > MESSAGE_MAX_BYTES:

@@ -800,3 +800,24 @@ def test_permission_ttl_setting() -> None:
     assert remote_session_settings({"SW_REMOTE_PERMISSION_TTL_S": "90"}).permission_ttl_s == 90
     assert remote_session_settings({"SW_REMOTE_PERMISSION_TTL_S": "1"}).permission_ttl_s == 30
     assert remote_session_settings({"SW_REMOTE_PERMISSION_TTL_S": "x"}).permission_ttl_s == 600
+
+
+async def test_non_owner_send_is_a_peer_from_its_own_session_only(w: _World) -> None:
+    mine = await w.reg(name="mine", token_id="tok_agent")
+    await w.reg(name="sib", token_id="tok_sibling")
+    dst = await w.reg(name="dst", token_id="tok_agent")
+    await w.online(dst)
+    agent = RemotePrincipal("account", A, token_id="tok_agent")
+    await w.mgr.send("rs-dst", principal=agent, origin="cockpit",
+                     from_rsid="rs-mine", text="hi")
+    msgs = [d for n, d in w.got[dst["session_id"]] if n == "remote.message"]
+    assert [m["origin"] for m in msgs] == ["peer"] and msgs[0]["from_rsid"] == "rs-mine"
+    # the sender's plugin is never told "the owner sent this"
+    assert "remote.sent" not in [n for n, _ in w.got.get(mine["session_id"], [])]
+    for who, frm in ((agent, None), (agent, "rs-sib"), (agent, "rs-nope"),
+                     (RemotePrincipal("account", A, token_id=None), "rs-mine"),
+                     (RemotePrincipal("account", B, token_id="tok_agent"), "rs-mine")):
+        with pytest.raises(ToolError) as exc:
+            await w.mgr.send("rs-dst", principal=who, origin="cockpit",
+                             from_rsid=frm, text="x")
+        assert _code(exc) is ErrorCode.PERMISSION_FORBIDDEN

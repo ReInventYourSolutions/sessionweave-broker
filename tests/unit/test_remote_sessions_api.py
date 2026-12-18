@@ -155,14 +155,15 @@ def test_transcript_roundtrip_and_long_poll(app: TestClient) -> None:
 
 def test_cockpit_message_reaches_plugin_websocket(app: TestClient) -> None:
     _aid, tok, _ = _account(app)
+    owner = _owner_token(app, _aid)
     reg = _reg(app, tok, name="live")
-    off = app.post(f"{BASE}/rs-live/messages", headers=_h(tok), json={"text": "x"})
+    off = app.post(f"{BASE}/rs-live/messages", headers=_h(owner), json={"text": "x"})
     assert off.status_code == 409
     assert off.json()["error"]["code"] == "remote_session_unreachable"
     with _ws(app, reg) as ws:
         assert app.get("/v1/me/remote-sessions",
                        headers=_h(tok)).json()["remote_sessions"][0]["online"] is True
-        r = app.post(f"{BASE}/rs-live/messages", headers=_h(tok), json={"text": "hello"})
+        r = app.post(f"{BASE}/rs-live/messages", headers=_h(owner), json={"text": "hello"})
         assert r.status_code == 202 and r.json()["message_id"].startswith("msg_")
         data = _payload(_recv_until(ws, "remote.message"))
         assert data["origin"] == "cockpit" and data["text"] == "hello"
@@ -172,6 +173,7 @@ def test_cockpit_message_reaches_plugin_websocket(app: TestClient) -> None:
 def test_peer_message_and_fail_closed(app: TestClient) -> None:
     _a, tok_a, _ = _account(app, "alice")
     _b, tok_b, _ = _account(app, "bob")
+    owner_b = _owner_token(app, _b)
     src = _reg(app, tok_a, name="src")
     dst = _reg(app, tok_a, name="dst", agent_label="dst-agent")
     foreign = _reg(app, tok_b, name="theirs")
@@ -206,38 +208,40 @@ def test_peer_message_and_fail_closed(app: TestClient) -> None:
             r = app.post(f"{BASE}/rs-theirs/messages", headers=plug, json=payload)
             assert r.status_code == 404 and r.json() == bodies[0]
         # a foreign account's token cannot reach alice's ID either
-        r = app.post(f"{BASE}/rs-src/messages", headers=_h(tok_b), json={"text": "x"})
+        r = app.post(f"{BASE}/rs-src/messages", headers=_h(owner_b), json={"text": "x"})
         assert r.status_code == 404 and r.json() == bodies[0]
 
 
 def test_account_send_with_from_is_cockpit(app: TestClient) -> None:
     _a, tok, _ = _account(app)
+    owner = _owner_token(app, _a)
     src = _reg(app, tok, name="src")
     dst = _reg(app, tok, name="dst")
     assert src["remote_session_id"] == "rs-src"
     with _ws(app, dst) as ws:
-        r = app.post(f"{BASE}/rs-dst/messages", headers=_h(tok),
+        r = app.post(f"{BASE}/rs-dst/messages", headers=_h(owner),
                      json={"text": "hi", "from": "rs-src"})
         assert r.status_code == 202
         data = _payload(_recv_until(ws, "remote.message"))
         assert data["origin"] == "cockpit" and data["from_rsid"] == "rs-src"
-        assert app.post(f"{BASE}/rs-dst/messages", headers=_h(tok),
+        assert app.post(f"{BASE}/rs-dst/messages", headers=_h(owner),
                         json={"text": "hi", "from": "rs-zzz"}).status_code == 404
 
 
 def test_message_limits_via_rest(app: TestClient) -> None:
     _a, tok, _ = _account(app)
+    owner = _owner_token(app, _a)
     reg = _reg(app, tok, name="lim")
     with _ws(app, reg):
-        big = app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
+        big = app.post(f"{BASE}/rs-lim/messages", headers=_h(owner),
                        json={"text": "x" * (16 * 1024 + 1)})
         assert big.status_code == 413
-        assert app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
+        assert app.post(f"{BASE}/rs-lim/messages", headers=_h(owner),
                         json={"text": ""}).status_code == 400
         for _ in range(30):
-            assert app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
+            assert app.post(f"{BASE}/rs-lim/messages", headers=_h(owner),
                             json={"text": "x"}).status_code == 202
-        assert app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
+        assert app.post(f"{BASE}/rs-lim/messages", headers=_h(owner),
                         json={"text": "x"}).status_code == 429
 
 
@@ -318,9 +322,10 @@ def test_permission_flow_via_rest(app: TestClient) -> None:
 
 def test_outbound_only_session_refuses_messages(app: TestClient) -> None:
     _a, tok, _ = _account(app)
+    owner = _owner_token(app, _a)
     reg = _reg(app, tok, name="quiet", inbound=False)
     with _ws(app, reg):
-        r = app.post(f"{BASE}/rs-quiet/messages", headers=_h(tok), json={"text": "x"})
+        r = app.post(f"{BASE}/rs-quiet/messages", headers=_h(owner), json={"text": "x"})
     assert r.status_code == 409
     assert r.json()["error"]["code"] == "remote_session_unreachable"
     assert app.get(f"{BASE}/rs-quiet/transcript", headers=_h(tok)).json()["entries"] == []
@@ -330,6 +335,7 @@ def test_websocket_reconnect_within_grace_then_expiry(
     app: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _a, tok, _ = _account(app)
+    owner = _owner_token(app, _a)
     reg = _reg(app, tok, name="blip")
     mgr = app.app.state.tool_deps.remote_sessions  # type: ignore[attr-defined]
     base = mgr.clock_ms()
@@ -350,7 +356,7 @@ def test_websocket_reconnect_within_grace_then_expiry(
     assert e["remote_session_id"] == "rs-blip" and e["session_id"] == reg["session_id"]
     with _ws(app, reg) as ws:  # back within the grace, same token
         assert entries()[0]["online"] is True
-        r = app.post(f"{BASE}/rs-blip/messages", headers=_h(tok), json={"text": "again"})
+        r = app.post(f"{BASE}/rs-blip/messages", headers=_h(owner), json={"text": "again"})
         assert r.status_code == 202
         assert _payload(_recv_until(ws, "remote.message"))["text"] == "again"
         roster = app.get(f"/v1/sessions/{reg['session_id']}/participants",
@@ -362,19 +368,20 @@ def test_websocket_reconnect_within_grace_then_expiry(
     now[0] += 130_000
     app.portal.call(mgr.sweep)  # type: ignore[union-attr]
     assert entries() == []
-    assert app.post(f"{BASE}/rs-blip/messages", headers=_h(tok),
+    assert app.post(f"{BASE}/rs-blip/messages", headers=_h(owner),
                     json={"text": "x"}).status_code == 404
     assert _reg(app, tok, name="blip")["remote_session_id"] == "rs-blip"
 
 
 def test_transcript_entries_carry_the_sender(app: TestClient) -> None:
     _a, tok, _ = _account(app)
+    owner = _owner_token(app, _a)
     src = _reg(app, tok, name="src", agent_label="Claude A")
     dst = _reg(app, tok, name="dst")
     with _ws(app, dst):
         app.post(f"{BASE}/rs-dst/messages", headers=_h(src["participant_token"]),
                  json={"text": "peer", "from": "rs-src"})
-        app.post(f"{BASE}/rs-dst/messages", headers=_h(tok),
+        app.post(f"{BASE}/rs-dst/messages", headers=_h(owner),
                  json={"text": "plain"})
     got = app.get(f"{BASE}/rs-dst/transcript", headers=_h(tok)).json()["entries"]
     assert got[0]["from_rsid"] == "rs-src" and got[0]["from_label"] == "Claude A"
@@ -384,12 +391,13 @@ def test_transcript_entries_carry_the_sender(app: TestClient) -> None:
 
 def test_rest_paths_accept_at_and_case(app: TestClient) -> None:
     _aid, tok, _ = _account(app)
+    owner = _owner_token(app, _aid)
     reg = _reg(app, tok, name="norm")
     other = _reg(app, tok, name="norm2")
     plug = _h(reg["participant_token"])
     with _ws(app, other):
         for form in ("RS-Norm2", "@rs-norm2", " rs-norm2"):
-            sent = app.post(f"{BASE}/{form.strip()}/messages", headers=_h(tok),
+            sent = app.post(f"{BASE}/{form.strip()}/messages", headers=_h(owner),
                             json={"text": "hi"})
             assert sent.status_code == 202, (form, sent.text)
         peer = app.post(f"{BASE}/@RS-Norm2/messages", headers=plug,
@@ -400,3 +408,69 @@ def test_rest_paths_accept_at_and_case(app: TestClient) -> None:
         "entries": [{"role": "user", "text": "a"}]}).status_code == 200
     assert app.patch(f"{BASE}/@RS-Norm", headers=_h(tok), json={"new_id": "n3"}).status_code == 200
     assert app.delete(f"{BASE}/RS-N3", headers=_h(tok)).status_code == 204
+
+
+def _recv_sent(ws: WebSocketTestSession) -> dict[str, Any]:
+    return _payload(_recv_until(ws, "remote.message"))
+
+
+def test_owner_token_sends_as_cockpit_agent_token_as_peer(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    owner = _owner_token(app, aid)
+    _reg(app, agent_tok, name="src")
+    dst = _reg(app, agent_tok, name="dst")
+    with _ws(app, dst) as ws:
+        r = app.post(f"{BASE}/rs-dst/messages", headers=_h(owner), json={"text": "o"})
+        assert r.status_code == 202
+        assert _recv_sent(ws)["origin"] == "cockpit"
+        # the owner token may still name a sender (R1/R17 unchanged)
+        r = app.post(f"{BASE}/rs-dst/messages", headers=_h(owner),
+                     json={"text": "o2", "from": "rs-src"})
+        assert r.status_code == 202
+        data = _recv_sent(ws)
+        assert data["origin"] == "cockpit" and data["from_rsid"] == "rs-src"
+        # the agent's own token (no remote_owner) sends as a peer from its own session
+        r = app.post(f"{BASE}/rs-dst/messages", headers=_h(agent_tok),
+                     json={"text": "p", "from": "rs-src"})
+        assert r.status_code == 202, r.text
+        data = _recv_sent(ws)
+        assert data["origin"] == "peer" and data["from_rsid"] == "rs-src"
+
+
+def test_agent_token_send_needs_its_own_from(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    _reg(app, agent_tok, name="mine")
+    dst = _reg(app, agent_tok, name="dst")
+    other = app.post(f"/v1/accounts/{aid}/tokens", json={"label": "sibling"},
+                     headers={"Authorization": f"Bearer {ADMIN}"}).json()["token"]
+    _reg(app, other, name="sib")
+    _b, tok_b, _ = _account(app, "bob")
+    _reg(app, tok_b, name="bobs")
+    url = f"{BASE}/rs-dst/messages"
+    with _ws(app, dst):
+        for payload in ({"text": "x"},                      # no from
+                        {"text": "x", "from": "rs-sib"},     # another token's session
+                        {"text": "x", "from": "rs-bobs"},    # another account's session
+                        {"text": "x", "from": "rs-nope"}):   # unknown
+            r = app.post(url, headers=_h(agent_tok), json=payload)
+            assert r.status_code == 403, (payload, r.text)
+            assert r.json()["error"]["code"] == "permission_forbidden"
+            assert "remote_owner" in r.json()["error"]["message"]
+
+
+def test_agent_send_never_creates_remote_sent(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    owner = _owner_token(app, aid)
+    src = _reg(app, agent_tok, name="src")
+    dst = _reg(app, agent_tok, name="dst")
+    with _ws(app, src) as ws_src, _ws(app, dst):
+        r = app.post(f"{BASE}/rs-dst/messages", headers=_h(agent_tok),
+                     json={"text": "forged", "from": "rs-src"})
+        assert r.status_code == 202
+        # a genuine owner send on behalf of rs-src is the sentinel: the first
+        # remote.sent the sender's plugin sees must be that one
+        r = app.post(f"{BASE}/rs-dst/messages", headers=_h(owner),
+                     json={"text": "genuine", "from": "rs-src"})
+        assert r.status_code == 202
+        sent = _payload(_recv_until(ws_src, "remote.sent"))
+        assert sent["text"] == "genuine"

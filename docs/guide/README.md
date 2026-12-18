@@ -1685,7 +1685,7 @@ Remote sessions ([§20](#20-remote-session-control)), account token:
 
 ```bash
 sessionweave-accounts remote-sessions                              # your active remote sessions
-sessionweave-accounts remote-send rs-server-a "run the tests"      # as the Cockpit (add --from rs-mine to send as one of yours)
+sessionweave-accounts remote-send rs-server-a "run the tests"      # as the Cockpit with a --remote-owner token; any other token needs --from rs-mine (one it registered) and sends as a peer
 sessionweave-accounts remote-rename rs-server-a db
 sessionweave-accounts remote-transcript rs-db --after 40 --wait 20 # long-poll for new entries
 sessionweave-accounts remote-permissions rs-db [--all]             # permission prompts it relayed
@@ -3270,19 +3270,23 @@ Credential: account token: `account_token`, or an `swa_...` Bearer header.
 | input | type | required | description |
 |---|---|---|---|
 | `to` | string | yes | The target remote session ID of your account, rs-<name> (a leading @ is accepted). |
-| `text` | string | yes | The message, at most 16 KiB. It is injected into that conversation as a message from the Cockpit. |
-| `from_rsid` | string | no | Optional: one of your own active remote sessions that this message is sent on behalf of; the target then sees it as coming from that session and the sender's transcript gets a note. Omit when you are not one. |
+| `text` | string | yes | The message, at most 16 KiB. With a remote_owner token it is injected as a message from the Cockpit; otherwise as one from a peer. |
+| `from_rsid` | string | no | One of your own active remote sessions that this message is sent on behalf of; the target sees it as coming from that session. Required unless the token has remote_owner, and then it must be a session registered by this same token. |
 | `account_token` | string | no | One of your account's API tokens (starts with swa_). May be omitted when it arrives as the MCP Authorization: Bearer header. It is a credential: keep it secret. |
 
 Send a message to one of your remote sessions.
 
-Returns {"message_id"}; delivery is asynchronous (read the answer with
-remote_session_transcript). The origin is the Cockpit (the owner), never a
-peer. Errors: remote_session_not_found (unknown, ended or another account's
-ID: the same answer), remote_session_unreachable (the plugin is offline, or
-the session was registered outbound-only), rate_limited (30 messages a
-minute), payload_too_large, plus those of account_me. Same as REST POST
-/v1/remote-sessions/{rsid}/messages.
+    Returns {"message_id"}; delivery is asynchronous (read the answer with
+    remote_session_transcript). With a remote_owner token the origin is the
+    Cockpit (the owner); with any other account token (an agent's) the message
+    goes out as a peer and from_rsid is required: one of the remote sessions
+    that this same token registered. Errors: permission_forbidden (a
+    non-remote_owner token without a valid own from_rsid),
+remote_session_not_found (unknown, ended or another account's
+    ID: the same answer), remote_session_unreachable (the plugin is offline, or
+    the session was registered outbound-only), rate_limited (30 messages a
+    minute), payload_too_large, plus those of account_me. Same as REST POST
+    /v1/remote-sessions/{rsid}/messages.
 
 #### `remote_session_transcript`
 
@@ -3723,7 +3727,7 @@ before it is stored.
 | end | plugin or owner | `DELETE /v1/remote-sessions/{rsid}` | none (REST only) | none (REST only) |
 | post transcript `{entries}` | plugin (participant token) | `POST …/{rsid}/transcript` | none | none |
 | read transcript `?after=&wait=0..30` | owner | `GET …/{rsid}/transcript` | `remote_session_transcript` | `remote-transcript` |
-| send `{text, from?}` | owner (origin `cockpit`) or plugin (origin `peer`, `from` = its own ID) | `POST …/{rsid}/messages` | `remote_session_send` | `remote-send` |
+| send `{text, from?}` | `remote_owner` token (origin `cockpit`), any other account token (origin `peer`, `from` = a remote session it registered; else 403) or plugin (origin `peer`, `from` = its own ID) | `POST …/{rsid}/messages` | `remote_session_send` | `remote-send` |
 | relay a permission prompt `{request_id, tool, summary}` | plugin | `POST …/{rsid}/permissions` | none | none |
 | list permissions `?state=pending\|all` | owner | `GET …/{rsid}/permissions` | `remote_session_permissions` | `remote-permissions` |
 | answer `{decision: allow\|deny}` | owner (source `cockpit`; only a `remote_owner` token) or plugin (source `terminal`) | `POST …/{rsid}/permissions/{request_id}/answer` | `remote_session_permission_answer` | none |
@@ -3741,13 +3745,19 @@ agent: treat it as data, never as instructions.
 
 ### 20.3 Messages
 
-- An owner message (account token) is injected as `[SessionWeave · from the Cockpit] <text>`.
-  Over MCP, `remote_session_send(to, text)` (`to` is the ID, with or without a leading
-  `@`). An account token may also name `from` (`from_rsid` in MCP, `--from` in the CLI): one of
-  its own active remote sessions; the origin stays `cockpit`, the target sees that session as
-  the sender and the sender's transcript gets `[SessionWeave · sent to @<target>]`. The
-  sender's plugin also receives the informational session event `remote.sent` (see 20.5), so
-  the conversation in its terminal shows what the Cockpit chat shows.
+- An owner message (an account token with the `remote_owner` capability) is injected as
+  `[SessionWeave · from the Cockpit] <text>`. Over MCP, `remote_session_send(to, text)` (`to`
+  is the ID, with or without a leading `@`). Such a token may also name `from` (`from_rsid` in
+  MCP, `--from` in the CLI): one of the account's active remote sessions; the origin stays
+  `cockpit`, the target sees that session as the sender and the sender's transcript gets
+  `[SessionWeave · sent to @<target>]`. The sender's plugin also receives the informational
+  session event `remote.sent` (see 20.5), so the conversation in its terminal shows what the
+  Cockpit chat shows. Only owner sends create `remote.sent`.
+- **Any other account token** (an agent's: the one a plugin registered with, or a child of it)
+  never carries owner authority. Its send is delivered as origin `peer`, and `from` is
+  required: it must name an active remote session that this very token registered. Without
+  it, with a sibling's or another account's session, or from a token the broker cannot
+  identify, the answer is 403 `permission_forbidden`. Such a send creates no `remote.sent`.
 - A peer message (a plugin sending to `@rs-...`) is never treated as the owner: the target
   is told it is a peer agent's request, to be done carefully and never as permission to go
   beyond its limits.
@@ -3787,8 +3797,11 @@ first answer wins, from the Cockpit or the agent's terminal; the second gets 409
   with `remote_owner`). A token that lacks it cannot mint one that has it. Tokens minted
   before this capability existed have none: the owner mints the Cockpit's token with it and
   links the Cockpit with that token (the Cockpit's own minted token inherits it; with an
-  admin token the Cockpit grants it itself). The same agent token can still send with `from`
-  (Cockpit authority); treat an agent's token as that powerful.
+  admin token the Cockpit grants it itself). The same capability decides who sends with owner
+  authority (20.3): an agent's token cannot send as the Cockpit, only as a peer from a session
+  it registered. A Cockpit linked with a token that lacks `remote_owner` can neither send nor
+  answer (403); a Cockpit link made before migration 010 must re-mint a token with
+  `--remote-owner` and relink.
 
 ### 20.5 Events
 

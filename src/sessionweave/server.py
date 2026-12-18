@@ -2487,28 +2487,35 @@ def _build_fastmcp(
             "The target remote session ID of your account, rs-<name> (a leading @ is "
             "accepted).")],
         text: Annotated[str, Field(description=
-            "The message, at most 16 KiB. It is injected into that conversation as a "
-            "message from the Cockpit.")],
+            "The message, at most 16 KiB. With a remote_owner token it is injected "
+            "as a message from the Cockpit; otherwise as one from a peer.")],
         from_rsid: Annotated[str | None, Field(description=
-            "Optional: one of your own active remote sessions that this message is "
-            "sent on behalf of; the target then sees it as coming from that session "
-            "and the sender's transcript gets a note. Omit when you are not one.")] = None,
+            "One of your own active remote sessions that this message is sent on "
+            "behalf of; the target sees it as coming from that session. Required "
+            "unless the token has remote_owner, and then it must be a session "
+            "registered by this same token.")] = None,
         account_token: AccountTokenArg = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Send a message to one of your remote sessions.
 
     Returns {"message_id"}; delivery is asynchronous (read the answer with
-    remote_session_transcript). The origin is the Cockpit (the owner), never a
-    peer. Errors: remote_session_not_found (unknown, ended or another account's
+    remote_session_transcript). With a remote_owner token the origin is the
+    Cockpit (the owner); with any other account token (an agent's) the message
+    goes out as a peer and from_rsid is required: one of the remote sessions
+    that this same token registered. Errors: permission_forbidden (a
+    non-remote_owner token without a valid own from_rsid),
+remote_session_not_found (unknown, ended or another account's
     ID: the same answer), remote_session_unreachable (the plugin is offline, or
     the session was registered outbound-only), rate_limited (30 messages a
     minute), payload_too_large, plus those of account_me. Same as REST POST
     /v1/remote-sessions/{rsid}/messages.
     """
-        _store, account = await _self(account_token, ctx)
+        _store, auth = await _self_auth(account_token, ctx)
         return await deps.remote_sessions.send(
-            _rsid(to), principal=RemotePrincipal("account", account.account_id),
+            _rsid(to), principal=RemotePrincipal(
+                "account", auth.account.account_id, token_id=auth.token_id,
+                remote_owner=auth.remote_owner),
             origin="cockpit", from_rsid=_rsid(from_rsid) if from_rsid else None,
             text=text)
 

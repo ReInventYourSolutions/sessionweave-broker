@@ -77,7 +77,7 @@ tags:
       Remote session control: Claude Code, opencode and pi conversations registered by their
       SessionWeave plugin under an `rs-` ID, unique among the account's active remote sessions.
       The owner's account token lists, renames, reads the transcript mirror, sends messages
-      (origin `cockpit`) and answers permission prompts; the plugin's participant token posts
+      (origin `cockpit`, only with a `remote_owner` token; any other account token sends as a peer) and answers permission prompts; the plugin's participant token posts
       transcript entries, asks permissions, sends peer messages to `@rs-...` and ends its
       session. Foreign, ended and never-used IDs all answer the same 404
       `remote_session_not_found`. Live state is in broker RAM (a restart forgets it; plugins
@@ -4310,9 +4310,11 @@ paths:
       tags: [remote-sessions]
       summary: Send a message to a remote session
       description: |
-        An account token sends as the Cockpit (origin `cockpit`; optional `from`: one of the account's own active remote
-        sessions, which then shows as the sender), or a plugin's participant token sends as a peer (origin `peer`;
-        `from` must be its own current ID). A peer message is never the owner. Fails closed: unknown, foreign and ended
+        An account token with the `remote_owner` capability sends as the Cockpit (origin `cockpit`; optional `from`: one of
+        the account's own active remote sessions, which then shows as the sender). Any other account token (an agent's)
+        sends as a peer (origin `peer`) and must give `from`: an active remote session that this token registered, else 403
+        `permission_forbidden`. A plugin's participant token sends as a peer too (`from` must be its own current ID). A peer
+        message is never the owner and creates no `remote.sent`. Fails closed: unknown, foreign and ended
         targets all give the same 404; an offline target or one registered `inbound: false` gives 409
         `remote_session_unreachable`. Text is at most 16 KiB; 30 messages a minute per sender.
       security: [{ accountAuth: [] }, { bearerAuth: [] }]
@@ -4324,6 +4326,7 @@ paths:
       responses:
         '202': { description: Accepted, content: { application/json: { schema: { type: object, properties: { message_id: { type: string } } } } } }
         '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (a token without remote_owner and without a valid own `from`)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: "remote_session_unreachable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '413': { description: "payload_too_large", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
