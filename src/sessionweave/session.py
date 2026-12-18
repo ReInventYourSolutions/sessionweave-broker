@@ -1342,6 +1342,10 @@ class Session:
                 )
         return backlog
 
+    def has_subscribers(self, participant_id: str) -> bool:
+        """Whether ``participant_id`` holds a live events subscription (WebSocket)."""
+        return bool(self._subscribers.get(participant_id))
+
     async def detach_subscriber(
         self,
         participant_id: str,

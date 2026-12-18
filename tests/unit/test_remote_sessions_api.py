@@ -1,0 +1,259 @@
+"""Remote-session REST routes against the in-process app (account mode), with the
+plugin's participant events WebSocket."""
+from __future__ import annotations
+
+import contextlib
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from starlette.testclient import TestClient, WebSocketTestSession
+
+from sessionweave.server import build_app
+from tests.unit.test_accounts_cli_user_mode import ADMIN, _account
+
+BASE = "/v1/remote-sessions"
+
+
+@pytest.fixture
+def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    monkeypatch.setenv("SW_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setenv("SW_SESSION_CREATION", "account")
+    monkeypatch.setenv("SW_PERSISTENCE_DB_PATH", str(tmp_path / "rs.db"))
+    with TestClient(build_app()) as tc:
+        yield tc
+
+
+def _h(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _reg(app: TestClient, token: str, **body: Any) -> dict[str, Any]:
+    r = app.post(BASE, headers=_h(token), json={
+        "runtime": "claude", "agent_label": "claude@box", "machine": "box",
+        "inbound": True, "permissions": True, **body})
+    assert r.status_code == 201, r.text
+    out: dict[str, Any] = r.json()
+    return out
+
+
+@contextlib.contextmanager
+def _ws(app: TestClient, reg: dict[str, Any]) -> Iterator[WebSocketTestSession]:
+    url = f"/v1/sessions/{reg['session_id']}/participants/me/events"
+    with app.websocket_connect(f"{url}?token={reg['participant_token']}") as ws:
+        yield ws
+
+
+def _recv_until(ws: WebSocketTestSession, name: str) -> dict[str, Any]:
+    for _ in range(10):
+        msg = ws.receive_json()
+        if msg.get("event") == name or msg.get("name") == name or msg.get("type") == name:
+            out: dict[str, Any] = msg
+            return out
+    raise AssertionError(f"no {name} event")
+
+
+def _payload(msg: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = msg.get("payload") or msg.get("data") or {}
+    return out
+
+
+def test_register_list_rename_delete(app: TestClient) -> None:
+    _aid, tok, _ = _account(app)
+    r = app.post(BASE, headers=_h(tok), json={
+        "name": "Server-A", "runtime": "pi", "agent_label": "pi", "machine": "m",
+        "inbound": False, "permissions": False})
+    assert r.status_code == 201
+    body = r.json()
+    assert body["remote_session_id"] == "rs-server-a"
+    assert set(body) == {"remote_session_id", "session_id", "participant_id",
+                         "participant_token", "reclaim_token"}
+    dup = app.post(BASE, headers=_h(tok), json={"name": "server-a", "runtime": "pi",
+                                               "agent_label": "x"})
+    assert dup.status_code == 409 and dup.json()["error"]["code"] == "remote_session_id_taken"
+    bad = app.post(BASE, headers=_h(tok), json={"name": "no good", "runtime": "pi",
+                                               "agent_label": "x"})
+    assert bad.status_code == 400 and bad.json()["error"]["code"] == "remote_session_id_invalid"
+    junk = app.post(BASE, headers=_h(tok), json={"runtime": "pi", "agent_label": "x", "z": 1})
+    assert junk.status_code == 400
+
+    listed = app.get("/v1/me/remote-sessions", headers=_h(tok)).json()["remote_sessions"]
+    assert [e["remote_session_id"] for e in listed] == ["rs-server-a"]
+    assert listed[0]["online"] is False
+
+    ren = app.patch(f"{BASE}/rs-server-a", headers=_h(tok), json={"new_id": "db"})
+    assert ren.status_code == 200 and ren.json()["remote_session_id"] == "rs-db"
+    assert app.patch(f"{BASE}/rs-server-a", headers=_h(tok),
+                     json={"new_id": "x"}).status_code == 404
+
+    assert app.delete(f"{BASE}/rs-db", headers=_h(tok)).status_code == 204
+    assert app.delete(f"{BASE}/rs-db", headers=_h(tok)).status_code == 404
+    assert app.get("/v1/me/remote-sessions", headers=_h(tok)).json()["remote_sessions"] == []
+
+
+def test_plugin_can_end_its_own_session(app: TestClient) -> None:
+    _aid, tok, _ = _account(app)
+    reg = _reg(app, tok, name="mine")
+    other = _reg(app, tok, name="other")
+    assert app.delete(f"{BASE}/rs-other", headers=_h(reg["participant_token"])).status_code == 404
+    assert app.delete(f"{BASE}/rs-mine", headers=_h(reg["participant_token"])).status_code == 204
+    assert app.delete(f"{BASE}/rs-other", headers=_h(other["participant_token"])).status_code == 204
+
+
+def test_auth_required_and_wrong_token_kinds(app: TestClient) -> None:
+    _aid, tok, _ = _account(app)
+    reg = _reg(app, tok, name="a")
+    assert app.post(BASE, json={}).status_code == 401
+    assert app.get("/v1/me/remote-sessions").status_code == 401
+    assert app.get("/v1/me/remote-sessions", headers=_h("nope")).status_code == 401
+    # a plugin token is not an account token
+    assert app.get("/v1/me/remote-sessions",
+                   headers=_h(reg["participant_token"])).status_code == 401
+    # and an account token cannot post transcript entries
+    post = app.post(f"{BASE}/rs-a/transcript", headers=_h(tok),
+                    json={"entries": [{"role": "user", "text": "x"}]})
+    assert post.status_code == 404
+
+
+def test_transcript_roundtrip_and_long_poll(app: TestClient) -> None:
+    _aid, tok, _ = _account(app)
+    reg = _reg(app, tok, name="t")
+    plug = _h(reg["participant_token"])
+    r = app.post(f"{BASE}/rs-t/transcript", headers=plug, json={"entries": [
+        {"role": "user", "text": "hi", "ts_ms": 5}, {"role": "assistant", "text": "yo"}]})
+    assert r.status_code == 200 and r.json() == {"seq": 2}
+    page = app.get(f"{BASE}/rs-t/transcript?after=1", headers=_h(tok)).json()
+    assert page["seq"] == 2 and [e["text"] for e in page["entries"]] == ["yo"]
+    assert app.get(f"{BASE}/rs-t/transcript?after=x", headers=_h(tok)).status_code == 400
+    assert app.get(f"{BASE}/rs-t/transcript?wait=31", headers=_h(tok)).status_code == 400
+
+    # long-poll wake-up: a post from another thread releases the wait
+    def later() -> None:
+        import time
+        time.sleep(0.3)
+        app.post(f"{BASE}/rs-t/transcript", headers=plug,
+                 json={"entries": [{"role": "tool", "text": "woke"}]})
+
+    th = threading.Thread(target=later)
+    th.start()
+    got = app.get(f"{BASE}/rs-t/transcript?after=2&wait=10", headers=_h(tok)).json()
+    th.join()
+    assert [e["text"] for e in got["entries"]] == ["woke"]
+
+
+def test_cockpit_message_reaches_plugin_websocket(app: TestClient) -> None:
+    _aid, tok, _ = _account(app)
+    reg = _reg(app, tok, name="live")
+    off = app.post(f"{BASE}/rs-live/messages", headers=_h(tok), json={"text": "x"})
+    assert off.status_code == 409
+    assert off.json()["error"]["code"] == "remote_session_unreachable"
+    with _ws(app, reg) as ws:
+        assert app.get("/v1/me/remote-sessions",
+                       headers=_h(tok)).json()["remote_sessions"][0]["online"] is True
+        r = app.post(f"{BASE}/rs-live/messages", headers=_h(tok), json={"text": "hello"})
+        assert r.status_code == 202 and r.json()["message_id"].startswith("msg_")
+        data = _payload(_recv_until(ws, "remote.message"))
+        assert data["origin"] == "cockpit" and data["text"] == "hello"
+        assert data["message_id"] == r.json()["message_id"]
+
+
+def test_peer_message_and_fail_closed(app: TestClient) -> None:
+    _a, tok_a, _ = _account(app, "alice")
+    _b, tok_b, _ = _account(app, "bob")
+    src = _reg(app, tok_a, name="src")
+    dst = _reg(app, tok_a, name="dst", agent_label="dst-agent")
+    foreign = _reg(app, tok_b, name="theirs")
+    plug = _h(src["participant_token"])
+    with _ws(app, dst) as dws, _ws(app, foreign):
+        ok = app.post(f"{BASE}/rs-dst/messages", headers=plug,
+                      json={"text": "run tests", "from": "rs-src"})
+        assert ok.status_code == 202
+        data = _payload(_recv_until(dws, "remote.message"))
+        assert data["origin"] == "peer" and data["from_rsid"] == "rs-src"
+        assert data["from_label"] == "claude@box"
+        note = app.get(f"{BASE}/rs-src/transcript", headers=_h(tok_a)).json()["entries"]
+        assert note[-1]["text"] == "[SessionWeave · sent to @rs-dst]"
+
+        bodies = []
+        for target in ("rs-theirs", "rs-never"):
+            r = app.post(f"{BASE}/{target}/messages", headers=plug,
+                         json={"text": "x", "from": "rs-src"})
+            assert r.status_code == 404
+            bodies.append(r.json())
+        assert bodies[0] == bodies[1]
+        assert bodies[0]["error"]["code"] == "remote_session_not_found"
+        app.delete(f"{BASE}/rs-dst", headers=_h(tok_a))
+        ended = app.post(f"{BASE}/rs-dst/messages", headers=plug,
+                         json={"text": "x", "from": "rs-src"})
+        assert ended.json() == bodies[0]
+        # a plugin must name its own ID: missing, someone else's, foreign
+        for frm in (None, "rs-dst", "rs-theirs"):
+            payload: dict[str, Any] = {"text": "x"}
+            if frm:
+                payload["from"] = frm
+            r = app.post(f"{BASE}/rs-theirs/messages", headers=plug, json=payload)
+            assert r.status_code == 404 and r.json() == bodies[0]
+        # a foreign account's token cannot reach alice's ID either
+        r = app.post(f"{BASE}/rs-src/messages", headers=_h(tok_b), json={"text": "x"})
+        assert r.status_code == 404 and r.json() == bodies[0]
+
+
+def test_account_send_with_from_is_cockpit(app: TestClient) -> None:
+    _a, tok, _ = _account(app)
+    src = _reg(app, tok, name="src")
+    dst = _reg(app, tok, name="dst")
+    assert src["remote_session_id"] == "rs-src"
+    with _ws(app, dst) as ws:
+        r = app.post(f"{BASE}/rs-dst/messages", headers=_h(tok),
+                     json={"text": "hi", "from": "rs-src"})
+        assert r.status_code == 202
+        data = _payload(_recv_until(ws, "remote.message"))
+        assert data["origin"] == "cockpit" and data["from_rsid"] == "rs-src"
+        assert app.post(f"{BASE}/rs-dst/messages", headers=_h(tok),
+                        json={"text": "hi", "from": "rs-zzz"}).status_code == 404
+
+
+def test_message_limits_via_rest(app: TestClient) -> None:
+    _a, tok, _ = _account(app)
+    reg = _reg(app, tok, name="lim")
+    with _ws(app, reg):
+        big = app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
+                       json={"text": "x" * (16 * 1024 + 1)})
+        assert big.status_code == 413
+        assert app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
+                        json={"text": ""}).status_code == 400
+        for _ in range(30):
+            assert app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
+                            json={"text": "x"}).status_code == 202
+        assert app.post(f"{BASE}/rs-lim/messages", headers=_h(tok),
+                        json={"text": "x"}).status_code == 429
+
+
+def test_permission_flow_via_rest(app: TestClient) -> None:
+    _a, tok, _ = _account(app)
+    reg = _reg(app, tok, name="perm")
+    plug = _h(reg["participant_token"])
+    with _ws(app, reg) as ws:
+        ask = app.post(f"{BASE}/rs-perm/permissions", headers=plug,
+                       json={"request_id": "q1", "tool": "Bash", "summary": "ls"})
+        assert ask.status_code == 201
+        pend = app.get(f"{BASE}/rs-perm/permissions?state=pending", headers=_h(tok))
+        assert [p["request_id"] for p in pend.json()["permissions"]] == ["q1"]
+        url = f"{BASE}/rs-perm/permissions/q1/answer"
+        ok = app.post(url, headers=_h(tok), json={"decision": "allow", "source": "cockpit"})
+        assert ok.status_code == 200 and ok.json()["status"] == "answered"
+        data = _payload(_recv_until(ws, "remote.permission_answer"))
+        assert data == {"request_id": "q1", "decision": "allow"}
+        again = app.post(url, headers=plug, json={"decision": "deny", "source": "terminal"})
+        assert again.status_code == 409
+        assert again.json()["error"]["code"] == "permission_answered"
+        second = app.post(url, headers=_h(tok), json={"decision": "deny"})
+        assert second.status_code == 409
+    # account events carry the permission notification
+    events = app.get("/v1/me/events?limit=50", headers=_h(tok)).json()["events"]
+    kinds = [e["kind"] for e in events]
+    assert "remote_session.started" in kinds and "remote_session.permission" in kinds
+
+

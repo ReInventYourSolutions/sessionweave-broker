@@ -397,3 +397,24 @@ def approval_settings(env: Mapping[str, str]) -> ApprovalSettings:
         timeout_s=read("SW_APPROVAL_TIMEOUT_S", 1800, 5, 86400),
         pending_max=read("SW_APPROVAL_PENDING_MAX", 5, 1, 50),
     )
+
+
+@dataclass(frozen=True)
+class RemoteSessionSettings:
+    """Remote-session liveness from the environment (clamped to its range)."""
+
+    offline_grace_s: int = 120
+    # Seconds between liveness sweeps; 0 disables the background loop (tests).
+    sweep_s: int = 5
+
+
+def remote_session_settings(env: Mapping[str, str]) -> RemoteSessionSettings:
+    """``SW_REMOTE_OFFLINE_GRACE_S`` (seconds a remote session's plugin may stay
+    disconnected before the remote session ends and its ID is freed, 5..3600,
+    default 120). Invalid values fall back to the default."""
+    raw = env.get("SW_REMOTE_OFFLINE_GRACE_S", "").strip()
+    try:
+        grace = int(raw) if raw else 120
+    except ValueError:
+        grace = 120
+    return RemoteSessionSettings(offline_grace_s=min(max(grace, 5), 3600))

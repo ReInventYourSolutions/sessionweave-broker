@@ -67,6 +67,7 @@ from sessionweave.mcp_adapter import (
 from sessionweave.metrics import METRICS_CONTENT_TYPE, Metrics
 from sessionweave.persistence import PersistenceStore
 from sessionweave.registry import SessionRegistry
+from sessionweave.remote_sessions_api import routes as remote_sessions_routes
 from sessionweave.schemas import ReplyOutcome
 from sessionweave.supervisor import NoteRateLimiter
 from sessionweave.tools import (
@@ -2888,6 +2889,7 @@ def build_app() -> Starlette:
                     background = [
                         *tool_deps.compositions.cancel_timers(),
                         *tool_deps.approvals.cancel_timers(),
+                        *tool_deps.remote_sessions.cancel_timers(),
                     ]
                     if sweep_task is not None:
                         sweep_task.cancel()
@@ -2913,6 +2915,7 @@ def build_app() -> Starlette:
             *machines_routes(),
             *compositions_routes(),
             *approvals_routes(),
+            *remote_sessions_routes(),
             Mount("/", app=McpNewSessionLimitMiddleware(mcp_app)),
         ],
         middleware=[

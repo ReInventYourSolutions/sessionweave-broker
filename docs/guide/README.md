@@ -315,6 +315,7 @@ template is in [`.env.example`](../../.env.example).
 | `SW_COMPOSITION_MAX_EXTENSIONS` | `3` | time-limit extensions a coordinator may make per composition (0..20); the operator's are bounded only by the 86400 s total |
 | `SW_APPROVAL_TIMEOUT_S` | `1800` | seconds an approval request waits for a decision before it expires, never approved (5..86400) (§19) |
 | `SW_APPROVAL_PENDING_MAX` | `5` | pending approval requests per launched agent (1..50); beyond: 429 `approval_pending_limit` (§19) |
+| `SW_REMOTE_OFFLINE_GRACE_S` | `120` | seconds a remote session's plugin may stay disconnected before the remote session ends and its `rs-` ID is freed (5..3600) |
 
 ### 4.3 MCP transport and rate limits
 
