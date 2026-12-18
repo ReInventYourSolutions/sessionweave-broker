@@ -17,6 +17,7 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   participant skill. `SW_REMOTE_OFFLINE_GRACE_S` (default 120) frees the ID of a plugin that
   stays offline. A delivered message
   entry in the transcript carries the sender (`from_rsid`, `from_label`) when there is one.
+- Participant skill 0.29.0: §4.11 Remote session control (setup per runtime, outbound-only fallback, peer-message rule, `remote_send`).
 
 ## [0.39.1] - 2026-12-09
 
