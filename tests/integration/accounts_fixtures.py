@@ -28,7 +28,8 @@ class Seeded:
 
 @contextlib.asynccontextmanager
 async def seeded_relay(
-    tmp_path: Path, *, mode: str | None, env_extra: dict[str, str] | None = None
+    tmp_path: Path, *, mode: str | None, env_extra: dict[str, str] | None = None,
+    owner: bool = False,
 ) -> AsyncIterator[Seeded]:
     db = str(tmp_path / f"acc-{mode}.db")
     store = PersistenceStore(db)
@@ -42,7 +43,10 @@ async def seeded_relay(
     ptoken, _ = await accounts.create_token(pending.account_id, "p")
     revoked, rec = await accounts.create_token(acc.account_id, "r")
     await accounts.revoke_token(acc.account_id, rec.token_id)
-    owner_token, _ = await accounts.create_token(acc.account_id, "owner", remote_owner=True)
+    owner_token = ""
+    if owner:  # a second token of the first account with the remote_owner capability
+        owner_token, _ = await accounts.create_token(
+            acc.account_id, "owner", remote_owner=True)
     await store.close()
     env = {"SW_ADMIN_TOKEN": ADMIN, **(env_extra or {})}
     if mode is not None:

@@ -25,7 +25,7 @@ async def _register(c: httpx.AsyncClient, token: str, **body: object) -> dict[st
 
 
 async def test_remote_session_tools_round_trip(tmp_path: Path) -> None:
-    async with seeded_relay(tmp_path, mode="account") as s, \
+    async with seeded_relay(tmp_path, mode="account", owner=True) as s, \
             httpx.AsyncClient(base_url=s.base) as c, \
             sw_client(s.base, headers=bearer(s.token)) as agent, \
             sw_client(s.base, headers=bearer(s.owner_token)) as owner, \
