@@ -308,3 +308,18 @@ def test_websocket_reconnect_within_grace_then_expiry(
     assert app.post(f"{BASE}/rs-blip/messages", headers=_h(tok),
                     json={"text": "x"}).status_code == 404
     assert _reg(app, tok, name="blip")["remote_session_id"] == "rs-blip"
+
+
+def test_transcript_entries_carry_the_sender(app: TestClient) -> None:
+    _a, tok, _ = _account(app)
+    src = _reg(app, tok, name="src", agent_label="Claude A")
+    dst = _reg(app, tok, name="dst")
+    with _ws(app, dst):
+        app.post(f"{BASE}/rs-dst/messages", headers=_h(src["participant_token"]),
+                 json={"text": "peer", "from": "rs-src"})
+        app.post(f"{BASE}/rs-dst/messages", headers=_h(tok),
+                 json={"text": "plain"})
+    got = app.get(f"{BASE}/rs-dst/transcript", headers=_h(tok)).json()["entries"]
+    assert got[0]["from_rsid"] == "rs-src" and got[0]["from_label"] == "Claude A"
+    assert got[0]["origin"] == "peer"
+    assert "from_rsid" not in got[1] and got[1]["origin"] == "cockpit"

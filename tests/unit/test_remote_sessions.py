@@ -609,3 +609,20 @@ async def test_outbound_only_target_refuses_every_origin(w: _World) -> None:
     assert w.got[quiet["session_id"]] == []
     assert (await w.mgr.transcript("rs-quiet", ACC_A, 0, 0))["entries"] == []
     assert (await w.mgr.transcript("rs-src", ACC_A, 0, 0))["entries"] == []  # no note
+
+
+async def test_transcript_entry_records_sender_at_send_time(w: _World) -> None:
+    src = await w.reg(name="src", agent_label="Claude A")
+    dst = await w.reg(name="dst")
+    await w.online(dst)
+    await w.mgr.send("rs-dst", principal=w.plugin(src), origin="peer", from_rsid="rs-src",
+                     text="peer")
+    await w.mgr.send("rs-dst", principal=ACC_A, origin="cockpit", from_rsid="rs-src",
+                     text="cockpit with from")
+    await w.mgr.send("rs-dst", principal=ACC_A, origin="cockpit", from_rsid=None,
+                     text="plain")
+    await w.mgr.rename(A, "rs-src", "renamed")
+    peer, withfrom, plain = (await w.mgr.transcript("rs-dst", ACC_A, 0, 0))["entries"]
+    assert (peer["origin"], peer["from_rsid"], peer["from_label"]) == ("peer", "rs-src", "Claude A")
+    assert (withfrom["origin"], withfrom["from_rsid"]) == ("cockpit", "rs-src")
+    assert "from_rsid" not in plain and "from_label" not in plain

@@ -15,7 +15,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   `remote_session_permissions`, `remote_session_permission_answer`; 71 -> 77); CLI `sessionweave-accounts remote-sessions`,
   `remote-send`, `remote-rename`, `remote-transcript`, `remote-permissions`; OpenAPI, guide §12.7/§16/§20 and the
   participant skill. `SW_REMOTE_OFFLINE_GRACE_S` (default 120) frees the ID of a plugin that
-  stays offline.
+  stays offline. A delivered message
+  entry in the transcript carries the sender (`from_rsid`, `from_label`) when there is one.
 
 ## [0.39.1] - 2026-12-09
 

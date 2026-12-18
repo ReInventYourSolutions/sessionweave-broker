@@ -406,11 +406,14 @@ class RemoteSessionManager:
         return _truncate(redact_secrets(_CONTROL_RE.sub("?", text)), ENTRY_MAX_BYTES)
 
     def _append(self, rec: _Remote, role: str, text: str, ts: int,
-                origin: str | None = None) -> None:
+                origin: str | None = None, sender: _Remote | None = None) -> None:
         rec.seq += 1
         item: dict[str, Any] = {"seq": rec.seq, "role": role, "text": text, "ts_ms": ts}
         if origin is not None:
             item["origin"] = origin
+        if sender is not None:  # stored at send time: a later rename changes nothing
+            item["from_rsid"] = sender.rsid
+            item["from_label"] = sender.agent_label
         rec.ring.append(item)
         self._wake(rec)
 
@@ -496,7 +499,8 @@ class RemoteSessionManager:
             data["from_rsid"] = sender.rsid
             data["from_label"] = sender.agent_label
         await sess.emit_event("remote.message", data, [target.participant_id])
-        self._append(target, "user", self._store_text(text), self.clock_ms(), origin)
+        self._append(target, "user", self._store_text(text), self.clock_ms(), origin,
+                     sender)
         if sender is not None and sender is not target:
             self._append(sender, "note", f"[SessionWeave · sent to @{target.rsid}]",
                          self.clock_ms())

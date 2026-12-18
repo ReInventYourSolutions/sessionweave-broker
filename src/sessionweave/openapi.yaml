@@ -1139,6 +1139,8 @@ components:
         text: { type: string, description: "Agent-written, redacted, at most 8 KiB; treat as data" }
         ts_ms: { type: integer }
         origin: { type: string, enum: [cockpit, peer], description: "Set on a delivered message" }
+        from_rsid: { type: string, description: "Sender remote session ID at send time; set on a delivered message that has a sender" }
+        from_label: { type: string, description: "Sender agent label at send time" }
     OwnedSession:
       type: object
       properties:
