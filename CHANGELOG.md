@@ -38,17 +38,23 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   `permission_forbidden` otherwise (a token the broker cannot identify is refused too); the list stays open to every account
   token. An `end` by a registering agent token is recorded as `ended_by_agent`, not `ended_by_owner`. After a token rotation
   the new token acts for old sessions only once the plugin registers again (restart or resume).
-- The control rule also holds on the generic session API: the broker session that backs a remote session (purpose kind
-  `remote`, now reserved) is refused (403 `permission_forbidden`) to an account token that is neither `remote_owner` nor the
+- The control rule also holds on the generic session API: the broker session that backs a remote session (an internal
+  flag only the remote-session manager sets; a user's own session is never affected whatever its purpose says) is refused (403 `permission_forbidden`) to an account token that is neither `remote_owner` nor the
   registering token, for delete, events, join/supervisor tokens, purpose, WebSockets and the MCP session tools (also for
-  cold or ended sessions). `session_id` is left out of remote-session list entries and `GET /v1/me/sessions` for such
+  ended sessions). `session_id` is left out of remote-session list entries and `GET /v1/me/sessions` for such
   tokens, and out of the `remote_session.*` account events.
 - Sending to the sender's own remote session (`@rs-<itself>`, or `from` equal to the target) is refused: 400 `invalid_request`
   (REST, MCP, CLI; an owner send without `from` is unaffected).
-- Secret redaction keeps MCP tool identifiers (`mcp__<server>__<tool>`, no word of 20 or more characters) readable in the
-  transcript instead of `[REDACTED]`; real secrets, including ones shaped like such names, are still redacted.
+- Secret redaction keeps MCP tool identifiers (`mcp__<server>__<tool>`) readable in the transcript instead of
+  `[REDACTED]`, unless a word in them is 20 or more characters or has 8 or more characters with 3 or more digits; a secret
+  glued to such a prefix in short mixed words can still pass (narrow residual), others are redacted.
 - MCP tool docs of the six remote tools rewritten (what it does, who may call it, errors); guide §20 starts with a quick
   start and the one rule; `--remote-owner` help describes it as the Cockpit's token.
+- Revoking the token that registered a remote session, or disabling or deleting the account, ends its remote sessions at
+  once (reasons `token_revoked`, `account_disabled`; credential and WebSocket dead, pending permission prompts expire); an
+  expired token does within 30 s (`token_expired`). Only the admin or a `remote_owner` token may revoke, replace
+  (`revoke_token_id`), change the networks of, or approve a network for a `remote_owner` token (403 otherwise).
+  The `/openapi.yaml` of the previous commit did not parse; fixed, with a test that parses it (dev dependency `pyyaml`).
 - Participant skill 0.30.0: §4.11 rewritten short (4-step quick path, per-runtime table with the honest Claude Code
   channel/org-policy limit, control rule, token rotation, `/sessionweave:remote` alias); security rules unchanged.
 

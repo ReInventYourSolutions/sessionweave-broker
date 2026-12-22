@@ -866,3 +866,44 @@ async def test_a_session_cannot_message_itself(w: _World) -> None:
     assert not [n for n, _ in w.got.get(mine["session_id"], []) if n == "remote.message"]
     # an owner send without from is unaffected
     await w.mgr.send("rs-me", principal=ACC_A, origin="cockpit", from_rsid=None, text="ok")
+
+
+async def test_expired_token_and_pending_permissions_end_with_the_session(w: _World) -> None:
+    from sessionweave.remote_sessions import TOKEN_CHECK_MS
+
+    out = await w.reg(name="mine", token_id="tok_agent")
+    other = await w.reg(name="kept", token_id="tok_other")
+    await w.mgr.ask_permission("rs-mine", w.plugin(out), "r1", "Bash", "ls")
+    usable = {"tok_agent": True, "tok_other": True}
+
+    async def check(account_id: str, token_id: str) -> bool:
+        return usable[token_id]
+
+    w.mgr.token_check = check
+    await w.mgr.sweep()
+    assert len(w.mgr.list_for(A)) == 2
+    usable["tok_agent"] = False  # it expired
+    w.clock.now += TOKEN_CHECK_MS + 1
+    await w.mgr.sweep()
+    assert [e["remote_session_id"] for e in w.mgr.list_for(A)] == ["rs-kept"]
+    assert w.mgr.plugin_principal(out["participant_token"]) is None
+    assert w.mgr.plugin_principal(other["participant_token"]) is not None
+    with pytest.raises(ToolError) as exc:
+        await w.mgr.send("rs-mine", principal=ACC_A, origin="cockpit", from_rsid=None,
+                         text="x")
+    assert _code(exc) is ErrorCode.REMOTE_SESSION_NOT_FOUND
+    assert any(k == "remote_session.ended" and d["reason"] == "token_expired"
+               for _a, k, d in w.account_events)
+
+
+async def test_ending_expires_pending_permissions_and_reasons(w: _World) -> None:
+    out = await w.reg(name="mine", token_id="tok_agent")
+    await w.mgr.ask_permission("rs-mine", w.plugin(out), "r1", "Bash", "ls")
+    rec = w.mgr._by_id[(A, "rs-mine")]
+    assert await w.mgr.end_for_token(A, "tok_agent", "token_revoked") == 1
+    assert rec.asked["r1"].status == "expired"
+    out2 = await w.reg(name="two")
+    assert await w.mgr.end_for_account(A, "account_disabled") == 1
+    del out2
+    reasons = [d["reason"] for _a, k, d in w.account_events if k == "remote_session.ended"]
+    assert reasons == ["token_revoked", "account_disabled"]

@@ -67,6 +67,8 @@ _BODY_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
+TOKEN_CHECK_MS = 30_000
+
 EmitAccountEvent = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 
 
@@ -202,6 +204,10 @@ class RemoteSessionManager:
         self._sent: dict[tuple[str, str], collections.deque[int]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._sweeper: asyncio.Task[None] | None = None
+        # ``(account_id, token_id) -> still usable`` (not revoked, not expired, account
+        # active); set by ToolDeps. None: tokens are not checked (unit tests).
+        self.token_check: Callable[[str, str], Awaitable[bool]] | None = None
+        self._last_token_check_ms = 0
 
     # --- authentication helpers (used by the REST layer) ---
 
@@ -299,6 +305,7 @@ class RemoteSessionManager:
             owner_account_id=account_id)
         try:
             sess = await self._registry.get_or_raise(sid)
+            sess.remote_backed = True
             from sessionweave.http_api import HTTPParticipantHandle
 
             handle = HTTPParticipantHandle()
@@ -480,9 +487,28 @@ class RemoteSessionManager:
         self._authorize(principal, rec, "end")
         await self._end(rec, reason)
 
+    async def end_for_token(self, account_id: str, token_id: str, reason: str) -> int:
+        """End the account's remote sessions that ``token_id`` registered (its token was
+        revoked or expired): the plugin's credential dies at once."""
+        recs = [r for r in list(self._by_id.values())
+                if r.account_id == account_id and r.registered_by == token_id]
+        for rec in recs:
+            await self._end(rec, reason)
+        return len(recs)
+
+    async def end_for_account(self, account_id: str, reason: str) -> int:
+        """End every remote session of the account (disabled or deleted)."""
+        recs = [r for r in list(self._by_id.values()) if r.account_id == account_id]
+        for rec in recs:
+            await self._end(rec, reason)
+        return len(recs)
+
     async def _end(self, rec: _Remote, reason: str) -> None:
         if self._by_id.get((rec.account_id, rec.rsid)) is not rec:
             return
+        for q in rec.asked.values():  # nobody can answer them any more
+            if q.status == "pending":
+                q.status = "expired"
         del self._by_id[(rec.account_id, rec.rsid)]
         self._by_token.pop(rec.token_hash, None)
         self._sent.pop(("rs", rec.session_id), None)
@@ -786,6 +812,7 @@ class RemoteSessionManager:
         offline for more than the grace, or whose broker session is gone."""
         now = self.clock_ms()
         grace_ms = self.settings.offline_grace_s * 1000
+        await self._end_unusable_tokens(now)
         for rec in list(self._by_id.values()):
             if not rec.session_id:
                 continue  # still being created
@@ -798,6 +825,26 @@ class RemoteSessionManager:
                 sess.bump_activity()  # a connected plugin keeps its session alive
             elif now - rec.last_seen_ms > grace_ms:
                 await self._end(rec, "offline")
+
+    async def _end_unusable_tokens(self, now: int) -> None:
+        """Every TOKEN_CHECK_MS: end the remote sessions whose registering token expired
+        (or was revoked or its account disabled by a path that did not end them)."""
+        if self.token_check is None or now - self._last_token_check_ms < TOKEN_CHECK_MS:
+            return
+        self._last_token_check_ms = now
+        seen: dict[tuple[str, str], bool] = {}
+        for rec in list(self._by_id.values()):
+            if not rec.session_id or rec.registered_by is None:
+                continue
+            key = (rec.account_id, rec.registered_by)
+            if key not in seen:
+                try:
+                    seen[key] = await self.token_check(*key)
+                except Exception:
+                    log.exception("could not check the token of remote session %s", rec.rsid)
+                    seen[key] = True
+            if not seen[key]:
+                await self._end(rec, "token_expired")
 
     def _ensure_sweeper(self) -> None:
         if self.settings.sweep_s <= 0 or (self._sweeper is not None and not self._sweeper.done()):

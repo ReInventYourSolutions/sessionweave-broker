@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import secrets
 import time
 from collections import deque
@@ -444,22 +443,12 @@ async def remote_session_gate(
     deps: ToolDeps, sid: str, token_id: str | None, remote_owner: bool, *,
     hot: Any = None,
 ) -> None:
-    """Account-token ownership of a broker session that backs a remote session
+    """Account-token ownership of the broker session that backs a remote session
     needs the remote_owner capability or being the token that registered it.
-    Holds for hot, cold and ended sessions (the stored purpose marks them);
-    after a restart nobody but a remote_owner token is the registrant."""
-    if remote_owner:
-        return
-    if hot is not None:
-        purpose = hot.purpose
-    else:
-        store = deps.registry._store
-        raw = await store.load_purpose_json(sid) if store is not None else None
-        try:
-            purpose = json.loads(raw) if raw else None
-        except ValueError:
-            purpose = None
-    if not isinstance(purpose, dict) or purpose.get("kind") != "remote":
+    The marker is an internal flag set only by the remote-session manager (such
+    sessions live in RAM only, so there is no cold or ended case); a user's own
+    session is never affected, whatever its purpose says."""
+    if remote_owner or hot is None or not getattr(hot, "remote_backed", False):
         return
     if token_id is not None and deps.remote_sessions.registrant_of(sid) == token_id:
         return

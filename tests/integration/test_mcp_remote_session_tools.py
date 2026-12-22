@@ -197,3 +197,22 @@ async def test_session_tools_cannot_bypass_the_control_rule(tmp_path: Path) -> N
         assert code is None and listed["remote_sessions"][0]["session_id"] == sid
         code, _ = await mcp_outcome(owner, "session_list_supervisor_tokens", {"session_id": sid})
         assert code is None
+
+
+async def test_agent_cannot_touch_the_owner_token_over_mcp(tmp_path: Path) -> None:
+    async with seeded_relay(tmp_path, mode="account", owner=True) as s, \
+            sw_client(s.base, headers=bearer(s.token)) as agent, \
+            sw_client(s.base, headers=bearer(s.owner_token)) as owner:
+        code, toks = await mcp_outcome(owner, "account_tokens", {})
+        assert code is None
+        owner_id = next(t["token_id"] for t in toks["tokens"] if t["label"] == "owner")
+        code, _ = await mcp_outcome(agent, "account_token_revoke", {"token_id": owner_id})
+        assert code == "permission_forbidden"
+        code, _ = await mcp_outcome(agent, "account_token_networks", {
+            "token_id": owner_id, "network_policy": "any"})
+        assert code == "permission_forbidden"
+        code, _ = await mcp_outcome(agent, "account_token_create", {
+            "label": "x", "revoke_token_id": owner_id})
+        assert code == "permission_forbidden"
+        code, _ = await mcp_outcome(owner, "account_tokens", {})
+        assert code is None  # still valid

@@ -10,6 +10,8 @@ import re
 import tomllib
 from pathlib import Path
 
+import pytest
+
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
@@ -91,3 +93,22 @@ def test_openapi_has_no_bare_keys() -> None:
         if n_indent < indent or (n_indent == indent and not nxt.lstrip().startswith("- ")):
             bare.append(f"{i + 1}: {line.strip()}")
     assert bare == []
+
+
+def test_openapi_yaml_parses_and_is_what_the_broker_serves(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import yaml
+    from starlette.testclient import TestClient
+
+    from sessionweave.server import build_app
+
+    path = _project_root() / "src" / "sessionweave" / "openapi.yaml"
+    doc = yaml.safe_load(path.read_text())
+    assert doc["openapi"].startswith("3.") and "/v1/remote-sessions/{rsid}" in doc["paths"]
+    monkeypatch.setenv("SW_PERSISTENCE_DB_PATH", str(tmp_path / "o.db"))
+    with TestClient(build_app()) as tc:
+        served = tc.get("/openapi.yaml")
+    assert served.status_code == 200
+    got = yaml.safe_load(served.text)
+    assert {k: v for k, v in got.items() if k != "servers"} == {
+        k: v for k, v in doc.items() if k != "servers"}  # servers is rewritten per request

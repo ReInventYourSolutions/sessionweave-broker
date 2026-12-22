@@ -166,6 +166,7 @@ class Session:
         "launch_hooks",
         "lock",
         "purpose",
+        "remote_backed",
         "session_id",
         "suspended",
     )
@@ -215,6 +216,9 @@ class Session:
         self._connections = connections
         self._metrics = metrics
         self.purpose: dict[str, Any] | None = purpose
+        # Internal: set only by the remote-session manager on the broker session that
+        # backs a remote session; decides who controls it. Never persisted or settable.
+        self.remote_backed: bool = False
         # The composition this session was composed for (its purpose's
         # composition_id when the purpose kind is "composition"), fixed at
         # creation: a composed session launches only on the owner's machines.

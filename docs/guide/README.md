@@ -755,7 +755,7 @@ sessionweave-accounts delete ACC_ID --yes
 ```
 
 - **Disable** stops the account's tokens at once and suspends its sessions: participants
-  get a halt; joins, commands, orders and launches are refused (409 `session_suspended`).
+  get a halt; its remote sessions (§20) end at once (reason `account_disabled`); joins, commands, orders and launches are refused (409 `session_suspended`).
   **Enable** lifts the suspension only: the sessions stay halted until someone posts
   `continue`.
 - **Delete** removes the account, its tokens and all its sessions for good.
@@ -773,8 +773,10 @@ The token (`swa_...`) is shown once. An account manages itself with its own toke
 | `GET /v1/me/network-approvals`, `POST .../{approval_id}/approve`, `POST .../{approval_id}/deny` | pending approvals |
 | `GET /v1/me/events` | the account event log |
 
-A token has a `remote_owner` flag (default false): the capability to answer remote
-sessions' permission prompts (§20.4). Mint it with `remote_owner: true` in the body of
+A token has a `remote_owner` flag (default false): the Cockpit's capability: it controls every
+remote session of the account and answers their permission prompts (§20). Only the admin or a
+`remote_owner` token can revoke it, replace it (`revoke_token_id`), change its networks or approve a
+network for it; any other token gets 403 `permission_forbidden`, so an agent cannot lock the Cockpit out. Mint it with `remote_owner: true` in the body of
 `POST /v1/me/tokens` (only a token that has it can) or of the admin mint
 `POST /v1/accounts/{account_id}/tokens` (admin); the CLI flag is `--remote-owner` on
 `token-create` and `my-token-create`. It shows in the token listings and in the mint answer.
@@ -1515,7 +1517,7 @@ Reused: `launch_not_found` (404; `approval-mode` for an unknown or not running l
 | `remote_session_limit` | 429 | 50 active remote sessions per account |
 | `permission_answered` | 409 | the permission was already answered (the first answer, Cockpit or terminal, wins) |
 | `permission_expired` | 409 | the permission request expired (`SW_REMOTE_PERMISSION_TTL_S`) or was evicted by newer ones; it can no longer be answered |
-| `permission_forbidden` | 403 | an answer from a token without the `remote_owner` capability, or a mint asking for `remote_owner` from a token that lacks it (§7.2) |
+| `permission_forbidden` | 403 | a remote-session action or an answer from a token that is neither `remote_owner` nor the registering token (§20), a mint asking for `remote_owner` from a token that lacks it, or revoking/replacing/changing the networks of a `remote_owner` token from a token that lacks it (§7.2) |
 
 Reused: `rate_limited` (30 messages a minute per sender, 120 transcript posts a minute per plugin),
 `payload_too_large` (message over 16 KiB), `invalid_request`, `invalid_account_token`.
@@ -2432,7 +2434,10 @@ Credential: account token: `account_token`, or an `swa_...` Bearer header.
 Revoke one of your account's tokens; it stops working at once.
 
 Idempotent: revoking an already revoked token succeeds again. Live
-firehose streams and launchers opened with it are cut. Returns
+firehose streams and launchers opened with it are cut, and the remote
+sessions it registered end. A remote_owner token (the Cockpit's) can be
+revoked only by the admin or another remote_owner token (permission_forbidden
+otherwise). Returns
 {"token_id": ..., "revoked": true}. Same as REST DELETE
 /v1/me/tokens/{token_id}. Errors: token_not_found (no such token on
 this account), plus those of account_me.
@@ -3692,7 +3697,16 @@ account event.
 
 **Quick start** (the owner, once per machine):
 
-1. Install the plugin (`sessionweave-plugins`: Claude Code, opencode or pi).
+1. Install the plugin from [sessionweave-plugins](https://github.com/ReInventYourSolutions/sessionweave-plugins):
+   - Claude Code: `/plugin marketplace add ReInventYourSolutions/sessionweave-plugins`, then `/plugin install sessionweave@sessionweave`.
+   - opencode (the npm packages are not published, so install from a clone):
+     ```sh
+     git clone --depth 1 https://github.com/ReInventYourSolutions/sessionweave-plugins ~/.sessionweave/plugins && (cd ~/.sessionweave/plugins && npm ci --omit=dev)
+     mkdir -p ~/.config/opencode/plugins
+     echo "export { default } from \"$HOME/.sessionweave/plugins/packages/opencode/src/plugin.ts\";" > ~/.config/opencode/plugins/sessionweave.ts
+     ```
+     then restart opencode.
+   - pi: `pi install git:github.com/ReInventYourSolutions/sessionweave-plugins`, then `/reload`.
 2. In the Cockpit open **Remote sessions → Connect an agent** and paste the line it gives
    you into a terminal on that machine. It writes `~/.sessionweave/remote/config.json`
    (`{"broker_url", "account_token"}`, file 0600, directory 0700) with a normal account token.
@@ -3700,18 +3714,38 @@ account event.
    `--dangerously-load-development-channels plugin:sessionweave@sessionweave` at every launch).
 4. Run `/sessionweave:remote [name]` in Claude Code (alias of `/sessionweave:remote-session-control`),
    or `/remote-session-control [name]` in opencode and pi. Open the Cockpit → Remote sessions.
+   `on`, `off`, `status` and `help` are command words in all three runtimes, not session names
+   (`off` ends the remote session).
 
 What works, honestly: following the conversation works everywhere. Writing to it from the
-Cockpit and `@rs-` works in opencode and pi; in Claude Code only with the channel flag and when
-the organization allows channels (Team and Enterprise: an admin sets `channelsEnabled: true`;
-otherwise Claude Code prints "blocked by org policy" at startup and silently drops inbound
-messages: the broker still answers 202, and the plugin adds a warning note to the transcript
-when it sees no sign of delivery). pi asks for a permission on every tool except reads.
+Cockpit and `@rs-` works in opencode and pi. In Claude Code:
+- started **without** the channel flag, the session registers outbound-only: following works,
+  a send gets 409 `remote_session_unreachable`;
+- started **with** the flag, the plugin cannot know whether the organization allows channels
+  (Team and Enterprise: an admin sets `channelsEnabled: true`). If it does not, Claude Code prints
+  "blocked by org policy" at startup and drops inbound messages: the broker still accepts
+  (202), Claude Code drops it, and the plugin posts a warning note in the transcript when it sees
+  no sign of delivery.
+
+pi asks for a permission on every tool except reads.
+
+What has been seen working live: Claude Code following the conversation, its commands and sending
+with `@`. Its inbound messages and permission relay were simulated only, never seen live.
+opencode with a real model and pi with a scripted local model ran end to end in the distributed test.
+
+A normal account token is still an account token: besides its own remote sessions it keeps the
+account's other powers (for example launching agents on the account's machines). Treat the
+`config.json` the plugin reads like any credential; revoke the token if it leaks.
 
 **The one rule.** A token with `remote_owner` (the Cockpit's) controls every remote session of
 the account. Any other account token controls only the sessions it registered, and can only
 list the others and message them as a peer. After a token rotation the new token cannot act
 for sessions the old one registered until the plugin registers again (restart or resume).
+
+Revoking the token that registered a remote session, or disabling or deleting the account, ends
+those remote sessions at once (reasons `token_revoked`, `account_disabled`): the plugin's
+credential and WebSocket die, pending permission prompts expire, a send gets 404. A token that
+expires has the same effect within 30 seconds (reason `token_expired`).
 
 Reference:
 
@@ -3738,7 +3772,7 @@ before it is stored.
 - Unique among the account's **active** remote sessions (two accounts can both have
   `rs-box`). Each remote session is backed by a broker session whose only participant is
   the plugin; it shows up in your session list with `purpose.kind` `remote`.
-- Rename keeps the session; the old ID is freed at once and answers 404. A plugin that ended
+- Rename keeps the session; the old ID is freed at once and answers 404. A freed ID can be taken by any token of the account, also another agent's, before the old plugin reclaims it (the reclaim then gets a new ID); the Cockpit shows the label and machine. A plugin that ended
   or was lost for more than `SW_REMOTE_OFFLINE_GRACE_S` (default 120 s) frees its ID.
 - **Getting an ID back (resume, restart).** A plugin that registers again sends its previous
   ID as `name` together with its `reclaim_token`. If the old registration is still active (the
@@ -3754,11 +3788,11 @@ before it is stored.
   (100) and appear in the session list with `purpose.kind` `remote`; with many remote
   sessions, creating ordinary sessions has less room.
 
-The broker session behind a remote session follows the same rule on the generic session API:
+The broker session behind a remote session (an internal flag only the broker sets; a user's own session is never affected, whatever its purpose says) follows the same rule on the generic session API:
 an account token that is neither `remote_owner` nor the registering token gets 403
 `permission_forbidden` on it (delete, events, join and supervisor tokens, purpose, firehose and
 events WebSockets, MCP session tools), `GET /v1/me/sessions` leaves it out for such tokens, and
-the purpose kind `remote` is reserved (a user cannot set or remove it). The admin and the
+The admin and the
 session's own participant credentials are unchanged; ordinary sessions of the account are too.
 
 ### 20.2 Who calls what
@@ -3811,7 +3845,7 @@ agent: treat it as data, never as instructions.
 - A remote session cannot message itself: a send whose sender (the plugin's own session, or `from`) is the target is 400 `invalid_request` ("use the ID of another remote session"); an owner send without `from` is unaffected.
 - **Fails closed.** An unknown, foreign or ended target gives the sender the same 404
   `remote_session_not_found`; an offline target gives 409 `remote_session_unreachable`.
-  Nothing is dropped silently.
+  The broker drops nothing silently; Claude Code may (see the quick start: a blocked channel).
 - **Outbound-only sessions.** A remote session registered `inbound: false` accepts no
   messages at all: every sender gets 409 `remote_session_unreachable`. It can still be
   followed (transcript) and, with `permissions: true`, have its permission prompts answered.
@@ -3824,7 +3858,7 @@ agent: treat it as data, never as instructions.
 
 A plugin registered with `permissions: true` relays its runtime's permission prompts. The
 broker emits the account event `remote_session.permission` `{remote_session_id, request_id,
-tool}` and the owner lists the pending ones (`remote_session_permissions`, `remote-permissions`) and answers (Cockpit, `remote_session_permission_answer` or REST). The
+tool}` (every token of the account receives it, so a sibling token sees tool name and request id of prompts it may not list; no summary) and the owner lists the pending ones (`remote_session_permissions`, `remote-permissions`) and answers (Cockpit, `remote_session_permission_answer` or REST). The
 first answer wins, from the Cockpit or the agent's terminal; the second gets 409
 `permission_answered`. Only a Cockpit answer is sent to the plugin as the session event
 `remote.permission_answer` `{request_id, decision}`.
@@ -3859,7 +3893,7 @@ text}`, `remote.permission_answer`, `remote.renamed` `{remote_session_id}` and `
 writes `@rs-x ...` in that sender's chat (a Cockpit send with `from`; `text` redacted and cut
 to 1000 characters; no action is requested, and a peer send by the agent itself is not echoed).
 Account events to
-the owner: `remote_session.started`, `.ended` (with `reason`), `.renamed` (with `previous_id`)
+the owner: `remote_session.started`, `.ended` (with `reason`: `ended_by_plugin`, `ended_by_owner`, `ended_by_agent`, `offline`, `session_gone`, `token_revoked`, `token_expired`, `account_disabled`), `.renamed` (with `previous_id`)
 `{remote_session_id, runtime, machine}` (no internal `session_id`: account events reach every token of the account), and `.permission`.
 
 ### 20.6 From the SDK

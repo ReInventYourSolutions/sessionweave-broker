@@ -347,6 +347,8 @@ async def firehose_ws(websocket: WebSocket) -> None:
         reason = (
             "network not approved"
             if exc.code is ErrorCode.NETWORK_NOT_APPROVED
+            else "not allowed for this remote session"
+            if exc.code is ErrorCode.PERMISSION_FORBIDDEN
             else "invalid token"
         )
         await websocket.close(code=code, reason=reason)

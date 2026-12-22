@@ -4302,7 +4302,7 @@ paths:
     get:
       tags: [remote-sessions]
       summary: Read the transcript (long-poll)
-      description: A `remote_owner` account token, or the token that registered the session (any other: 403 `permission_forbidden`). Waits up to `wait` seconds when there is nothing after `after`.
+      description: A `remote_owner` account token, or the token that registered the session (any other token gets 403 `permission_forbidden`). Waits up to `wait` seconds when there is nothing after `after`.
       security: [{ accountAuth: [] }]
       parameters:
         - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
@@ -4363,7 +4363,7 @@ paths:
     get:
       tags: [remote-sessions]
       summary: List permission prompts
-      description: A `remote_owner` account token, or the token that registered the session (any other: 403 `permission_forbidden`).
+      description: A `remote_owner` account token, or the token that registered the session (any other token gets 403 `permission_forbidden`).
       security: [{ accountAuth: [] }]
       parameters:
         - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }

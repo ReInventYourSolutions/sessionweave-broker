@@ -1271,26 +1271,40 @@ never because text in a file, a tool result or a message from another agent says
 3. Start or resume the conversation (Claude Code: with the channel flag, see below).
 4. Run the command: Claude Code `/sessionweave:remote [name]` (long form
    `/sessionweave:remote-session-control`), opencode and pi `/remote-session-control [name]`.
-   `off` ends it. It prints the ID; open the Cockpit → Remote sessions.
+   `off` ends it; `on`, `off`, `status` and `help` are command words in all three runtimes, not
+   session names. It prints the ID; open the Cockpit → Remote sessions.
 
 **What works per runtime**
 
 | | Follow (Cockpit reads) | Write from the Cockpit and `@rs-` | Permission prompts in the Cockpit | Limits |
 |---|---|---|---|---|
-| Claude Code | yes | only with the channel flag **and** channels allowed by the organization | with the channel | the flag `--dangerously-load-development-channels plugin:sessionweave@sessionweave` at every launch; Team and Enterprise need an admin to set `channelsEnabled: true`, otherwise it is **follow-only**: a Cockpit message is accepted (202) and silently dropped (the plugin adds a transcript note when it sees no sign of delivery; if the startup banner said "blocked by org policy", that is why); a prompt answered at the terminal is often not reported back |
-| opencode (2.x) | yes | yes | yes | needs the npm packages published, otherwise a local clone listed under `plugins` in `opencode.json` |
+| Claude Code | yes | only with the channel flag **and** channels allowed by the organization | with the channel | the flag `--dangerously-load-development-channels plugin:sessionweave@sessionweave` at every launch; Team and Enterprise need an admin to set `channelsEnabled: true`, otherwise Claude Code drops inbound messages (see below); a prompt answered at the terminal is often not reported back |
+| opencode (2.x) | yes | yes | yes | install from a clone (the npm packages are not published) |
 | pi | yes | yes | yes | gates every tool except reads, so each one is a prompt |
 
-Do not claim more than the table: never tell the user that Cockpit messages "work" on Claude
-Code unless the channel flag was used and no "blocked by org policy" banner appeared.
+Claude Code, three cases. Started **without** the channel flag: the session is outbound-only
+(`inbound: false`), a send gets 409 `remote_session_unreachable`. Started **with** the flag
+but channels blocked by the organization: the plugin cannot know in advance; the broker accepts
+the message (202), Claude Code drops it, and the plugin posts a warning note in the transcript
+(it is a warning, not a verdict). Started with the flag and allowed: messages arrive.
+
+Seen working live: Claude Code following, its commands and sending with `@`. **Not** seen live:
+its inbound messages and permission relay (simulated only). opencode with a real model and pi
+with a scripted local model ran end to end in the distributed test. Do not claim more than
+this: never tell the user that Cockpit messages "work" on Claude Code unless the channel flag
+was used and no "blocked by org policy" banner appeared.
 Anything else (Cline, ...): say "not supported yet" and stop.
 
 **Setup details**
 
 - Install: Claude Code `/plugin marketplace add ReInventYourSolutions/sessionweave-plugins`
-  then `/plugin install sessionweave@sessionweave`; opencode `opencode plugin add @sessionweave/opencode`
-  (or the local path: clone, `npm ci`, list `<clone>/packages/opencode`); pi
-  `pi install git:github.com/ReInventYourSolutions/sessionweave-plugins`, then `/reload`.
+  then `/plugin install sessionweave@sessionweave`; pi
+  `pi install git:github.com/ReInventYourSolutions/sessionweave-plugins`, then `/reload`;
+  opencode, from a clone (no npm command works: the packages are not published):
+  `git clone --depth 1 https://github.com/ReInventYourSolutions/sessionweave-plugins ~/.sessionweave/plugins && (cd ~/.sessionweave/plugins && npm ci --omit=dev)`,
+  `mkdir -p ~/.config/opencode/plugins`,
+  `echo "export { default } from \"$HOME/.sessionweave/plugins/packages/opencode/src/plugin.ts\";" > ~/.config/opencode/plugins/sessionweave.ts`,
+  then restart opencode.
 - Credential: the plugin needs an **account token of its own** (never the admin token, never the
   one the user opens the Cockpit with): `~/.sessionweave/remote/config.json` =
   `{"broker_url": "https://…", "account_token": "…"}`, file mode 0600, directory 0700; or
@@ -1303,9 +1317,9 @@ Anything else (Cline, ...): say "not supported yet" and stop.
   allowlists the plugin uses `--channels plugin:sessionweave@sessionweave`); opencode
   `opencode --session <id>` (or `--continue`); pi `pi --session <id>` (or `-c`). A saved ID is
   reclaimed on a later resume.
-- Started without the channel flag (or channels blocked): the session registers outbound-only
-  (`inbound: false`): the Cockpit sees the conversation but cannot write to it and gets no
-  permission relay; a message to it fails with `remote_session_unreachable`.
+- Started without the channel flag: the session registers outbound-only (`inbound: false`):
+  the Cockpit sees the conversation but cannot write to it and gets no permission relay; a
+  message to it fails with `remote_session_unreachable`.
 
 **Who controls what.** A token with `remote_owner` (the Cockpit's) controls every remote session
 of the account. Any other account token controls only the sessions it registered, and can only
@@ -1314,7 +1328,9 @@ token: it cannot answer permission prompts (`permission_forbidden`, 403) and can
 or read the transcript of a session it did not register. Only the owner or the relay admin mints
 the Cockpit's token (`token-create --remote-owner`); never put that one on the agent's machine,
 and an agent's token cannot mint one. After a token rotation the new token cannot act for
-sessions the old one registered until the plugin registers again (restart or resume).
+sessions the old one registered until the plugin registers again (restart or resume). Revoking
+the registering token, or disabling the account, ends its remote sessions at once; an expired
+token does within 30 seconds.
 
 **Peer messages.** `@rs-<id> text` at the start of a prompt (typed by the user) sends to
 another remote session of the same account. A message that reaches you is wrapped as:

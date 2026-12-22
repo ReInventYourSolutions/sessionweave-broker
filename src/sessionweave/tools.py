@@ -163,6 +163,12 @@ class ToolDeps:
         # Remote sessions of runtime plugins (RAM only).
         self.remote_sessions = RemoteSessionManager(
             registry, _emit, remote_session_settings(os.environ), now_ms)
+        async def _token_usable(account_id: str, token_id: str) -> bool:
+            if self.accounts is None:
+                return True
+            return await self.accounts.token_usable(account_id, token_id, now_ms())
+
+        self.remote_sessions.token_check = _token_usable
         self.session_creation: Literal["open", "account"] = "open"
         # Per-account caps (SW_ACCOUNT_MAX_SESSIONS / SW_ACCOUNT_MAX_TOKENS).
         self.account_max_sessions: int = 100
@@ -342,18 +348,6 @@ def _purpose_title(purpose: dict[str, Any] | None) -> str | None:
     return title[:200] if isinstance(title, str) and title else None
 
 
-def _reserve_remote_kind(purpose: dict[str, Any] | None, current: dict[str, Any] | None) -> None:
-    """Purpose kind ``remote`` marks a session backing a remote session (it decides who
-    controls it): only the remote-session registry sets it, and it cannot be changed."""
-    kind = purpose.get("kind") if isinstance(purpose, dict) else None
-    was = current.get("kind") if isinstance(current, dict) else None
-    if (kind == "remote") != (was == "remote"):
-        raise ToolError(
-            ErrorCode.INVALID_REQUEST,
-            'the purpose kind "remote" is reserved for remote sessions and cannot be set '
-            "or removed here")
-
-
 async def session_create(
     deps: ToolDeps,
     payload: dict[str, Any],
@@ -364,7 +358,6 @@ async def session_create(
     origin: Origin | None = None,
 ) -> dict[str, Any]:
     inp = SessionCreateInput.model_validate(payload)
-    _reserve_remote_kind(inp.purpose, None)
     origin = origin or current_origin(source_ip)
     owner = await _creation_owner(deps, inp.owner_account_id, bearer, origin)
     owner_account_id = owner.account_id
@@ -468,7 +461,6 @@ async def session_update_purpose(
     """Replace or clear the purpose. Creator or admin only."""
     inp = SessionUpdatePurposeInput.model_validate(payload)
     sess = await _resolve_manager(deps, inp.session_id, inp.creator_token, source_ip)
-    _reserve_remote_kind(inp.purpose, sess.purpose)
     new_purpose = await sess.update_purpose(None, inp.purpose)
     return SessionUpdatePurposeOutput(purpose=new_purpose).model_dump()
 

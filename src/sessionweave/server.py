@@ -1593,15 +1593,19 @@ def _build_fastmcp(
         """Revoke one of your account's tokens; it stops working at once.
 
     Idempotent: revoking an already revoked token succeeds again. Live
-    firehose streams and launchers opened with it are cut. Returns
+    firehose streams and launchers opened with it are cut, and the remote
+    sessions it registered end. A remote_owner token (the Cockpit's) can be
+    revoked only by the admin or another remote_owner token (permission_forbidden
+    otherwise). Returns
     {"token_id": ..., "revoked": true}. Same as REST DELETE
     /v1/me/tokens/{token_id}. Errors: token_not_found (no such token on
     this account), plus those of account_me.
     """
-        store, account = await _self(account_token, ctx)
+        store, auth = await _self_auth(account_token, ctx)
         await accounts_api.revoke_token(
-            deps, store, firehose, account.account_id, token_id,
+            deps, store, firehose, auth.account.account_id, token_id,
             by="self", origin=current_origin(_client_ip(ctx)),
+            caller_remote_owner=auth.remote_owner,
         )
         return {"token_id": token_id, "revoked": True}
 
@@ -1633,12 +1637,13 @@ def _build_fastmcp(
     GET/PUT /v1/me/tokens/{token_id}/networks. Errors: token_not_found,
     invalid_request (bad policy or network), plus those of account_me.
     """
-        store, account = await _self(account_token, ctx)
+        store, auth = await _self_auth(account_token, ctx)
         body = _networks_changes(network_policy, approved_networks)
         if body is None:
-            return await accounts_api.token_networks(store, account.account_id, token_id)
+            return await accounts_api.token_networks(store, auth.account.account_id, token_id)
         return await accounts_api.set_token_networks(
-            deps, store, firehose, account.account_id, token_id, body
+            deps, store, firehose, auth.account.account_id, token_id, body,
+            by="self", caller_remote_owner=auth.remote_owner,
         )
 
     @_tool("account_approvals")
@@ -1674,10 +1679,11 @@ def _build_fastmcp(
     Errors: approval_not_found, invalid_request (bad scope), plus those of
     account_me.
     """
-        store, account = await _self(account_token, ctx)
+        store, auth = await _self_auth(account_token, ctx)
         return await accounts_api.approve(
-            store, account.account_id, approval_id, {"scope": scope},
+            store, auth.account.account_id, approval_id, {"scope": scope},
             by="self", origin=current_origin(_client_ip(ctx)),
+            caller_remote_owner=auth.remote_owner,
         )
 
     @_tool("account_deny")

@@ -589,6 +589,8 @@ def test_redact_keeps_mcp_tool_identifiers(name: str) -> None:
     "mcp__srv__" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6",       # random tail
     "mcp__" + "Zq8x" * 12 + "__tool",                         # random server part
     "mcp__srv__x" + "Qw3rT7yU1iO5pA9s" + "D2fG6hJ0kL4zX8cV",
+    "mcp__srv__3f9a1c2e-7b4d-4e8a-9c1f-5d2b8a6e4f10",           # uuid tail
+    "mcp__srv__abc_x7Kd92Lq3Zp_def_ghijkl",                      # short random word
     "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6q7",                     # plain secret
     "mcp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6",               # single underscore
 ])
