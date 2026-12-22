@@ -1134,7 +1134,7 @@ components:
       type: object
       properties:
         remote_session_id: { type: string, pattern: "^rs-[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" }
-        session_id: { type: string, description: "The broker session whose only participant is the plugin" }
+        session_id: { type: string, description: "The broker session whose only participant is the plugin; present only for a token that controls the session (remote_owner, or the registering token)" }
         runtime: { type: string, enum: [claude, opencode, pi] }
         agent_label: { type: string }
         machine: { type: string }
@@ -4328,7 +4328,7 @@ paths:
         `permission_forbidden`. A plugin's participant token sends as a peer too (`from` must be its own current ID). A peer
         message is never the owner and creates no `remote.sent`. Fails closed: unknown, foreign and ended
         targets all give the same 404; an offline target or one registered `inbound: false` gives 409
-        `remote_session_unreachable`. Text is at most 16 KiB; 30 messages a minute per sender.
+        `remote_session_unreachable`. A sender (`from`, or the plugin itself) equal to the target is 400 `invalid_request`. Text is at most 16 KiB; 30 messages a minute per sender.
       security: [{ accountAuth: [] }, { bearerAuth: [] }]
       parameters:
         - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }

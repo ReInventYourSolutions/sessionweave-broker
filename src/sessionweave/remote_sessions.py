@@ -401,8 +401,26 @@ class RemoteSessionManager:
         raise ToolError(ErrorCode.REMOTE_SESSION_LIMIT,  # pragma: no cover - 65k IDs
                         "could not find a free remote session ID")
 
-    def list_for(self, account_id: str) -> list[dict[str, Any]]:
-        out = [self._entry(r) for r in self._by_id.values()
+    def registrant_of(self, session_id: str) -> str | None:
+        """The account token that registered the remote session backed by the
+        broker session ``session_id`` (None: unknown, ended, or lost in a restart)."""
+        for rec in self._by_id.values():
+            if rec.session_id == session_id:
+                return rec.registered_by
+        return None
+
+    def controls_session(
+        self, session_id: str, *, token_id: str | None, remote_owner: bool
+    ) -> bool:
+        return remote_owner or (
+            token_id is not None and self.registrant_of(session_id) == token_id)
+
+    def list_for(
+        self, account_id: str, principal: RemotePrincipal | None = None
+    ) -> list[dict[str, Any]]:
+        """The account's remote sessions. With ``principal`` (an account token), the
+        internal ``session_id`` is left out of the entries it does not control."""
+        out = [self._entry(r, principal) for r in self._by_id.values()
                if r.account_id == account_id and r.session_id]
         out.sort(key=lambda e: (e["created_at_ms"], e["remote_session_id"]))
         return out
@@ -601,6 +619,10 @@ class RemoteSessionManager:
                     "token can only message them as a peer. Pass `from` naming an active "
                     "remote session that this token registered itself (after a token "
                     "rotation, restart or resume the agent so it registers again)")
+        if sender is not None and sender.rsid == rsid:
+            raise _invalid(
+                f"{rsid} is this session's own ID: a remote session cannot message itself; "
+                "use the ID of another remote session")
         if not isinstance(text, str) or not text.strip():
             raise _invalid("text must be non-empty text")
         if len(text.encode("utf-8")) > MESSAGE_MAX_BYTES:
@@ -844,18 +866,28 @@ class RemoteSessionManager:
             for h in [h for h, e in self._reclaim.items() if e.expires_ms is not None]:
                 del self._reclaim[h]
 
-    def _entry(self, rec: _Remote) -> dict[str, Any]:
-        return {
-            "remote_session_id": rec.rsid, "session_id": rec.session_id,
+    def _entry(self, rec: _Remote, principal: RemotePrincipal | None = None) -> dict[str, Any]:
+        sid: str | None = rec.session_id
+        if principal is not None and principal.role == "account" \
+                and not self.controls_session(
+                    rec.session_id, token_id=principal.token_id,
+                    remote_owner=principal.remote_owner):
+            sid = None
+        entry = {
+            "remote_session_id": rec.rsid, "session_id": sid,
             "runtime": rec.runtime, "agent_label": rec.agent_label,
             "machine": rec.machine, "inbound": rec.inbound,
             "permissions": rec.permissions, "online": self.online(rec),
             "created_at_ms": rec.created_at_ms, "last_seen_ms": rec.last_seen_ms,
         }
+        if sid is None:
+            del entry["session_id"]
+        return entry
 
     @staticmethod
     def _event_data(rec: _Remote) -> dict[str, Any]:
-        return {"remote_session_id": rec.rsid, "session_id": rec.session_id,
+        # No internal session_id: account events reach every token of the account.
+        return {"remote_session_id": rec.rsid,
                 "runtime": rec.runtime, "machine": rec.machine}
 
     async def _emit(self, account_id: str, kind: str, data: dict[str, Any]) -> None:

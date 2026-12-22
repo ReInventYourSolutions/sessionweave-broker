@@ -850,3 +850,19 @@ async def test_control_matrix_owner_registrar_sibling_child_none(w: _World) -> N
     assert (await w.mgr.rename(owner, "rs-b", "c"))["remote_session_id"] == "rs-c"
     await w.mgr.end(agent, "rs-c", reason="ended_by_agent")
     assert w.mgr.list_for(A) == []
+
+
+async def test_a_session_cannot_message_itself(w: _World) -> None:
+    mine = await w.reg(name="me", token_id="tok_agent")
+    await w.online(mine)
+    plugin = w.plugin(mine)
+    agent = RemotePrincipal("account", A, token_id="tok_agent")
+    for who, origin in ((plugin, "peer"), (agent, "cockpit"), (ACC_A, "cockpit")):
+        with pytest.raises(ToolError) as exc:
+            await w.mgr.send("rs-me", principal=who, origin=origin, from_rsid="rs-me",
+                             text="hi")
+        assert _code(exc) is ErrorCode.INVALID_REQUEST
+        assert "own ID" in exc.value.message
+    assert not [n for n, _ in w.got.get(mine["session_id"], []) if n == "remote.message"]
+    # an owner send without from is unaffected
+    await w.mgr.send("rs-me", principal=ACC_A, origin="cockpit", from_rsid=None, text="ok")

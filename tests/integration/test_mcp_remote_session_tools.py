@@ -165,3 +165,35 @@ async def test_control_rule_over_mcp(tmp_path: Path) -> None:
         code, ren = await mcp_outcome(owner, "remote_session_rename", {
             "remote_session_id": "rs-agent", "new_id": "owner"})
         assert code is None and ren["remote_session_id"] == "rs-owner"
+
+
+async def test_self_send_is_refused_over_mcp(tmp_path: Path) -> None:
+    async with seeded_relay(tmp_path, mode="account", owner=True) as s, \
+            httpx.AsyncClient(base_url=s.base) as c, \
+            sw_client(s.base, headers=bearer(s.token)) as agent:
+        await _register(c, s.token, name="me")
+        code, _ = await mcp_outcome(agent, "remote_session_send", {
+            "to": "@rs-me", "text": "x", "from_rsid": "rs-me"})
+        assert code == "invalid_request"
+
+
+async def test_session_tools_cannot_bypass_the_control_rule(tmp_path: Path) -> None:
+    async with seeded_relay(tmp_path, mode="account", owner=True) as s, \
+            httpx.AsyncClient(base_url=s.base) as c, \
+            sw_client(s.base, headers=bearer(s.token)) as agent, \
+            sw_client(s.base, headers=bearer(s.owner_token)) as owner:
+        reg = await _register(c, s.token, name="mine")
+        sid = reg["session_id"]
+        code, made = await mcp_outcome(agent, "account_token_create", {"label": "child"})
+        assert code is None, made
+        async with sw_client(s.base, headers=bearer(made["token"])) as child:
+            code, listed = await mcp_outcome(child, "remote_session_list", {})
+            assert code is None and "session_id" not in listed["remote_sessions"][0]
+            for tool in ("session_delete", "session_mint_join_token",
+                         "session_mint_supervisor_token", "session_list_supervisor_tokens"):
+                code, _ = await mcp_outcome(child, tool, {"session_id": sid})
+                assert code == "permission_forbidden", tool
+        code, listed = await mcp_outcome(agent, "remote_session_list", {})
+        assert code is None and listed["remote_sessions"][0]["session_id"] == sid
+        code, _ = await mcp_outcome(owner, "session_list_supervisor_tokens", {"session_id": sid})
+        assert code is None

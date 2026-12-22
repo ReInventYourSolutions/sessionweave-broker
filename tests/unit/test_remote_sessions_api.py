@@ -568,3 +568,147 @@ def test_a_rotated_token_cannot_act_until_the_plugin_registers_again(
         "reclaim_token": reg["reclaim_token"]})
     assert again.status_code == 201, again.text
     assert app.get(f"{BASE}/rs-mine/transcript", headers=_h(new_tok)).status_code == 200
+
+
+def test_self_send_is_refused_over_rest(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    owner = _owner_token(app, aid)
+    me = _reg(app, agent_tok, name="me")
+    with _ws(app, me):
+        for tok, body in ((agent_tok, {"text": "x", "from": "rs-me"}),
+                          (owner, {"text": "x", "from": "rs-me"}),
+                          (me["participant_token"], {"text": "x", "from": "rs-me"})):
+            r = app.post(f"{BASE}/rs-me/messages", headers=_h(tok), json=body)
+            assert r.status_code == 400, r.text
+            assert r.json()["error"]["code"] == "invalid_request"
+            assert "own ID" in r.json()["error"]["message"]
+        assert app.post(f"{BASE}/rs-me/messages", headers=_h(owner),
+                        json={"text": "ok"}).status_code == 202
+
+
+def _generic_calls(app: TestClient, sid: str) -> dict[str, Any]:
+    base = f"/v1/sessions/{sid}"
+    return {
+        "delete": lambda t: app.delete(base, headers=_h(t)),
+        "events": lambda t: app.get(f"{base}/events", headers=_h(t)),
+        "join-token": lambda t: app.post(f"{base}/join-tokens", headers=_h(t), json={}),
+        "supervisor-token": lambda t: app.post(
+            f"{base}/supervisor-tokens", headers=_h(t), json={"label": "x"}),
+        "purpose": lambda t: app.patch(
+            f"{base}/purpose", headers=_h(t), json={"purpose": {"title": "x"}}),
+        "access": lambda t: app.get(f"{base}/access", headers=_h(t)),
+        "order": lambda t: app.post(
+            f"{base}/supervisor/notes", headers=_h(t),
+            json={"kind": "note", "target": "all", "message": "hi"}),
+    }
+
+
+def test_generic_session_api_cannot_bypass_the_control_rule(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    owner = _owner_token(app, aid)
+    sibling = _mint(app, aid, "sibling")
+    child = _mint(app, aid, "child", by=agent_tok)
+    reg = _reg(app, agent_tok, name="mine")
+    sid = reg["session_id"]
+    # the internal session id is shown only to tokens that control the session
+    mine = app.get("/v1/me/remote-sessions", headers=_h(agent_tok)).json()["remote_sessions"]
+    assert mine[0]["session_id"] == sid
+    for who in (sibling, child):
+        entry = app.get("/v1/me/remote-sessions", headers=_h(who)).json()["remote_sessions"][0]
+        assert "session_id" not in entry
+        assert sid not in app.get("/v1/me/sessions", headers=_h(who)).text
+        assert sid not in str(app.get("/v1/me/remote-sessions", headers=_h(who)).json())
+    assert sid in app.get("/v1/me/sessions", headers=_h(agent_tok)).text
+    assert sid in app.get("/v1/me/sessions", headers=_h(owner)).text
+    # even with the id in hand, a sibling or child token gets nothing
+    for who in (sibling, child):
+        for name, call in _generic_calls(app, sid).items():
+            r = call(who)
+            assert r.status_code == 403, (name, r.status_code, r.text)
+            if name != "order":  # supervisor-only route: refused for any account token
+                assert "remote_owner" in r.text, (name, r.text)
+        with pytest.raises(Exception):  # noqa: B017 - a refused WebSocket
+            with app.websocket_connect(f"/v1/sessions/{sid}/firehose?token={who}"):
+                pass
+    # the registering token and the owner token are allowed
+    for who in (agent_tok, owner):
+        assert _generic_calls(app, sid)["events"](who).status_code != 403
+        assert _generic_calls(app, sid)["access"](who).status_code == 200
+    assert _generic_calls(app, sid)["delete"](owner).status_code in (200, 204)
+
+
+def test_ordinary_sessions_of_the_account_are_unchanged(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    sibling = _mint(app, aid, "sibling")
+    r = app.post("/v1/sessions", headers=_h(agent_tok), json={"purpose": {"title": "plain"}})
+    assert r.status_code in (200, 201), r.text
+    sid = r.json()["session_id"]
+    assert sid in app.get("/v1/me/sessions", headers=_h(sibling)).text
+    assert app.get(f"/v1/sessions/{sid}/access", headers=_h(sibling)).status_code == 200
+    # "remote" is a reserved purpose kind
+    bad = app.post("/v1/sessions", headers=_h(agent_tok), json={"purpose": {"kind": "remote"}})
+    assert bad.status_code == 400
+    bad = app.patch(f"/v1/sessions/{sid}/purpose", headers=_h(agent_tok),
+                    json={"purpose": {"kind": "remote"}})
+    assert bad.status_code == 400
+
+
+def test_remote_events_do_not_carry_the_internal_session_id(app: TestClient) -> None:
+    _aid, agent_tok, _ = _account(app)
+    _reg(app, agent_tok, name="mine")
+    r = app.get("/v1/me/events", headers=_h(agent_tok), params={"limit": 50})
+    assert r.status_code == 200
+    started = [e for e in r.json().get("events", []) if e.get("kind") == "remote_session.started"]
+    assert started and all("session_id" not in (e.get("data") or {}) for e in started)
+
+
+def test_after_a_restart_only_remote_owner_controls_the_old_session(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The remote registry is RAM: after a restart nobody is "the registrant" any
+    more, so a sibling or the old agent token never owns the stored session; a
+    remote_owner token still does."""
+    monkeypatch.setenv("SW_ADMIN_TOKEN", ADMIN)
+    monkeypatch.setenv("SW_SESSION_CREATION", "account")
+    monkeypatch.setenv("SW_PERSISTENCE_DB_PATH", str(tmp_path / "restart.db"))
+    with TestClient(build_app()) as first:
+        aid, agent_tok, _ = _account(first)
+        owner = _owner_token(first, aid)
+        sibling = _mint(first, aid, "sibling")
+        sid = _reg(first, agent_tok, name="mine")["session_id"]
+        assert first.get(f"/v1/sessions/{sid}/access", headers=_h(agent_tok)).status_code == 200
+    with TestClient(build_app()) as second:
+        r = second.get(f"/v1/sessions/{sid}/access", headers=_h(sibling))
+        # remote sessions are not persisted: the session is simply gone (never open)
+        assert r.status_code == 404, r.text
+        assert second.get(f"/v1/sessions/{sid}/access", headers=_h(owner)).status_code == 404
+        assert sid not in second.get("/v1/me/sessions", headers=_h(sibling)).text
+
+
+async def test_gate_denies_cold_and_unknown_registrant_sessions() -> None:
+    """Defence in depth: a stored (cold or ended) session marked remote is open only
+    to remote_owner, or to the registrant while the broker still knows it."""
+    import json
+    from types import SimpleNamespace
+
+    from sessionweave.access import remote_session_gate
+    from sessionweave.errors import ErrorCode, ToolError
+
+    class _Store:
+        async def load_purpose_json(self, sid: str) -> str | None:
+            return json.dumps({"kind": "remote"}) if sid == "s_remote" else \
+                json.dumps({"title": "plain"})
+
+    known = {"s_remote": "tok_agent"}
+    deps = SimpleNamespace(
+        registry=SimpleNamespace(_store=_Store()),
+        remote_sessions=SimpleNamespace(registrant_of=lambda sid: known.get(sid)))
+    await remote_session_gate(deps, "s_plain", "tok_sibling", False)  # type: ignore[arg-type]
+    await remote_session_gate(deps, "s_remote", "tok_owner", True)  # type: ignore[arg-type]
+    await remote_session_gate(deps, "s_remote", "tok_agent", False)  # type: ignore[arg-type]
+    for tid in ("tok_sibling", None):
+        with pytest.raises(ToolError) as exc:
+            await remote_session_gate(deps, "s_remote", tid, False)  # type: ignore[arg-type]
+        assert exc.value.code is ErrorCode.PERMISSION_FORBIDDEN
+    known.clear()  # after a restart or an end nobody is the registrant
+    with pytest.raises(ToolError):
+        await remote_session_gate(deps, "s_remote", "tok_agent", False)  # type: ignore[arg-type]

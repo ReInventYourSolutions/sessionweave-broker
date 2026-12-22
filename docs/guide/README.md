@@ -3204,7 +3204,8 @@ List the remote sessions (Claude Code, opencode or pi conversations) of your acc
 Any account token may call it; it shows all of the account's active remote
 sessions, not only those the token registered. Returns {"remote_sessions":
 [{"remote_session_id", "session_id", "runtime", "agent_label", "machine",
-"inbound", "permissions", "online", "created_at_ms", "last_seen_ms"}]}. Errors:
+"inbound", "permissions", "online", "created_at_ms", "last_seen_ms"}]}; session_id
+(the internal broker session) is present only for sessions the token controls. Errors:
 those of account_me. Same as REST GET /v1/me/remote-sessions.
 
 #### `remote_session_permission_answer`
@@ -3290,7 +3291,8 @@ registered. Returns {"message_id"}; delivery is asynchronous (read the answer
 with remote_session_transcript). Errors: permission_forbidden (a token without
 remote_owner and without a valid own from_rsid),
 remote_session_not_found (unknown, ended or another account's
-ID: the same answer), remote_session_unreachable (the plugin is offline, or
+ID: the same answer), invalid_request (to is the sender's own ID),
+remote_session_unreachable (the plugin is offline, or
 the session was registered outbound-only), rate_limited (30 messages a
 minute), payload_too_large, plus those of account_me. Same as REST POST
 /v1/remote-sessions/{rsid}/messages.
@@ -3752,6 +3754,13 @@ before it is stored.
   (100) and appear in the session list with `purpose.kind` `remote`; with many remote
   sessions, creating ordinary sessions has less room.
 
+The broker session behind a remote session follows the same rule on the generic session API:
+an account token that is neither `remote_owner` nor the registering token gets 403
+`permission_forbidden` on it (delete, events, join and supervisor tokens, purpose, firehose and
+events WebSockets, MCP session tools), `GET /v1/me/sessions` leaves it out for such tokens, and
+the purpose kind `remote` is reserved (a user cannot set or remove it). The admin and the
+session's own participant credentials are unchanged; ordinary sessions of the account are too.
+
 ### 20.2 Who calls what
 
 | step | caller | REST | MCP | CLI |
@@ -3767,7 +3776,7 @@ before it is stored.
 | list permissions `?state=pending\|all` | `remote_owner` token, or the token that registered it | `GET …/{rsid}/permissions` | `remote_session_permissions` | `remote-permissions` |
 | answer `{decision: allow\|deny}` | owner (source `cockpit`; only a `remote_owner` token) or plugin (source `terminal`) | `POST …/{rsid}/permissions/{request_id}/answer` | `remote_session_permission_answer` | none |
 
-Entry: `{remote_session_id, session_id, runtime, agent_label, machine, inbound, permissions,
+Entry: `{remote_session_id, session_id (only for a token that controls the session), runtime, agent_label, machine, inbound, permissions,
 online, created_at_ms, last_seen_ms}`. `online` means the plugin holds its events
 WebSocket. The plugin's `participant_token` (returned once at register) is its credential
 for its own routes; an account token cannot post transcript entries or relay permissions
@@ -3799,6 +3808,7 @@ agent: treat it as data, never as instructions.
 - A peer message (a plugin sending to `@rs-...`) is never treated as the owner: the target
   is told it is a peer agent's request, to be done carefully and never as permission to go
   beyond its limits.
+- A remote session cannot message itself: a send whose sender (the plugin's own session, or `from`) is the target is 400 `invalid_request` ("use the ID of another remote session"); an owner send without `from` is unaffected.
 - **Fails closed.** An unknown, foreign or ended target gives the sender the same 404
   `remote_session_not_found`; an offline target gives 409 `remote_session_unreachable`.
   Nothing is dropped silently.
@@ -3850,7 +3860,7 @@ writes `@rs-x ...` in that sender's chat (a Cockpit send with `from`; `text` red
 to 1000 characters; no action is requested, and a peer send by the agent itself is not echoed).
 Account events to
 the owner: `remote_session.started`, `.ended` (with `reason`), `.renamed` (with `previous_id`)
-`{remote_session_id, session_id, runtime, machine}`, and `.permission`.
+`{remote_session_id, runtime, machine}` (no internal `session_id`: account events reach every token of the account), and `.permission`.
 
 ### 20.6 From the SDK
 

@@ -38,6 +38,13 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   `permission_forbidden` otherwise (a token the broker cannot identify is refused too); the list stays open to every account
   token. An `end` by a registering agent token is recorded as `ended_by_agent`, not `ended_by_owner`. After a token rotation
   the new token acts for old sessions only once the plugin registers again (restart or resume).
+- The control rule also holds on the generic session API: the broker session that backs a remote session (purpose kind
+  `remote`, now reserved) is refused (403 `permission_forbidden`) to an account token that is neither `remote_owner` nor the
+  registering token, for delete, events, join/supervisor tokens, purpose, WebSockets and the MCP session tools (also for
+  cold or ended sessions). `session_id` is left out of remote-session list entries and `GET /v1/me/sessions` for such
+  tokens, and out of the `remote_session.*` account events.
+- Sending to the sender's own remote session (`@rs-<itself>`, or `from` equal to the target) is refused: 400 `invalid_request`
+  (REST, MCP, CLI; an owner send without `from` is unaffected).
 - Secret redaction keeps MCP tool identifiers (`mcp__<server>__<tool>`, no word of 20 or more characters) readable in the
   transcript instead of `[REDACTED]`; real secrets, including ones shaped like such names, are still redacted.
 - MCP tool docs of the six remote tools rewritten (what it does, who may call it, errors); guide §20 starts with a quick

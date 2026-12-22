@@ -96,7 +96,8 @@ async def _register(request: Request, deps: ToolDeps) -> Response:
 
 async def _list(request: Request, deps: ToolDeps) -> Response:
     principal = await _account(request, deps)
-    return JSONResponse({"remote_sessions": deps.remote_sessions.list_for(principal.account_id)})
+    return JSONResponse({"remote_sessions": deps.remote_sessions.list_for(
+        principal.account_id, principal)})
 
 
 async def _rename(request: Request, deps: ToolDeps) -> Response:

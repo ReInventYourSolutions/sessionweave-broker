@@ -2482,11 +2482,13 @@ def _build_fastmcp(
     Any account token may call it; it shows all of the account's active remote
     sessions, not only those the token registered. Returns {"remote_sessions":
     [{"remote_session_id", "session_id", "runtime", "agent_label", "machine",
-    "inbound", "permissions", "online", "created_at_ms", "last_seen_ms"}]}. Errors:
+    "inbound", "permissions", "online", "created_at_ms", "last_seen_ms"}]}; session_id
+    (the internal broker session) is present only for sessions the token controls. Errors:
     those of account_me. Same as REST GET /v1/me/remote-sessions.
     """
-        _store, account = await _self(account_token, ctx)
-        return {"remote_sessions": deps.remote_sessions.list_for(account.account_id)}
+        _store, auth = await _self_auth(account_token, ctx)
+        return {"remote_sessions": deps.remote_sessions.list_for(
+            auth.account.account_id, _remote_principal(auth))}
 
     @_tool("remote_session_send")
     async def remote_session_send_tool(
@@ -2513,7 +2515,8 @@ def _build_fastmcp(
     with remote_session_transcript). Errors: permission_forbidden (a token without
     remote_owner and without a valid own from_rsid),
     remote_session_not_found (unknown, ended or another account's
-    ID: the same answer), remote_session_unreachable (the plugin is offline, or
+    ID: the same answer), invalid_request (to is the sender's own ID),
+    remote_session_unreachable (the plugin is offline, or
     the session was registered outbound-only), rate_limited (30 messages a
     minute), payload_too_large, plus those of account_me. Same as REST POST
     /v1/remote-sessions/{rsid}/messages.

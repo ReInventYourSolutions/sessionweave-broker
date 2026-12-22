@@ -631,6 +631,16 @@ class PersistenceStore:
                 ))
         return tokens
 
+    async def load_purpose_json(self, sid: str) -> str | None:
+        """The stored purpose JSON of a session (None: none, or no such session)."""
+        if not self._read_pool:
+            return None
+        async with self._read_pool[0].execute(
+            "SELECT purpose_json FROM sessions WHERE session_id = ?", (sid,)
+        ) as cur:
+            row = await cur.fetchone()
+        return None if row is None else row[0]
+
     async def load_auth(self, sid: str) -> SessionAuth | None:
         """Rebuild a session's credential registry from disk (cold/ended sessions)."""
         import json as _json

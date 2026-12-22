@@ -687,10 +687,18 @@ async def list_my_sessions(request: Request) -> Response:
     deps = _deps(request)
     try:
         _store(deps)
-        account = await _require_self(request, deps)
-        return JSONResponse(
-            {"sessions": await deps.registry.owned_session_summaries(account.account_id)}
-        )
+        auth = await self_auth(deps, _bearer(request), origin_from_request(request))
+        assert auth.account is not None
+        rows = await deps.registry.owned_session_summaries(auth.account.account_id)
+        # A broker session that backs a remote session is listed only for the
+        # tokens that control it (remote_owner, or the registering token).
+        rows = [
+            r for r in rows
+            if not (isinstance(r.get("purpose"), dict) and r["purpose"].get("kind") == "remote")
+            or deps.remote_sessions.controls_session(
+                r["session_id"], token_id=auth.token_id, remote_owner=auth.remote_owner)
+        ]
+        return JSONResponse({"sessions": rows})
     except ToolError as exc:
         return _error_response(exc)
 
