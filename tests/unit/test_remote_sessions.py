@@ -909,14 +909,17 @@ async def test_ending_expires_pending_permissions_and_reasons(w: _World) -> None
     assert reasons == ["token_revoked", "account_disabled"]
 
 
-async def test_revoke_during_a_first_registration_leaves_nothing_behind(w: _World) -> None:
-    async def revoke_now() -> None:
-        await w.mgr.end_for_token(A, "tok_agent", "token_revoked")
+async def test_ended_during_a_first_registration_is_not_a_token_error(w: _World) -> None:
+    """The owner ends it (or anything else removes it) while it registers: the plugin is
+    told so, not that its token was revoked."""
+    async def end_now() -> None:
+        await w.mgr.end_for_token(A, "tok_agent", "ended_by_owner")
 
-    _slow_registry(w, revoke_now)
+    _slow_registry(w, end_now)
     with pytest.raises(ToolError) as exc:
         await w.reg(name="mine", token_id="tok_agent")
-    assert _code(exc) is ErrorCode.INVALID_ACCOUNT_TOKEN
+    assert _code(exc) is ErrorCode.REMOTE_SESSION_NOT_FOUND
+    assert "ended" in exc.value.message
     assert not w.mgr._by_id and not w.mgr._by_token
     assert w.mgr.list_for(A) == []
     assert not [1 for _a, k, _d in w.account_events if k == "remote_session.started"]
@@ -979,7 +982,11 @@ async def test_revoke_during_a_first_registration_returns_no_credential(
     await _revoke_at(w, where, "tok_agent")
     with pytest.raises(ToolError) as exc:
         await w.reg(name="mine", token_id="tok_agent")
-    assert _code(exc) is ErrorCode.INVALID_ACCOUNT_TOKEN
+    if where == "check":  # the stale check said yes; the record was ended meanwhile
+        assert _code(exc) in (ErrorCode.INVALID_ACCOUNT_TOKEN,
+                              ErrorCode.REMOTE_SESSION_NOT_FOUND)
+    else:
+        assert _code(exc) is ErrorCode.INVALID_ACCOUNT_TOKEN
     assert not w.mgr._by_id and not w.mgr._by_token
     assert w.mgr.list_for(A) == []
     assert not w.registry._sessions
@@ -996,5 +1003,33 @@ async def test_revoke_during_a_resume_returns_no_credential(
         await w.reg(name="mine", token_id=new_token, reclaim_token=first["reclaim_token"])
     assert not w.mgr._by_token or all(
         r.registered_by != new_token for r in w.mgr._by_token.values())
-    assert w.mgr.plugin_principal(first["participant_token"]) is None
+    # a revoked request seen before the swap leaves the old, healthy session alone
+    old_alive = w.mgr.plugin_principal(first["participant_token"]) is not None
+    assert old_alive == (who == "other" and where == "open")
     assert [r for r in w.mgr._by_id.values() if r.registered_by == new_token] == []
+
+
+async def test_a_failed_first_registration_never_removes_another_tokens_session(
+        w: _World) -> None:
+    """Token A's placeholder is removed (revoked), B takes the ID, A's session then fails
+    to open: B's live session must stay in the registry."""
+    real = w.mgr._registry
+    calls = {"n": 0}
+
+    class Failing:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        async def create(self, *a: Any, **k: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] > 1:  # B's own registration, nested: really create
+                return await real.create(*a, **k)
+            await w.mgr.end_for_token(A, "tok_a", "token_revoked")  # A's placeholder goes
+            await w.reg(name="mine", token_id="tok_b")  # B takes the same ID
+            raise RuntimeError("could not open")
+
+    w.mgr._registry = Failing()  # type: ignore[assignment]
+    with pytest.raises(RuntimeError):
+        await w.reg(name="mine", token_id="tok_a")
+    w.mgr._registry = real
+    assert [r.registered_by for r in w.mgr._by_id.values()] == ["tok_b"]

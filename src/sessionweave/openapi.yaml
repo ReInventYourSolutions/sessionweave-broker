@@ -3739,7 +3739,7 @@ paths:
           description: invalid_account_token
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403':
-          description: network_not_approved (an account token used here is not approved for the caller network), or permission_forbidden (remote_owner asked for by a token that lacks it)
+          description: network_not_approved (an account token used here is not approved for the caller network), or permission_forbidden (remote_owner asked for, or a remote_owner token replaced with revoke_token_id, by a token that lacks the capability)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
           description: token_not_found (revoke_token_id is not a token of this account; nothing minted)
@@ -3805,7 +3805,7 @@ paths:
           description: invalid_account_token
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403':
-          description: network_not_approved (an account token used here is not approved for the caller network), or permission_forbidden (revoking a remote_owner token without being the admin or a remote_owner token)
+          description: network_not_approved (an account token used here is not approved for the caller network)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '429':
           description: rate_limited (too many failed attempts from this source IP)
@@ -3903,7 +3903,7 @@ paths:
     put:
       tags: [accounts]
       summary: Change a token's network policy and/or approved networks
-      description: Narrowing the policy or removing a network closes firehose streams opened with the token from addresses that are no longer allowed. Changing the networks of a `remote_owner` token needs the admin or another `remote_owner` token (403 `permission_forbidden`).
+      description: Narrowing the policy or removing a network closes firehose streams opened with the token from addresses that are no longer allowed.
       security: [{ adminAuth: [] }]
       requestBody:
         required: true
@@ -3967,7 +3967,7 @@ paths:
     post:
       tags: [accounts]
       summary: Approve a pending network approval
-      description: Adds the IP or its network to the token's approved networks and returns the token's networks. Another account's approval is 404. Approving a network for a `remote_owner` token needs the admin or another `remote_owner` token (403 `permission_forbidden`).
+      description: Adds the IP or its network to the token's approved networks and returns the token's networks. Another account's approval is 404.
       security: [{ adminAuth: [] }]
       requestBody:
         required: true
@@ -4040,7 +4040,7 @@ paths:
           description: invalid_account_token
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403':
-          description: network_not_approved (this account token is not approved for the caller network), or permission_forbidden (the token is a remote_owner token and the caller is neither the admin nor a remote_owner token)
+          description: network_not_approved (this account token is not approved for the caller network)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
           description: token_not_found
@@ -4054,7 +4054,7 @@ paths:
     put:
       tags: [me]
       summary: Change a token's network policy and/or approved networks
-      description: Narrowing the policy or removing a network closes firehose streams opened with the token from addresses that are no longer allowed.
+      description: Narrowing the policy or removing a network closes firehose streams opened with the token from addresses that are no longer allowed. Changing the networks of a `remote_owner` token needs the admin or another `remote_owner` token (403 `permission_forbidden`).
       security: [{ accountAuth: [] }]
       requestBody:
         required: true
@@ -4115,7 +4115,7 @@ paths:
     post:
       tags: [me]
       summary: Approve a pending network approval
-      description: Adds the IP or its network to the token's approved networks and returns the token's networks. Another account's approval is 404.
+      description: Adds the IP or its network to the token's approved networks and returns the token's networks. Another account's approval is 404. Approving a network for a `remote_owner` token needs the admin or another `remote_owner` token (403 `permission_forbidden`).
       security: [{ accountAuth: [] }]
       requestBody:
         required: true

@@ -77,8 +77,15 @@ def _not_found(what: str = "remote session") -> ToolError:
 
 
 def _revoked_during_registration() -> ToolError:
-    return ToolError(ErrorCode.INVALID_ACCOUNT_TOKEN,
-                     "the account token was revoked or expired during registration")
+    return ToolError(
+        ErrorCode.INVALID_ACCOUNT_TOKEN,
+        "the account token is no longer valid (revoked, expired or its account was "
+        "disabled) since this registration started")
+
+
+def _ended_during_registration() -> ToolError:
+    return ToolError(ErrorCode.REMOTE_SESSION_NOT_FOUND,
+                     "this remote session was ended while it was registering")
 
 
 def _invalid(message: str) -> ToolError:
@@ -351,14 +358,19 @@ class RemoteSessionManager:
             sid, participant_id, token = await self._open_session(
                 account_id, rsid, runtime, label)
         except BaseException:
-            self._by_id.pop((account_id, rsid), None)
+            if self._by_id.get((account_id, rsid)) is placeholder:  # not another's
+                del self._by_id[(account_id, rsid)]
             raise
-        # A revoke (or disable) may have landed while the session was being opened:
-        # then the placeholder is gone. No await from this check to the inserts.
-        if self._by_id.get((account_id, rsid)) is not placeholder:
+        # The session may have been ended (owner, revoke, disable) while it opened.
+        # The await is before the check; no await from the check to the inserts.
+        usable = await self._usable(account_id, token_id)
+        if self._by_id.get((account_id, rsid)) is not placeholder or not usable:
             with contextlib.suppress(Exception):
                 await self._registry.end_session(sid, "remote_session_register_failed")
-            raise _revoked_during_registration()
+            if self._by_id.get((account_id, rsid)) is placeholder:
+                del self._by_id[(account_id, rsid)]
+            raise _revoked_during_registration() if not usable \
+                else _ended_during_registration()
         placeholder.session_id = sid
         placeholder.participant_id = participant_id
         placeholder.token_hash = hash_token(token)
@@ -378,11 +390,12 @@ class RemoteSessionManager:
         before this sees it; one after is matched by ``end_for_token`` (the record now
         carries the token). Nothing is returned to a revoked token."""
         usable = await self._usable(rec.account_id, token_id)
-        if not usable or self._by_id.get((rec.account_id, rec.rsid)) is not rec \
-                or rec.session_id != sid:
+        gone = self._by_id.get((rec.account_id, rec.rsid)) is not rec or rec.session_id != sid
+        if not usable or gone:
             if rec.session_id == sid:
-                await self._end(rec, "token_revoked")
-            raise _revoked_during_registration()
+                await self._end(rec, "token_revoked" if not usable else "ended_by_owner")
+            raise _revoked_during_registration() if not usable \
+                else _ended_during_registration()
 
     async def _rebind(
         self, rec: _Remote, runtime: str, label: str, machine: str, inbound: bool,
@@ -398,7 +411,13 @@ class RemoteSessionManager:
         old_data = self._event_data(rec)
         sid, participant_id, token = await self._open_session(
             rec.account_id, rec.rsid, runtime, label)
-        # No await from this check to the swap below.
+        # The new token is checked before the swap too, so a revoked request never
+        # ends the old, healthy session. No await from the check to the swap below.
+        usable = await self._usable(rec.account_id, token_id)
+        if not usable:
+            with contextlib.suppress(Exception):
+                await self._registry.end_session(sid, "remote_session_register_failed")
+            raise _revoked_during_registration()
         if self._by_id.get(key) is not rec or rec.session_id != old_sid:
             with contextlib.suppress(Exception):
                 await self._registry.end_session(sid, "remote_session_register_failed")
