@@ -15,7 +15,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sessionweave.account_events import Origin, request_client
 from sessionweave.errors import NETWORK_NOT_APPROVED_MESSAGE, ErrorCode, ToolError
@@ -407,6 +407,8 @@ async def resolve_principal(
             )
             if res.account is not None and res.account.account_id == auth.owner_account_id:
                 assert res.token_id is not None
+                await remote_session_gate(
+                    deps, sid, res.token_id, res.remote_owner, hot=registry.get(sid))
                 return Principal(
                     "creator",
                     account_id=res.account.account_id,
@@ -428,6 +430,29 @@ async def resolve_principal(
             "join link expired \u2014 ask the session creator for a new invite link",
         )
     raise ToolError(ErrorCode.PERMISSION_DENIED, "missing or invalid token")
+
+
+REMOTE_CONTROL_MESSAGE = (
+    "this session backs a remote session: a token with remote_owner (the Cockpit's) "
+    "controls every remote session of the account; any other account token controls only "
+    "the sessions it registered, and can only list the others and message them as a peer. "
+    "Use the Cockpit's token, or mint one with remote_owner=true (owner or relay admin)")
+
+
+async def remote_session_gate(
+    deps: ToolDeps, sid: str, token_id: str | None, remote_owner: bool, *,
+    hot: Any = None,
+) -> None:
+    """Account-token ownership of the broker session that backs a remote session
+    needs the remote_owner capability or being the token that registered it.
+    The marker is an internal flag set only by the remote-session manager (such
+    sessions live in RAM only, so there is no cold or ended case); a user's own
+    session is never affected, whatever its purpose says."""
+    if remote_owner or hot is None or not getattr(hot, "remote_backed", False):
+        return
+    if token_id is not None and deps.remote_sessions.registrant_of(sid) == token_id:
+        return
+    raise ToolError(ErrorCode.PERMISSION_FORBIDDEN, REMOTE_CONTROL_MESSAGE)
 
 
 def require(principal: Principal, *allowed: Role) -> None:

@@ -74,6 +74,14 @@ class ErrorCode(StrEnum):
     APPROVAL_NOT_LAUNCHED_AGENT = "approval_not_launched_agent"
     APPROVAL_PENDING_LIMIT = "approval_pending_limit"
     APPROVAL_INVALID = "approval_invalid"
+    REMOTE_SESSION_NOT_FOUND = "remote_session_not_found"
+    REMOTE_SESSION_ID_TAKEN = "remote_session_id_taken"
+    REMOTE_SESSION_ID_INVALID = "remote_session_id_invalid"
+    REMOTE_SESSION_UNREACHABLE = "remote_session_unreachable"
+    REMOTE_SESSION_LIMIT = "remote_session_limit"
+    PERMISSION_ANSWERED = "permission_answered"
+    PERMISSION_EXPIRED = "permission_expired"
+    PERMISSION_FORBIDDEN = "permission_forbidden"
 
 
 @dataclass(slots=True)

@@ -166,6 +166,7 @@ class Session:
         "launch_hooks",
         "lock",
         "purpose",
+        "remote_backed",
         "session_id",
         "suspended",
     )
@@ -215,6 +216,9 @@ class Session:
         self._connections = connections
         self._metrics = metrics
         self.purpose: dict[str, Any] | None = purpose
+        # Internal: set only by the remote-session manager on the broker session that
+        # backs a remote session; decides who controls it. Never persisted or settable.
+        self.remote_backed: bool = False
         # The composition this session was composed for (its purpose's
         # composition_id when the purpose kind is "composition"), fixed at
         # creation: a composed session launches only on the owner's machines.
@@ -869,17 +873,19 @@ class Session:
             return payload
 
     async def emit_event(
-        self, kind: str, payload: dict[str, Any], recipients: Iterable[str] | None = None
+        self, kind: str, payload: dict[str, Any], recipients: Iterable[str] | None = None,
+        *, mirror_payload: dict[str, Any] | None = None,
     ) -> None:
         """Record and deliver a broker event to ``recipients`` (current
-        participants only; None = everyone) and mirror it to the firehose."""
+        participants only; None = everyone) and mirror it to the firehose
+        (``mirror_payload``, when given, is what the firehose sees instead)."""
         async with self.lock:
             if recipients is None:
                 targets = list(self._participants)
             else:
                 targets = [pid for pid in recipients if pid in self._participants]
             await self._dispatch_event(kind=kind, payload=payload, recipients=targets)
-            self._mirror_firehose(kind, payload)
+            self._mirror_firehose(kind, payload if mirror_payload is None else mirror_payload)
 
     async def _persist_coordinator_cleared(self) -> None:
         """Write a coordinator cleared by a departure (caller holds the lock)."""
@@ -1341,6 +1347,10 @@ class Session:
                     payload={"participant": p.to_public().model_dump()},
                 )
         return backlog
+
+    def has_subscribers(self, participant_id: str) -> bool:
+        """Whether ``participant_id`` holds a live events subscription (WebSocket)."""
+        return bool(self._subscribers.get(participant_id))
 
     async def detach_subscriber(
         self,

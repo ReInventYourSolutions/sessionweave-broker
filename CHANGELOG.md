@@ -5,6 +5,64 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+### Added
+
+- **Remote session control.** The broker keeps a RAM registry of remote sessions (`rs-` IDs
+  per account: Claude Code, opencode and pi conversations registered by their plugin) with a
+  transcript mirror, owner and peer (`@rs-...`) messages and permission relay. REST under
+  `/v1/remote-sessions` and `/v1/me/remote-sessions`; six MCP tools (`remote_session_list`,
+  `remote_session_send`, `remote_session_rename`, `remote_session_transcript`,
+  `remote_session_permissions`, `remote_session_permission_answer`; 71 -> 77); CLI `sessionweave-accounts remote-sessions`,
+  `remote-send`, `remote-rename`, `remote-transcript`, `remote-permissions`; OpenAPI, guide §12.7/§16/§17/§20 and the
+  participant skill. `SW_REMOTE_OFFLINE_GRACE_S` (default 120) frees the ID of a plugin that
+  stays offline. A delivered message
+  entry in the transcript carries the sender (`from_rsid`, `from_label`) when there is one.
+  A reclaim keeps the transcript and `seq` (an open Cockpit chat goes on) and a plugin that lost its
+  reclaim token (broker restart) gets its previous ID back by name when it is free. Pending
+  permission prompts expire (`SW_REMOTE_PERMISSION_TTL_S`, default 600) and the oldest is evicted
+  at the cap of 20 instead of refusing a new one (409 `permission_expired`); only a token with the new `remote_owner`
+  capability (the Cockpit's; the admin or such a token mints it: `--remote-owner`, migration
+  010; existing tokens get none) can answer permission prompts, any other is 403
+  `permission_forbidden`, and a token without it cannot mint one with it; the
+  owner's `@rs-x` in a chat reaches that chat's plugin as the informational event `remote.sent`;
+  REST paths accept `@` and upper case.
+- Owner authority only from `remote_owner` tokens: `POST /v1/remote-sessions/{rsid}/messages`, `remote_session_send`
+  and `remote-send` send with origin `cockpit` (and create `remote.sent`) only with a `remote_owner` token. Any other
+  account token (an agent's) sends as origin `peer`, and `from` is required: an active remote session registered by that
+  same token; otherwise 403 `permission_forbidden`. A Cockpit link made before migration 010 must re-mint a token with
+  `--remote-owner` and relink.
+- Participant skill 0.29.0: §4.11 Remote session control (setup per runtime, outbound-only fallback, peer-message rule, `remote_send`).
+- **Control rule for remote sessions.** A token with `remote_owner` (the Cockpit's) controls every remote session of the
+  account; any other account token controls only the sessions it registered (`registered_by`) and can only list the others
+  and message them as a peer. Rename, end, read the transcript and list permissions (REST, MCP, CLI) are 403
+  `permission_forbidden` otherwise (a token the broker cannot identify is refused too); the list stays open to every account
+  token. An `end` by a registering agent token is recorded as `ended_by_agent`, not `ended_by_owner`. After a token rotation
+  the new token acts for old sessions only once the plugin registers again (restart or resume).
+- The control rule also holds on the generic session API: the broker session that backs a remote session (an internal
+  flag only the remote-session manager sets; a user's own session is never affected whatever its purpose says) is refused (403 `permission_forbidden`) to an account token that is neither `remote_owner` nor the
+  registering token, for delete, events, join/supervisor tokens, purpose, WebSockets and the MCP session tools (also for
+  ended sessions). `session_id` is left out of remote-session list entries and `GET /v1/me/sessions` for such
+  tokens, and out of the `remote_session.*` account events.
+- Sending to the sender's own remote session (`@rs-<itself>`, or `from` equal to the target) is refused: 400 `invalid_request`
+  (REST, MCP, CLI; an owner send without `from` is unaffected).
+- Secret redaction keeps MCP tool identifiers (`mcp__<server>__<tool>`) readable in the transcript instead of
+  `[REDACTED]`, unless a word in them is 20 or more characters or has 8 or more characters with 3 or more digits; a secret
+  glued to such a prefix in short mixed words can still pass (narrow residual), others are redacted.
+- MCP tool docs of the six remote tools rewritten (what it does, who may call it, errors); guide §20 starts with a quick
+  start and the one rule; `--remote-owner` help describes it as the Cockpit's token.
+- Revoking the token that registered a remote session, or disabling or deleting the account, ends its remote sessions at
+  once (reasons `token_revoked`, `account_disabled`; credential and WebSocket dead, pending permission prompts expire); an
+  expired token does within about 35 s (`token_expired`). Only the admin or a `remote_owner` token may revoke, replace
+  (`revoke_token_id`), change the networks of, or approve a network for a `remote_owner` token (403 otherwise).
+  A test now parses `openapi.yaml` and the served copy (dev dependency `pyyaml`). A revoke or disable that lands while a
+  plugin registers for the first time refuses the registration (401) and cleans up its session.
+- Participant skill 0.30.0: §4.11 rewritten short (4-step quick path, per-runtime table with the honest Claude Code
+  channel/org-policy limit, control rule, token rotation, `/sessionweave:remote` alias); security rules unchanged.
+
+### Dependencies
+
+- Accepts `sessionweave-sdk` 0.17.x (`>=0.13.0,<0.18`).
+
 ## [0.39.1] - 2026-12-09
 
 ### Fixed

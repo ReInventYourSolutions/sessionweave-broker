@@ -96,6 +96,12 @@ REQUIRED = {
     "composition_member_restart": ["composition_id", "launch_id"],
     "composition_member_replace": ["composition_id", "launch_id", "launcher_key", "profile_id"],
     "composition_order": ["composition_id", "kind", "target"],
+    "remote_session_list": [],
+    "remote_session_send": ["text", "to"],
+    "remote_session_rename": ["new_id", "remote_session_id"],
+    "remote_session_transcript": ["remote_session_id"],
+    "remote_session_permissions": ["remote_session_id"],
+    "remote_session_permission_answer": ["decision", "remote_session_id", "request_id"],
     "machine_browse": ["key"],
     "machine_processes": ["key"],
 }

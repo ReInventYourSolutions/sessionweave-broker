@@ -118,11 +118,12 @@ async def test_recheck_after_subscribe_closes_revoked_token() -> None:
             if self.result is None:
                 return SimpleNamespace(account=None, token_id=None, refusal=None)
             return SimpleNamespace(
-                account=self.result[0], token_id=self.result[1], refusal=None
+                account=self.result[0], token_id=self.result[1], refusal=None,
+                remote_owner=False,
             )
 
     accounts = _Accounts()
-    hot = SimpleNamespace(auth=SimpleNamespace(owner_account_id="acc_1"))
+    hot = SimpleNamespace(auth=SimpleNamespace(owner_account_id="acc_1"), purpose=None)
     deps = SimpleNamespace(accounts=accounts, registry=SimpleNamespace(get=lambda sid: hot))
     accounts.result = (acc, "tok_1")
     refusal = events_ws._account_token_refusal

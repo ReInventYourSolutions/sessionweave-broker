@@ -39,7 +39,7 @@ dependencies = [
     "httpx2>=2.16,<3",
     "aiosqlite>=0.20.0",
     # Python SDK: /sdk and /sdk.md render its README, /sdk shows its version.
-    "sessionweave-sdk>=0.13.0,<0.17",
+    "sessionweave-sdk>=0.13.0,<0.18",
 ]
 
 [project.optional-dependencies]
@@ -51,6 +51,8 @@ dev = [
     "mypy>=1.10",
     "httpx>=0.27",
     "pytest-playwright>=0.5",
+    "pyyaml>=6.0",
+    "types-PyYAML>=6.0",
 ]
 
 [project.scripts]

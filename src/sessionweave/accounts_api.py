@@ -65,6 +65,14 @@ async def cut_streams(
     launchers = getattr(deps, "launchers", None)
     if launchers is not None:
         await launchers.close_for_account(account_id, token_id, reason=reason)
+    # The remote sessions the revoked token registered (or, with no token, all of the
+    # account's: disabled or deleted) end at once; their plugin credentials die with them.
+    remote = getattr(deps, "remote_sessions", None)
+    if remote is not None:
+        if token_id is not None:
+            await remote.end_for_token(account_id, token_id, "token_revoked")
+        else:
+            await remote.end_for_account(account_id, "account_disabled")
 
 
 async def cut_unapproved_streams(
@@ -233,10 +241,18 @@ async def mint_token(
     by: str,
     origin: Origin,
     firehose: Any = None,
+    caller_remote_owner: bool = False,
 ) -> dict[str, Any]:
     """Mint a token for ``account_id`` from a REST-shaped ``body`` (``label``,
     optional ``expires_at``, ``network_policy``, ``approved_networks``,
-    ``revoke_token_id``); the answer carries the plaintext, once.
+    ``revoke_token_id``, ``remote_owner``); the answer carries the plaintext, once.
+
+    ``remote_owner`` (default false) makes it the Cockpit's token: it controls every
+    remote session of the account and answers their permission prompts. Only the
+    relay admin (``by="admin"``) or a token that has it itself
+    (``caller_remote_owner``) may grant it: an agent's token can neither mint such
+    a token nor escalate. The same two are the only ones that may revoke, replace
+    or change the networks of a ``remote_owner`` token.
 
     ``revoke_token_id`` names a token of the same account to revoke once the
     new one exists (checked before minting, so an unknown id mints nothing);
@@ -248,17 +264,28 @@ async def mint_token(
         raise _bad("revoke_token_id must be a non-empty string")
     if replace is not None:
         await store.get_token(account_id, replace)  # token_not_found before minting
+        await guard_remote_owner_token(
+            store, account_id, replace, by=by, caller_remote_owner=caller_remote_owner,
+            action="replace")
     label = body.get("label")
     if not isinstance(label, str):
         raise _bad("label is required")
     policy = body.get("network_policy", "any")
     if not isinstance(policy, str):
         raise _bad("network_policy must be a string")
+    owner = body.get("remote_owner", False)
+    if not isinstance(owner, bool):
+        raise _bad("remote_owner must be true or false")
+    if owner and by != "admin" and not caller_remote_owner:
+        raise ToolError(
+            ErrorCode.PERMISSION_FORBIDDEN,
+            "only the relay admin or a token that has the remote_owner capability "
+            "can mint a token with remote_owner")
     plaintext, meta = await store.create_token(
         account_id, label, expires_at_ms=_expires_ms(body),
         max_tokens=deps.account_max_tokens,
         network_policy=policy, approved_networks=body.get("approved_networks"),
-        replacing=replace,
+        replacing=replace, remote_owner=owner,
     )
     await emit_account_event(
         deps, account_id, "token.created",
@@ -272,11 +299,13 @@ async def mint_token(
         "expires_at": meta.expires_at,
         "network_policy": meta.network_policy,
         "approved_networks": list(meta.approved_networks),
+        "remote_owner": meta.remote_owner,
     }
     if replace is not None:
         try:
             await revoke_token(
-                deps, store, firehose, account_id, replace, by=by, origin=origin
+                deps, store, firehose, account_id, replace, by=by, origin=origin,
+                caller_remote_owner=caller_remote_owner,
             )
         except ToolError as exc:
             # The new plaintext must never be lost: report, don't raise.
@@ -286,11 +315,34 @@ async def mint_token(
     return out
 
 
+async def guard_remote_owner_token(
+    store: AccountStore, account_id: str, token_id: str, *, by: str,
+    caller_remote_owner: bool, action: str,
+) -> None:
+    """Only the relay admin or a ``remote_owner`` token may revoke, replace or change
+    the networks of a ``remote_owner`` token: an agent's token must not be able to
+    lock the Cockpit out or undo its network limits."""
+    if by == "admin" or caller_remote_owner:
+        return
+    try:
+        token = await store.get_token(account_id, token_id)
+    except ToolError:
+        return  # token_not_found is reported by the action itself
+    if token.remote_owner:
+        raise ToolError(
+            ErrorCode.PERMISSION_FORBIDDEN,
+            f"this token may not {action} a token with the remote_owner capability (the "
+            "Cockpit's): only the relay admin or another remote_owner token can")
+
+
 async def revoke_token(
     deps: ToolDeps, store: AccountStore, firehose: Any, account_id: str,
-    token_id: str, *, by: str, origin: Origin,
+    token_id: str, *, by: str, origin: Origin, caller_remote_owner: bool = False,
 ) -> None:
     """Revoke a token (idempotent), cut what it opened, record the event once."""
+    await guard_remote_owner_token(
+        store, account_id, token_id, by=by, caller_remote_owner=caller_remote_owner,
+        action="revoke")
     after, changed = await store.revoke_token_changed(account_id, token_id)
     await cut_streams(deps, firehose, account_id, token_id, reason="account token revoked")
     if changed:
@@ -309,11 +361,13 @@ async def admin_revoke_token(
 
 
 async def _mint_response(
-    request: Request, deps: ToolDeps, store: AccountStore, account_id: str, *, by: str
+    request: Request, deps: ToolDeps, store: AccountStore, account_id: str, *, by: str,
+    caller_remote_owner: bool = False,
 ) -> JSONResponse:
     out = await mint_token(
         deps, store, account_id, await _body(request), by=by,
         origin=origin_from_request(request), firehose=_firehose(request),
+        caller_remote_owner=caller_remote_owner,
     )
     return JSONResponse(out, status_code=201)
 
@@ -332,10 +386,14 @@ async def token_networks(store: AccountStore, account_id: str, token_id: str) ->
 
 async def set_token_networks(
     deps: ToolDeps, store: AccountStore, firehose: Any, account_id: str, token_id: str,
-    body: dict[str, Any],
+    body: dict[str, Any], *, by: str = "admin", caller_remote_owner: bool = False,
 ) -> dict[str, Any]:
     """Change a token's ``network_policy`` and/or ``approved_networks`` (REST
-    body shape); streams from addresses no longer allowed are cut."""
+    body shape); streams from addresses no longer allowed are cut. A
+    ``remote_owner`` token's networks change only by the admin or a ``remote_owner`` token."""
+    await guard_remote_owner_token(
+        store, account_id, token_id, by=by, caller_remote_owner=caller_remote_owner,
+        action="change the networks of")
     policy = body.get("network_policy")
     if policy is not None and not isinstance(policy, str):
         raise _bad("network_policy must be a string")
@@ -353,13 +411,20 @@ async def approvals_view(store: AccountStore, account_id: str) -> dict[str, Any]
 
 async def approve(
     store: AccountStore, account_id: str, approval_id: str, body: dict[str, Any],
-    *, by: str, origin: Origin,
+    *, by: str, origin: Origin, caller_remote_owner: bool = False,
 ) -> dict[str, Any]:
     """Approve a pending network approval; ``body["scope"]`` is "ip" or
-    "network". Answers the token's networks after the change."""
+    "network". Answers the token's networks after the change. Approving a network for
+    a ``remote_owner`` token needs the admin or a ``remote_owner`` token."""
     scope = body.get("scope")
     if scope not in ("ip", "network"):
         raise _bad('scope must be "ip" or "network"')
+    if by != "admin" and not caller_remote_owner:
+        for pending in await store.list_approvals(account_id):
+            if pending["approval_id"] == approval_id:
+                await guard_remote_owner_token(
+                    store, account_id, str(pending["token_id"]), by=by,
+                    caller_remote_owner=False, action="approve a network for")
     token = await store.approve(account_id, approval_id, scope, by=by, client=origin.client)
     return networks_view(token)
 
@@ -384,6 +449,7 @@ async def _approve(request: Request, store: AccountStore, account_id: str) -> Re
     return JSONResponse(await approve(
         store, account_id, request.path_params["approval_id"], await _body(request),
         by=_by(request), origin=origin_from_request(request),
+        caller_remote_owner=_caller_remote_owner(request),
     ))
 
 
@@ -395,12 +461,19 @@ async def _deny(request: Request, store: AccountStore, account_id: str) -> Respo
     return Response(status_code=204)
 
 
+def _caller_remote_owner(request: Request) -> bool:
+    """Whether the authenticated ``/v1/me`` caller has remote_owner (set by the self
+    routes); false for the admin routes, which pass ``by="admin"`` anyway."""
+    return bool(getattr(request.state, "caller_remote_owner", False))
+
+
 async def _set_networks(
     request: Request, deps: ToolDeps, store: AccountStore, account_id: str
 ) -> Response:
     return JSONResponse(await set_token_networks(
         deps, store, _firehose(request), account_id, request.path_params["token_id"],
-        await _body(request),
+        await _body(request), by=_by(request),
+        caller_remote_owner=_caller_remote_owner(request),
     ))
 
 
@@ -582,8 +655,11 @@ async def create_my_token(request: Request) -> Response:
     deps = _deps(request)
     try:
         store = _store(deps)
-        account = await _require_self(request, deps)
-        return await _mint_response(request, deps, store, account.account_id, by="self")
+        auth = await self_auth(deps, _bearer(request), origin_from_request(request))
+        assert auth.account is not None
+        return await _mint_response(
+            request, deps, store, auth.account.account_id, by="self",
+            caller_remote_owner=auth.remote_owner)
     except ToolError as exc:
         return _error_response(exc)
 
@@ -592,10 +668,12 @@ async def revoke_my_token(request: Request) -> Response:
     deps = _deps(request)
     try:
         store = _store(deps)
-        account = await _require_self(request, deps)
+        auth = await self_auth(deps, _bearer(request), origin_from_request(request))
+        assert auth.account is not None
         await revoke_token(
-            deps, store, _firehose(request), account.account_id,
+            deps, store, _firehose(request), auth.account.account_id,
             request.path_params["token_id"], by="self", origin=origin_from_request(request),
+            caller_remote_owner=auth.remote_owner,
         )
         return Response(status_code=204)
     except ToolError as exc:
@@ -619,8 +697,10 @@ async def put_my_token_networks(request: Request) -> Response:
     deps = _deps(request)
     try:
         store = _store(deps)
-        account = await _require_self(request, deps)
-        return await _set_networks(request, deps, store, account.account_id)
+        auth = await self_auth(deps, _bearer(request), origin_from_request(request))
+        assert auth.account is not None
+        request.state.caller_remote_owner = auth.remote_owner
+        return await _set_networks(request, deps, store, auth.account.account_id)
     except ToolError as exc:
         return _error_response(exc)
 
@@ -651,8 +731,11 @@ def _self_account(handler: Any) -> Any:
         deps = _deps(request)
         try:
             store = _store(deps)
-            account = await _require_self(request, deps)
-            return await handler(request, store, account.account_id)  # type: ignore[no-any-return]
+            auth = await self_auth(deps, _bearer(request), origin_from_request(request))
+            assert auth.account is not None
+            request.state.caller_remote_owner = auth.remote_owner
+            return await handler(  # type: ignore[no-any-return]
+                request, store, auth.account.account_id)
         except ToolError as exc:
             return _error_response(exc)
 
@@ -667,10 +750,19 @@ async def list_my_sessions(request: Request) -> Response:
     deps = _deps(request)
     try:
         _store(deps)
-        account = await _require_self(request, deps)
-        return JSONResponse(
-            {"sessions": await deps.registry.owned_session_summaries(account.account_id)}
-        )
+        auth = await self_auth(deps, _bearer(request), origin_from_request(request))
+        assert auth.account is not None
+        rows = await deps.registry.owned_session_summaries(auth.account.account_id)
+        # A broker session that backs a remote session is listed only for the
+        # tokens that control it (remote_owner, or the registering token).
+        def visible(sid: str) -> bool:
+            sess = deps.registry.get(sid)
+            return sess is None or not sess.remote_backed or \
+                deps.remote_sessions.controls_session(
+                    sid, token_id=auth.token_id, remote_owner=auth.remote_owner)
+
+        rows = [r for r in rows if visible(r["session_id"])]
+        return JSONResponse({"sessions": rows})
     except ToolError as exc:
         return _error_response(exc)
 

@@ -126,6 +126,12 @@ CREDENTIALS: dict[str, str] = {
                      "decider's credential (or the Bearer header)",
     "approval_list": _DECIDER,
     "approval_decide": _DECIDER,
+    "remote_session_list": _ACCOUNT,
+    "remote_session_send": _ACCOUNT,
+    "remote_session_rename": _ACCOUNT,
+    "remote_session_transcript": _ACCOUNT,
+    "remote_session_permissions": _ACCOUNT,
+    "remote_session_permission_answer": _ACCOUNT,
     "approval_mode": _DECIDER,
     "composition_resume": _INTERVENE + " (the coordinator resumes only its own pause)",
 }
@@ -138,6 +144,7 @@ GROUPS: list[tuple[str, tuple[str, ...]]] = [
     ("Machines and definitions", ("machine", "definition_deploy", "definition_remove")),
     ("Composed sessions", ("composition_", "definition_template")),
     ("Approvals", ("approval_",)),
+    ("Remote sessions", ("remote_session_",)),
 ]
 
 

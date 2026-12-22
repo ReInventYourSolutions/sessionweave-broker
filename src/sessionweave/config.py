@@ -397,3 +397,35 @@ def approval_settings(env: Mapping[str, str]) -> ApprovalSettings:
         timeout_s=read("SW_APPROVAL_TIMEOUT_S", 1800, 5, 86400),
         pending_max=read("SW_APPROVAL_PENDING_MAX", 5, 1, 50),
     )
+
+
+@dataclass(frozen=True)
+class RemoteSessionSettings:
+    """Remote-session liveness from the environment (clamped to its range)."""
+
+    offline_grace_s: int = 120
+    # Seconds a relayed permission prompt stays answerable (then "expired").
+    permission_ttl_s: int = 600
+    # Seconds between liveness sweeps; 0 disables the background loop (tests).
+    sweep_s: int = 5
+
+
+def remote_session_settings(env: Mapping[str, str]) -> RemoteSessionSettings:
+    """``SW_REMOTE_OFFLINE_GRACE_S`` (seconds a remote session's plugin may stay
+    disconnected before the remote session ends and its ID is freed, 5..3600,
+    default 120) and ``SW_REMOTE_PERMISSION_TTL_S`` (seconds a relayed
+    permission prompt stays answerable before it is ``expired``, 30..86400,
+    default 600). Invalid values fall back to the default."""
+
+    def read(name: str, default: int, lo: int, hi: int) -> int:
+        raw = env.get(name, "").strip()
+        try:
+            value = int(raw) if raw else default
+        except ValueError:
+            value = default
+        return min(max(value, lo), hi)
+
+    return RemoteSessionSettings(
+        offline_grace_s=read("SW_REMOTE_OFFLINE_GRACE_S", 120, 5, 3600),
+        permission_ttl_s=read("SW_REMOTE_PERMISSION_TTL_S", 600, 30, 86400),
+    )

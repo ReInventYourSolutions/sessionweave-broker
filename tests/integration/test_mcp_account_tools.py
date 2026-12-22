@@ -60,7 +60,7 @@ def _strip_volatile(out: dict[str, Any]) -> dict[str, Any]:
 
 
 MINT_KEYS = {"token", "token_id", "label", "created_at", "expires_at",
-             "network_policy", "approved_networks"}
+             "network_policy", "approved_networks", "remote_owner"}
 
 
 # ---------- happy paths ----------

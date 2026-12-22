@@ -308,6 +308,13 @@ async def _account_token_refusal(
         and res.account.account_id == account_id
         and hot.auth.owner_account_id == account_id
     ):
+        from sessionweave.access import remote_session_gate
+
+        try:
+            await remote_session_gate(
+                deps, sid, res.token_id, res.remote_owner, hot=hot)
+        except ToolError:
+            return "not allowed for this remote session"
         return None
     if res.refusal == "network":
         return "network not approved"
@@ -340,6 +347,8 @@ async def firehose_ws(websocket: WebSocket) -> None:
         reason = (
             "network not approved"
             if exc.code is ErrorCode.NETWORK_NOT_APPROVED
+            else "not allowed for this remote session"
+            if exc.code is ErrorCode.PERMISSION_FORBIDDEN
             else "invalid token"
         )
         await websocket.close(code=code, reason=reason)

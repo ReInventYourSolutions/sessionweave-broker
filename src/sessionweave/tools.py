@@ -97,6 +97,7 @@ class ToolDeps:
         "metrics",
         "registry",
         "relay_epoch",
+        "remote_sessions",
         "session_creation",
     )
 
@@ -156,6 +157,18 @@ class ToolDeps:
         self.approvals = ApprovalManager(
             self.launches, _emit, approval_settings(os.environ), now_ms,
             coordinator_of=self.compositions.approvals_coordinator)
+        from sessionweave.config import remote_session_settings
+        from sessionweave.remote_sessions import RemoteSessionManager
+
+        # Remote sessions of runtime plugins (RAM only).
+        self.remote_sessions = RemoteSessionManager(
+            registry, _emit, remote_session_settings(os.environ), now_ms)
+        async def _token_usable(account_id: str, token_id: str) -> bool:
+            if self.accounts is None:
+                return True
+            return await self.accounts.token_usable(account_id, token_id, now_ms())
+
+        self.remote_sessions.token_check = _token_usable
         self.session_creation: Literal["open", "account"] = "open"
         # Per-account caps (SW_ACCOUNT_MAX_SESSIONS / SW_ACCOUNT_MAX_TOKENS).
         self.account_max_sessions: int = 100

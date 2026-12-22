@@ -88,6 +88,18 @@ _JSON_KV_RE = re.compile(
     r"(\"[^\"]*\"|'[^']*'|[^\s&;,}\]]+)"
 )
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,}")
+# An MCP tool identifier ``mcp__<server>__<tool>`` is a name, not a secret. It
+# is kept only when no word in it (split at ``_`` and ``-``) looks like key material:
+# a word of 20 or more characters, or of 8 or more with letters and 3 or more digits.
+_MCP_NAME_RE = re.compile(r"mcp__[A-Za-z0-9_-]+?__[A-Za-z0-9_-]+")
+_MCP_WORD_MAX = 20
+_DIGITS_RE = re.compile(r"[0-9]")
+
+
+def _looks_random(word: str) -> bool:
+    return len(word) >= _MCP_WORD_MAX or (
+        len(word) >= 8 and any(c.isalpha() for c in word)
+        and len(_DIGITS_RE.findall(word)) >= 3)
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 REDACTED = "[REDACTED]"
 
@@ -101,7 +113,15 @@ def redact_secrets(text: str) -> str:
     out = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + REDACTED, text)
     out = _JSON_KV_RE.sub(lambda m: m.group(1) + REDACTED, out)
     out = _KV_RE.sub(lambda m: m.group(1) + REDACTED, out)
-    return _LONG_TOKEN_RE.sub(REDACTED, out)
+    return _LONG_TOKEN_RE.sub(_redact_long, out)
+
+
+def _redact_long(m: re.Match[str]) -> str:
+    word = m.group(0)
+    if _MCP_NAME_RE.fullmatch(word) and not any(
+            _looks_random(w) for w in re.split(r"[_-]+", word)):
+        return word
+    return REDACTED
 
 
 def _invalid(message: str) -> ToolError:

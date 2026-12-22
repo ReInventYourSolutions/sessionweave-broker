@@ -572,3 +572,28 @@ async def test_launch_approval_from_stored_definition(store: Any, expected: Any)
     assert conn.frames("launch")  # the order went out
     if isinstance(store, _Store):
         assert store.calls == [("", KEY, "worker")]
+
+
+@pytest.mark.parametrize("name", [
+    "mcp__plugin_sessionweave_sessionweave__remote_control",
+    "mcp__plugin_sessionweave_sessionweave__remote_send",
+    "mcp__Claude_Browser__take_screenshot_of_the_whole_page",
+    "mcp__sessionweave__account_token_create",
+])
+def test_redact_keeps_mcp_tool_identifiers(name: str) -> None:
+    assert len(name) >= 32 or name.startswith("mcp__")
+    assert redact_secrets(f"[tool: {name}] ran") == f"[tool: {name}] ran"
+
+
+@pytest.mark.parametrize("text", [
+    "mcp__srv__" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6",       # random tail
+    "mcp__" + "Zq8x" * 12 + "__tool",                         # random server part
+    "mcp__srv__x" + "Qw3rT7yU1iO5pA9s" + "D2fG6hJ0kL4zX8cV",
+    "mcp__srv__3f9a1c2e-7b4d-4e8a-9c1f-5d2b8a6e4f10",           # uuid tail
+    "mcp__srv__abc_x7Kd92Lq3Zp_def_ghijkl",                      # short random word
+    "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6q7",                     # plain secret
+    "mcp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6",               # single underscore
+])
+def test_redact_still_hides_secrets_that_look_like_mcp_names(text: str) -> None:
+    assert redact_secrets(text) == "[REDACTED]"
+    assert redact_secrets(f"key={text}") == "key=[REDACTED]"
