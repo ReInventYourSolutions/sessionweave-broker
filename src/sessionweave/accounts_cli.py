@@ -11,7 +11,10 @@ Two credentials, chosen by the command:
   pause, resume, members and orders; ``definition-template`` needs no credential;
 * the ``remote-*`` commands (``remote-sessions``, ``remote-send``, ``remote-rename``,
   ``remote-transcript``, ``remote-permissions``) list and drive your account's remote
-  sessions with an account token; agent-written text is printed with control characters escaped;
+  sessions with an account token: a ``--remote-owner`` token (the Cockpit's) controls
+  every remote session of the account, any other token only the sessions it registered
+  (it can still list the others and message them as a peer); agent-written text is
+  printed with control characters escaped;
 * the ``session-approv*`` / ``session-deny`` commands decide an agent's approval
   requests in one session (``session-approvals``, ``session-approve``,
   ``session-deny``, ``session-approval-mode``): ``--token`` (or SW_ACCOUNT_TOKEN)
@@ -86,8 +89,10 @@ def _token_create_args(tc: argparse.ArgumentParser) -> None:
     tc.add_argument("--revoke", metavar="TOKEN_ID",
                     help="after minting, revoke this token (replace it); checked first")
     tc.add_argument("--remote-owner", action="store_true",
-                    help="let the token answer remote sessions' permission prompts "
-                         "(the Cockpit's token); only the admin or a token that has it can grant")
+                    help="make it the Cockpit's token: it controls every remote session of "
+                         "the account (rename, end, transcript, permissions, answer "
+                         "prompts, send as the owner); only the admin or a token that "
+                         "has it can grant")
 
 
 def _networks_args(tn: argparse.ArgumentParser) -> None:
@@ -180,7 +185,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _remote_parsers(sub: Any) -> None:
     """The remote-session commands (account token)."""
-    sub.add_parser("remote-sessions", help="[account] list your remote sessions")
+    sub.add_parser("remote-sessions", help="[account] list the account's remote sessions "
+                                           "(any account token)")
     sd = sub.add_parser("remote-send", help="[account] send a message to a remote session "
                                             "(as the Cockpit with a "
                                             "--remote-owner token; any other token sends as a "
@@ -191,15 +197,19 @@ def _remote_parsers(sub: Any) -> None:
                     help="send on behalf of one of your own remote sessions "
                          "(required unless the token has remote_owner: it must "
                          "be one this token registered)")
-    rn = sub.add_parser("remote-rename", help="[account] rename a remote session")
+    rn = sub.add_parser("remote-rename", help="[account] rename a remote session (a "
+                                              "--remote-owner token, or the token that "
+                                              "registered it)")
     rn.add_argument("rsid")
     rn.add_argument("new_id", help="the new name or ID (1-32 of a-z, 0-9, -)")
     pm = sub.add_parser("remote-permissions",
-                        help="[account] list a remote session's permission prompts")
+                        help="[account] list a remote session's permission prompts "
+                             "(a --remote-owner token, or the token that registered it)")
     pm.add_argument("rsid")
     pm.add_argument("--all", action="store_true", help="also the answered ones")
     tr = sub.add_parser("remote-transcript", help="[account] read a remote session's "
-                                                  "conversation mirror")
+                                                  "conversation mirror (a --remote-owner token, "
+                                                  "or the token that registered it)")
     tr.add_argument("rsid")
     tr.add_argument("--after", type=int, default=0, metavar="N",
                     help="only entries with seq greater than N (default 0)")

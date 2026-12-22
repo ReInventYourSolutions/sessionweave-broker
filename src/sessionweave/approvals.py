@@ -88,6 +88,11 @@ _JSON_KV_RE = re.compile(
     r"(\"[^\"]*\"|'[^']*'|[^\s&;,}\]]+)"
 )
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,}")
+# An MCP tool identifier ``mcp__<server>__<tool>`` is a name, not a secret. It
+# is kept only when no word in it (split at ``_`` and ``-``) is long enough to
+# look like random key material.
+_MCP_NAME_RE = re.compile(r"mcp__[A-Za-z0-9_-]+?__[A-Za-z0-9_-]+")
+_MCP_WORD_MAX = 20
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 REDACTED = "[REDACTED]"
 
@@ -101,7 +106,15 @@ def redact_secrets(text: str) -> str:
     out = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + REDACTED, text)
     out = _JSON_KV_RE.sub(lambda m: m.group(1) + REDACTED, out)
     out = _KV_RE.sub(lambda m: m.group(1) + REDACTED, out)
-    return _LONG_TOKEN_RE.sub(REDACTED, out)
+    return _LONG_TOKEN_RE.sub(_redact_long, out)
+
+
+def _redact_long(m: re.Match[str]) -> str:
+    word = m.group(0)
+    if _MCP_NAME_RE.fullmatch(word) and all(
+            len(w) <= _MCP_WORD_MAX for w in re.split(r"[_-]+", word)):
+        return word
+    return REDACTED
 
 
 def _invalid(message: str) -> ToolError:

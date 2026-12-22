@@ -32,6 +32,18 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   same token; otherwise 403 `permission_forbidden`. A Cockpit link made before migration 010 must re-mint a token with
   `--remote-owner` and relink.
 - Participant skill 0.29.0: §4.11 Remote session control (setup per runtime, outbound-only fallback, peer-message rule, `remote_send`).
+- **Control rule for remote sessions.** A token with `remote_owner` (the Cockpit's) controls every remote session of the
+  account; any other account token controls only the sessions it registered (`registered_by`) and can only list the others
+  and message them as a peer. Rename, end, read the transcript and list permissions (REST, MCP, CLI) are 403
+  `permission_forbidden` otherwise (a token the broker cannot identify is refused too); the list stays open to every account
+  token. An `end` by a registering agent token is recorded as `ended_by_agent`, not `ended_by_owner`. After a token rotation
+  the new token acts for old sessions only once the plugin registers again (restart or resume).
+- Secret redaction keeps MCP tool identifiers (`mcp__<server>__<tool>`, no word of 20 or more characters) readable in the
+  transcript instead of `[REDACTED]`; real secrets, including ones shaped like such names, are still redacted.
+- MCP tool docs of the six remote tools rewritten (what it does, who may call it, errors); guide §20 starts with a quick
+  start and the one rule; `--remote-owner` help describes it as the Cockpit's token.
+- Participant skill 0.30.0: §4.11 rewritten short (4-step quick path, per-runtime table with the honest Claude Code
+  channel/org-policy limit, control rule, token rotation, `/sessionweave:remote` alias); security rules unchanged.
 
 ## [0.39.1] - 2026-12-09
 

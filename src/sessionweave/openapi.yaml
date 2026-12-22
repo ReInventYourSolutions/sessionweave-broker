@@ -76,8 +76,11 @@ tags:
     description: |
       Remote session control: Claude Code, opencode and pi conversations registered by their
       SessionWeave plugin under an `rs-` ID, unique among the account's active remote sessions.
-      The owner's account token lists, renames, reads the transcript mirror, sends messages
-      (origin `cockpit`, only with a `remote_owner` token; any other account token sends as a peer) and answers permission prompts; the plugin's participant token posts
+      A token with `remote_owner` (the Cockpit's) controls every remote session of the account.
+      Any other account token controls only the sessions it registered, and can only list the
+      others and message them as a peer (origin `cockpit` only with `remote_owner`). Rename, end,
+      transcript and permission list by any other token are 403 `permission_forbidden`; answering
+      permission prompts needs `remote_owner`; the plugin's participant token posts
       transcript entries, asks permissions, sends peer messages to `@rs-...` and ends its
       session. Foreign, ended and never-used IDs all answer the same 404
       `remote_session_not_found`. Live state is in broker RAM (a restart forgets it; plugins
@@ -973,7 +976,7 @@ components:
           description: Approved CIDRs (an exact IP is stored as `/32` or `/128`)
         last_used_at: { type: integer, format: int64, nullable: true, description: Unix epoch milliseconds }
         last_used_ip: { type: string, nullable: true }
-        remote_owner: { type: boolean, description: May answer remote sessions' permission prompts }
+        remote_owner: { type: boolean, description: The Cockpit's token - controls every remote session of the account and may answer permission prompts }
     NetworkPolicy:
       type: string
       enum: [any, first_use, approved_only]
@@ -1099,8 +1102,8 @@ components:
           type: boolean
           default: false
           description: >
-            Give the token the capability to answer remote sessions' permission prompts (the
-            Cockpit's). Only the relay admin, or a token that has it already, can set it;
+            Make it the Cockpit's token: it controls every remote session of the account (and
+            answers permission prompts); any other token controls only the sessions it registered. Only the relay admin, or a token that has it already, can set it;
             otherwise 403 `permission_forbidden`.
         revoke_token_id:
           type: string
@@ -4220,6 +4223,7 @@ paths:
     get:
       tags: [remote-sessions]
       summary: List your active remote sessions
+      description: Any account token; all of the account's sessions, not only those the token registered.
       security: [{ accountAuth: [] }]
       responses:
         '200':
@@ -4231,7 +4235,9 @@ paths:
     patch:
       tags: [remote-sessions]
       summary: Rename a remote session
-      description: The old ID is freed at once and answers 404; the internal session id is kept.
+      description: |
+        The old ID is freed at once and answers 404; the internal session id is kept. A `remote_owner` token, or the
+        token that registered the session; any other is 403 `permission_forbidden`.
       security: [{ accountAuth: [] }]
       parameters:
         - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
@@ -4242,17 +4248,22 @@ paths:
         '200': { description: The entry, content: { application/json: { schema: { $ref: '#/components/schemas/RemoteSession' } } } }
         '400': { description: "remote_session_id_invalid", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (not remote_owner and not the registering token)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: "remote_session_id_taken", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
     delete:
       tags: [remote-sessions]
       summary: End a remote session
-      description: The plugin's participant token (its own session) or the owner's account token.
+      description: |
+        The plugin's participant token (its own session), a `remote_owner` account token, or the account token that
+        registered the session (recorded as `ended_by_agent`; the others as `ended_by_plugin` / `ended_by_owner`).
+        Any other account token is 403 `permission_forbidden`.
       security: [{ bearerAuth: [] }, { accountAuth: [] }]
       parameters:
         - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
       responses:
         '204': { description: Ended }
+        '403': { description: "permission_forbidden (not remote_owner and not the registering token)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/remote-sessions/{rsid}/transcript:
@@ -4291,7 +4302,7 @@ paths:
     get:
       tags: [remote-sessions]
       summary: Read the transcript (long-poll)
-      description: Account token only. Waits up to `wait` seconds when there is nothing after `after`.
+      description: A `remote_owner` account token, or the token that registered the session (any other: 403 `permission_forbidden`). Waits up to `wait` seconds when there is nothing after `after`.
       security: [{ accountAuth: [] }]
       parameters:
         - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
@@ -4303,6 +4314,7 @@ paths:
           content: { application/json: { schema: { type: object, properties: { entries: { type: array, items: { $ref: '#/components/schemas/RemoteTranscriptEntry' } }, seq: { type: integer } } } } }
         '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (not remote_owner and not the registering token)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/remote-sessions/{rsid}/messages:
@@ -4351,6 +4363,7 @@ paths:
     get:
       tags: [remote-sessions]
       summary: List permission prompts
+      description: A `remote_owner` account token, or the token that registered the session (any other: 403 `permission_forbidden`).
       security: [{ accountAuth: [] }]
       parameters:
         - { name: rsid, in: path, required: true, schema: { type: string }, description: "The remote session ID, rs-<name>" }
@@ -4359,6 +4372,7 @@ paths:
         '200': { description: The permissions, content: { application/json: { schema: { type: object, properties: { permissions: { type: array, items: { type: object, additionalProperties: true } } } } } } }
         '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { description: "invalid_account_token", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (not remote_owner and not the registering token)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "remote_session_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/remote-sessions/{rsid}/permissions/{request_id}/answer:

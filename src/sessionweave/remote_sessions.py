@@ -127,7 +127,8 @@ class _Remote:
     permissions: bool
     created_at_ms: int
     last_seen_ms: int
-    # The account token that registered this remote session: it may not answer
+    # The account token that registered this remote session: it controls this
+    # session (rename, end, transcript, permission list) but may not answer
     # permission prompts (an agent's own token is not the owner's).
     registered_by: str | None = None
     seq: int = 0
@@ -406,10 +407,31 @@ class RemoteSessionManager:
         out.sort(key=lambda e: (e["created_at_ms"], e["remote_session_id"]))
         return out
 
-    async def rename(self, account_id: str, rsid: str, new_id: Any) -> dict[str, Any]:
+    def _authorize(self, principal: RemotePrincipal, rec: _Remote, action: str) -> None:
+        """An account token may ``action`` a remote session only with the
+        remote_owner capability (the Cockpit's) or when it registered that very
+        session (``registered_by``). Else ``permission_forbidden`` with the fix.
+        A plugin is checked by ``_lookup`` (its own session only)."""
+        if principal.role != "account" or principal.remote_owner:
+            return
+        if principal.token_id is not None and rec.registered_by == principal.token_id:
+            return
+        raise ToolError(
+            ErrorCode.PERMISSION_FORBIDDEN,
+            f"this token may not {action} {rec.rsid}: a token with remote_owner (the "
+            "Cockpit's) controls every remote session of the account; any other token "
+            "controls only the sessions it registered itself. Use the Cockpit's "
+            "token, or mint one with remote_owner=true (owner or relay admin). After "
+            "a token rotation, restart or resume the agent so it registers again")
+
+    async def rename(
+        self, principal: RemotePrincipal, rsid: str, new_id: Any
+    ) -> dict[str, Any]:
+        account_id = principal.account_id
         rec = self._by_id.get((account_id, rsid))
         if rec is None or not rec.session_id:  # unknown, or still being created
             raise _not_found()
+        self._authorize(principal, rec, "rename")
         target = normalize_id(new_id)
         if target == rec.rsid:
             return self._entry(rec)
@@ -437,6 +459,7 @@ class RemoteSessionManager:
 
     async def end(self, principal: RemotePrincipal, rsid: str, *, reason: str) -> None:
         rec = self._lookup(principal, rsid)
+        self._authorize(principal, rec, "end")
         await self._end(rec, reason)
 
     async def _end(self, rec: _Remote, reason: str) -> None:
@@ -515,6 +538,7 @@ class RemoteSessionManager:
         self, rsid: str, principal: RemotePrincipal, after: int, wait_s: float
     ) -> dict[str, Any]:
         rec = self._lookup(principal, rsid, account_only=True)
+        self._authorize(principal, rec, "read the transcript of")
         wait = min(max(float(wait_s), 0.0), WAIT_MAX_S)
 
         def collect() -> dict[str, Any]:
@@ -572,10 +596,11 @@ class RemoteSessionManager:
                     or sender.registered_by != principal.token_id):
                 raise ToolError(
                     ErrorCode.PERMISSION_FORBIDDEN,
-                    "this token may not send as the owner: only a token with the "
-                    "remote_owner capability (the owner's, the Cockpit's) can. An "
-                    "agent's token sends as a peer: pass `from` naming an active "
-                    "remote session that this token registered")
+                    "this token may not send as the owner: a token with remote_owner (the "
+                    "Cockpit's) controls every remote session of the account; any other "
+                    "token can only message them as a peer. Pass `from` naming an active "
+                    "remote session that this token registered itself (after a token "
+                    "rotation, restart or resume the agent so it registers again)")
         if not isinstance(text, str) or not text.strip():
             raise _invalid("text must be non-empty text")
         if len(text.encode("utf-8")) > MESSAGE_MAX_BYTES:
@@ -712,6 +737,7 @@ class RemoteSessionManager:
         self, rsid: str, principal: RemotePrincipal, state: str = "pending"
     ) -> dict[str, Any]:
         rec = self._lookup(principal, rsid, account_only=True)
+        self._authorize(principal, rec, "list the permissions of")
         if state not in ("pending", "all"):
             raise _invalid("state must be pending or all")
         self._expire_permissions(rec)

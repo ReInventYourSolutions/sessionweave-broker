@@ -132,3 +132,36 @@ async def test_remote_session_tools_need_an_account_token(tmp_path: Path) -> Non
     async with seeded_relay(tmp_path, mode="account") as s, sw_client(s.base) as anon:
         code, _ = await mcp_outcome(anon, "remote_session_list", {})
         assert code == "invalid_account_token"
+
+
+async def test_control_rule_over_mcp(tmp_path: Path) -> None:
+    """remote_owner controls every session; the registering token its own;
+    a sibling or child token only lists and messages as a peer."""
+    async with seeded_relay(tmp_path, mode="account", owner=True) as s, \
+            httpx.AsyncClient(base_url=s.base) as c, \
+            sw_client(s.base, headers=bearer(s.token)) as agent, \
+            sw_client(s.base, headers=bearer(s.owner_token)) as owner:
+        await _register(c, s.token, name="mine")
+        code, made = await mcp_outcome(agent, "account_token_create", {"label": "child"})
+        assert code is None, made
+        async with sw_client(s.base, headers=bearer(made["token"])) as child:
+            args = {"remote_session_id": "rs-mine"}
+            calls = (("remote_session_rename", {**args, "new_id": "other"}),
+                     ("remote_session_transcript", args),
+                     ("remote_session_permissions", args))
+            for tool, params in calls:
+                code, _ = await mcp_outcome(child, tool, params)
+                assert code == "permission_forbidden", tool
+            code, listed = await mcp_outcome(child, "remote_session_list", {})
+            assert code is None
+            assert [e["remote_session_id"] for e in listed["remote_sessions"]] == ["rs-mine"]
+        for tool, params in calls[1:]:
+            for who in (agent, owner):
+                code, _ = await mcp_outcome(who, tool, params)
+                assert code is None, (tool, code)
+        code, ren = await mcp_outcome(agent, "remote_session_rename", {
+            "remote_session_id": "rs-mine", "new_id": "agent"})
+        assert code is None and ren["remote_session_id"] == "rs-agent"
+        code, ren = await mcp_outcome(owner, "remote_session_rename", {
+            "remote_session_id": "rs-agent", "new_id": "owner"})
+        assert code is None and ren["remote_session_id"] == "rs-owner"

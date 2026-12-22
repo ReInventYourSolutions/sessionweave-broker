@@ -103,14 +103,15 @@ async def _rename(request: Request, deps: ToolDeps) -> Response:
     principal = await _account(request, deps)
     body = await _json(request, ("new_id",))
     return JSONResponse(await deps.remote_sessions.rename(
-        principal.account_id, _rsid(request), body.get("new_id")))
+        principal, _rsid(request), body.get("new_id")))
 
 
 async def _end(request: Request, deps: ToolDeps) -> Response:
     principal = await _either(request, deps)
     await deps.remote_sessions.end(
         principal, _rsid(request),
-        reason="ended_by_plugin" if principal.role == "plugin" else "ended_by_owner")
+        reason=("ended_by_plugin" if principal.role == "plugin"
+                else "ended_by_owner" if principal.remote_owner else "ended_by_agent"))
     return Response(status_code=204)
 
 

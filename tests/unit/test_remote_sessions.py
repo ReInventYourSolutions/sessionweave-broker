@@ -156,14 +156,14 @@ async def test_rename(w: _World) -> None:
     out = await w.reg(name="old")
     await w.online(out)
     other = await w.reg(name="taken")
-    entry = await w.mgr.rename(A, "rs-old", "fresh")
+    entry = await w.mgr.rename(ACC_A, "rs-old", "fresh")
     assert entry["remote_session_id"] == "rs-fresh"
     assert entry["session_id"] == out["session_id"]  # internal id kept
     with pytest.raises(ToolError) as exc:
-        await w.mgr.rename(A, "rs-old", "again")
+        await w.mgr.rename(ACC_A, "rs-old", "again")
     assert _code(exc) is ErrorCode.REMOTE_SESSION_NOT_FOUND
     with pytest.raises(ToolError) as exc:
-        await w.mgr.rename(A, "rs-fresh", "taken")
+        await w.mgr.rename(ACC_A, "rs-fresh", "taken")
     assert _code(exc) is ErrorCode.REMOTE_SESSION_ID_TAKEN
     await w.mgr.send("rs-fresh", principal=ACC_A, origin="cockpit", from_rsid=None, text="hi")
     # the old ID is free at once and the plugin is told its new ID
@@ -177,7 +177,7 @@ async def test_rename(w: _World) -> None:
 async def test_rename_while_message_in_flight(w: _World) -> None:
     out = await w.reg(name="a")
     await w.online(out)
-    await w.mgr.rename(A, "rs-a", "b")
+    await w.mgr.rename(ACC_A, "rs-a", "b")
     with pytest.raises(ToolError) as exc:
         await w.mgr.send("rs-a", principal=ACC_A, origin="cockpit", from_rsid=None, text="x")
     assert _code(exc) is ErrorCode.REMOTE_SESSION_NOT_FOUND
@@ -624,7 +624,7 @@ async def test_transcript_entry_records_sender_at_send_time(w: _World) -> None:
                      text="cockpit with from")
     await w.mgr.send("rs-dst", principal=ACC_A, origin="cockpit", from_rsid=None,
                      text="plain")
-    await w.mgr.rename(A, "rs-src", "renamed")
+    await w.mgr.rename(ACC_A, "rs-src", "renamed")
     peer, withfrom, plain = (await w.mgr.transcript("rs-dst", ACC_A, 0, 0))["entries"]
     assert (peer["origin"], peer["from_rsid"], peer["from_label"]) == ("peer", "rs-src", "Claude A")
     assert (withfrom["origin"], withfrom["from_rsid"]) == ("cockpit", "rs-src")
@@ -778,7 +778,7 @@ async def test_placeholder_is_not_found(w: _World) -> None:
     task = asyncio.create_task(w.reg(name="slow"))
     await asyncio.sleep(0)
     with pytest.raises(ToolError) as exc:
-        await w.mgr.rename(A, "rs-slow", "other")
+        await w.mgr.rename(ACC_A, "rs-slow", "other")
     assert _code(exc) is ErrorCode.REMOTE_SESSION_NOT_FOUND
     with pytest.raises(ToolError) as exc:
         await w.mgr.end(ACC_A, "rs-slow", reason="test")
@@ -821,3 +821,32 @@ async def test_non_owner_send_is_a_peer_from_its_own_session_only(w: _World) -> 
             await w.mgr.send("rs-dst", principal=who, origin="cockpit",
                              from_rsid=frm, text="x")
         assert _code(exc) is ErrorCode.PERMISSION_FORBIDDEN
+
+
+async def test_control_matrix_owner_registrar_sibling_child_none(w: _World) -> None:
+    out = await w.reg(name="mine", token_id="tok_agent")
+    del out
+    owner = RemotePrincipal("account", A, token_id="tok_owner", remote_owner=True)
+    agent = RemotePrincipal("account", A, token_id="tok_agent")
+    forbidden = (RemotePrincipal("account", A, token_id="tok_sibling"),
+                 RemotePrincipal("account", A, token_id="tok_child_of_agent"),
+                 RemotePrincipal("account", A))
+    for who in forbidden:
+        with pytest.raises(ToolError) as e1:
+            await w.mgr.transcript("rs-mine", who, 0, 0)
+        with pytest.raises(ToolError) as e2:
+            w.mgr.list_permissions("rs-mine", who)
+        with pytest.raises(ToolError) as e3:
+            await w.mgr.rename(who, "rs-mine", "x")
+        with pytest.raises(ToolError) as e4:
+            await w.mgr.end(who, "rs-mine", reason="ended_by_agent")
+        for e in (e1, e2, e3, e4):
+            assert _code(e) is ErrorCode.PERMISSION_FORBIDDEN
+            assert "remote_owner" in e.value.message
+    for who in (owner, agent):
+        assert (await w.mgr.transcript("rs-mine", who, 0, 0))["entries"] == []
+        assert w.mgr.list_permissions("rs-mine", who) == {"permissions": []}
+    assert (await w.mgr.rename(agent, "rs-mine", "b"))["remote_session_id"] == "rs-b"
+    assert (await w.mgr.rename(owner, "rs-b", "c"))["remote_session_id"] == "rs-c"
+    await w.mgr.end(agent, "rs-c", reason="ended_by_agent")
+    assert w.mgr.list_for(A) == []

@@ -474,3 +474,97 @@ def test_agent_send_never_creates_remote_sent(app: TestClient) -> None:
         assert r.status_code == 202
         sent = _payload(_recv_until(ws_src, "remote.sent"))
         assert sent["text"] == "genuine"
+
+
+def _mint(app: TestClient, aid: str, label: str, by: str = ADMIN) -> str:
+    if by == ADMIN:
+        r = app.post(f"/v1/accounts/{aid}/tokens", json={"label": label}, headers=_h(by))
+    else:  # an account token mints a child token for its own account
+        r = app.post("/v1/me/tokens", json={"label": label}, headers=_h(by))
+    assert r.status_code in (200, 201), r.text
+    return str(r.json()["token"])
+
+
+def test_control_rule_per_route_and_token(app: TestClient) -> None:
+    """remote_owner: every session; registering token: its own; sibling, child
+    (minted by the registering token) and unknown tokens: 403 with the fix."""
+    aid, agent_tok, _ = _account(app)
+    owner = _owner_token(app, aid)
+    sibling = _mint(app, aid, "sibling")
+    child = _mint(app, aid, "child", by=agent_tok)
+    stranger = _mint(app, _account(app, "bob")[0], "bob-tok")
+    reg = _reg(app, agent_tok, name="mine")
+    with _ws(app, reg):
+        pass
+
+    def calls(sess: str) -> dict[str, Any]:
+        return {
+            "rename": lambda t: app.patch(f"{BASE}/{sess}", headers=_h(t), json={"new_id": "x1"}),
+            "transcript": lambda t: app.get(f"{BASE}/{sess}/transcript", headers=_h(t)),
+            "permissions": lambda t: app.get(f"{BASE}/{sess}/permissions", headers=_h(t)),
+            "end": lambda t: app.delete(f"{BASE}/{sess}", headers=_h(t)),
+        }
+
+    for who in (sibling, child):
+        for name, call in calls("rs-mine").items():
+            r = call(who)
+            assert r.status_code == 403, (name, r.text)
+            err = r.json()["error"]
+            assert err["code"] == "permission_forbidden"
+            assert "remote_owner" in err["message"] and "registered" in err["message"]
+    # no token, a wrong token, another account's token
+    for name, call in calls("rs-mine").items():
+        assert call("sw_nope").status_code == 401, name
+        assert call(stranger).status_code == 404, name
+    # the list stays open to every account token
+    for who in (sibling, child, agent_tok, owner):
+        ids = app.get("/v1/me/remote-sessions", headers=_h(who)).json()["remote_sessions"]
+        assert [e["remote_session_id"] for e in ids] == ["rs-mine"]
+    # the registering token controls its own session
+    assert app.get(f"{BASE}/rs-mine/transcript", headers=_h(agent_tok)).status_code == 200
+    assert app.get(f"{BASE}/rs-mine/permissions", headers=_h(agent_tok)).status_code == 200
+    # the owner controls it too
+    assert app.get(f"{BASE}/rs-mine/transcript", headers=_h(owner)).status_code == 200
+    assert app.get(f"{BASE}/rs-mine/permissions", headers=_h(owner)).status_code == 200
+    r = app.patch(f"{BASE}/rs-mine", headers=_h(agent_tok), json={"new_id": "agent-named"})
+    assert r.status_code == 200
+    r = app.patch(f"{BASE}/rs-agent-named", headers=_h(owner), json={"new_id": "owner-named"})
+    assert r.status_code == 200
+    # still the same registering token afterwards
+    assert app.delete(f"{BASE}/rs-owner-named", headers=_h(agent_tok)).status_code == 204
+
+
+def test_end_by_an_agent_token_is_not_recorded_as_the_owner(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    owner = _owner_token(app, aid)
+    _reg(app, agent_tok, name="a")
+    _reg(app, agent_tok, name="b")
+    seen: list[dict[str, Any]] = []
+    from sessionweave.remote_sessions import RemoteSessionManager
+    orig = RemoteSessionManager._end
+
+    async def spy(self: Any, rec: Any, reason: str) -> None:
+        seen.append({"rsid": rec.rsid, "reason": reason})
+        await orig(self, rec, reason)
+
+    RemoteSessionManager._end = spy  # type: ignore[method-assign]
+    try:
+        assert app.delete(f"{BASE}/rs-a", headers=_h(agent_tok)).status_code == 204
+        assert app.delete(f"{BASE}/rs-b", headers=_h(owner)).status_code == 204
+    finally:
+        RemoteSessionManager._end = orig  # type: ignore[method-assign]
+    assert seen == [{"rsid": "rs-a", "reason": "ended_by_agent"},
+                    {"rsid": "rs-b", "reason": "ended_by_owner"}]
+
+
+def test_a_rotated_token_cannot_act_until_the_plugin_registers_again(
+        app: TestClient) -> None:
+    aid, old_tok, _ = _account(app)
+    reg = _reg(app, old_tok, name="mine")
+    new_tok = _mint(app, aid, "rotated")
+    assert app.get(f"{BASE}/rs-mine/transcript", headers=_h(new_tok)).status_code == 403
+    again = app.post(BASE, headers=_h(new_tok), json={
+        "runtime": "claude", "agent_label": "claude@box", "machine": "box",
+        "reclaim_token": reg["reclaim_token"]})
+    assert again.status_code == 201, again.text
+    assert app.get(f"{BASE}/rs-mine/transcript", headers=_h(new_tok)).status_code == 200
