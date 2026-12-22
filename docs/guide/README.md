@@ -3733,8 +3733,9 @@ Cockpit and `@rs-` works in opencode and pi. In Claude Code:
 
 pi asks for a permission on every tool except reads.
 
-What has been seen working live: Claude Code following the conversation, its commands and sending
-with `@`. Its inbound messages and permission relay were simulated only, never seen live.
+What has been seen working live: Claude Code (with channels allowed by the organization) following
+the conversation, its commands, receiving messages, `@` between two sessions, and tool approvals
+answered remotely.
 opencode with a real model and pi with a scripted local model ran end to end in the distributed test.
 
 A normal account token is still an account token: besides its own remote sessions it keeps the
