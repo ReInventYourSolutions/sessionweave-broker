@@ -350,8 +350,9 @@ class RemoteSessionManager:
             raise
         # A revoke (or disable) may have landed while the session was being opened:
         # then the placeholder is gone, or the token is no longer usable.
-        if self._by_id.get((account_id, rsid)) is not placeholder or not await self._usable(
-                account_id, token_id):
+        usable = await self._usable(account_id, token_id)
+        # From here to the inserts below there is no await: a revoke cannot slip in.
+        if self._by_id.get((account_id, rsid)) is not placeholder or not usable:
             if self._by_id.get((account_id, rsid)) is placeholder:
                 del self._by_id[(account_id, rsid)]
             with contextlib.suppress(Exception):
@@ -385,9 +386,14 @@ class RemoteSessionManager:
         old_data = self._event_data(rec)
         sid, participant_id, token = await self._open_session(
             rec.account_id, rec.rsid, runtime, label)
-        if self._by_id.get(key) is not rec or rec.session_id != old_sid:
+        usable = await self._usable(rec.account_id, token_id)
+        # No await from this check to the swap below.
+        if self._by_id.get(key) is not rec or rec.session_id != old_sid or not usable:
             with contextlib.suppress(Exception):
                 await self._registry.end_session(sid, "remote_session_register_failed")
+            if not usable:
+                raise ToolError(ErrorCode.INVALID_ACCOUNT_TOKEN,
+                                "the account token was revoked or expired during registration")
             raise ToolError(ErrorCode.REMOTE_SESSION_ID_TAKEN,
                             f"{rec.rsid} was just taken")
         # Synchronous swap: no await until the record is consistent again.
