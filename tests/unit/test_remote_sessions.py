@@ -935,35 +935,66 @@ async def test_token_revoked_just_before_the_placeholder_is_also_refused(w: _Wor
     await w.reg(name="fine")  # a registration without a token id is not checked
 
 
-async def test_revoke_landing_while_the_token_is_checked_inserts_nothing(w: _World) -> None:
-    """The token check awaits; a revoke that lands during it must not be overwritten
-    by the registration filling the record in afterwards (first registration)."""
-    async def usable_but_revoked_meanwhile(account_id: str, token_id: str | None) -> bool:
-        await w.mgr.end_for_token(account_id, "tok_agent", "token_revoked")
-        return True  # the check itself had said yes
+async def _revoke_at(w: _World, where: str, token_id: str) -> None:
+    """Make ``token_id`` get revoked at ``where``: "open" (while the backing session is
+    created), "check" (during the post-registration token check, which still answers
+    yes: a stale result) or "swap" (right after the record was bound, in the started
+    event)."""
+    revoked: set[str] = set()
 
-    w.mgr._usable = usable_but_revoked_meanwhile  # type: ignore[method-assign]
+    async def check(account_id: str, tid: str) -> bool:
+        return tid not in revoked
+
+    w.mgr.token_check = check
+
+    async def revoke() -> None:
+        revoked.add(token_id)
+        await w.mgr.end_for_token(A, token_id, "token_revoked")
+
+    if where == "open":
+        async def hook() -> None:
+            await revoke()
+
+        _slow_registry(w, hook)
+    elif where == "check":
+        async def stale(account_id: str, tid: str | None) -> bool:
+            await revoke()
+            return True
+
+        w.mgr._usable = stale  # type: ignore[method-assign, assignment]
+    else:
+        real_emit = w.mgr._emit
+
+        async def emit(account_id: str, kind: str, data: dict[str, Any]) -> None:
+            await real_emit(account_id, kind, data)
+            if kind == "remote_session.started":
+                await revoke()
+
+        w.mgr._emit = emit  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("where", ["open", "check", "swap"])
+async def test_revoke_during_a_first_registration_returns_no_credential(
+        w: _World, where: str) -> None:
+    await _revoke_at(w, where, "tok_agent")
     with pytest.raises(ToolError) as exc:
         await w.reg(name="mine", token_id="tok_agent")
     assert _code(exc) is ErrorCode.INVALID_ACCOUNT_TOKEN
-    assert not w.mgr._by_id and not w.mgr._by_token and not w.mgr._reclaim
-    assert not w.registry._sessions
-
-
-async def test_revoke_landing_while_the_token_is_checked_on_a_resume(w: _World) -> None:
-    first = await w.reg(name="mine", token_id="tok_agent")
-    calls = {"n": 0}
-
-    async def usable_but_revoked_meanwhile(account_id: str, token_id: str | None) -> bool:
-        calls["n"] += 1
-        await w.mgr.end_for_token(account_id, "tok_agent", "token_revoked")
-        return True
-
-    w.mgr._usable = usable_but_revoked_meanwhile  # type: ignore[method-assign]
-    with pytest.raises(ToolError):
-        await w.reg(name="mine", token_id="tok_agent",
-                    reclaim_token=first["reclaim_token"])
-    assert calls["n"] == 1
     assert not w.mgr._by_id and not w.mgr._by_token
-    assert w.mgr.plugin_principal(first["participant_token"]) is None
+    assert w.mgr.list_for(A) == []
     assert not w.registry._sessions
+
+
+@pytest.mark.parametrize("who", ["same", "other"])
+@pytest.mark.parametrize("where", ["open", "check", "swap"])
+async def test_revoke_during_a_resume_returns_no_credential(
+        w: _World, where: str, who: str) -> None:
+    first = await w.reg(name="mine", token_id="tok_a")
+    new_token = "tok_a" if who == "same" else "tok_b"
+    await _revoke_at(w, where, new_token)
+    with pytest.raises(ToolError):
+        await w.reg(name="mine", token_id=new_token, reclaim_token=first["reclaim_token"])
+    assert not w.mgr._by_token or all(
+        r.registered_by != new_token for r in w.mgr._by_token.values())
+    assert w.mgr.plugin_principal(first["participant_token"]) is None
+    assert [r for r in w.mgr._by_id.values() if r.registered_by == new_token] == []

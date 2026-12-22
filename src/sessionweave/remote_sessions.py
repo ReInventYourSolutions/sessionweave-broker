@@ -76,6 +76,11 @@ def _not_found(what: str = "remote session") -> ToolError:
     return ToolError(ErrorCode.REMOTE_SESSION_NOT_FOUND, f"no such {what}")
 
 
+def _revoked_during_registration() -> ToolError:
+    return ToolError(ErrorCode.INVALID_ACCOUNT_TOKEN,
+                     "the account token was revoked or expired during registration")
+
+
 def _invalid(message: str) -> ToolError:
     return ToolError(ErrorCode.INVALID_REQUEST, message)
 
@@ -349,16 +354,11 @@ class RemoteSessionManager:
             self._by_id.pop((account_id, rsid), None)
             raise
         # A revoke (or disable) may have landed while the session was being opened:
-        # then the placeholder is gone, or the token is no longer usable.
-        usable = await self._usable(account_id, token_id)
-        # From here to the inserts below there is no await: a revoke cannot slip in.
-        if self._by_id.get((account_id, rsid)) is not placeholder or not usable:
-            if self._by_id.get((account_id, rsid)) is placeholder:
-                del self._by_id[(account_id, rsid)]
+        # then the placeholder is gone. No await from this check to the inserts.
+        if self._by_id.get((account_id, rsid)) is not placeholder:
             with contextlib.suppress(Exception):
                 await self._registry.end_session(sid, "remote_session_register_failed")
-            raise ToolError(ErrorCode.INVALID_ACCOUNT_TOKEN,
-                            "the account token was revoked or expired during registration")
+            raise _revoked_during_registration()
         placeholder.session_id = sid
         placeholder.participant_id = participant_id
         placeholder.token_hash = hash_token(token)
@@ -366,11 +366,23 @@ class RemoteSessionManager:
         self._reclaim[reclaim_hash] = _Reclaim(account_id, rsid)
         self._ensure_sweeper()
         await self._emit(account_id, "remote_session.started", self._event_data(placeholder))
+        await self._confirm_token(placeholder, sid, token_id)
         return {
             "remote_session_id": rsid, "session_id": sid,
             "participant_id": participant_id, "participant_token": token,
             "reclaim_token": reclaim_token,
         }
+
+    async def _confirm_token(self, rec: _Remote, sid: str, token_id: str | None) -> None:
+        """After the record is bound to ``token_id``: check the token once more. A revoke
+        before this sees it; one after is matched by ``end_for_token`` (the record now
+        carries the token). Nothing is returned to a revoked token."""
+        usable = await self._usable(rec.account_id, token_id)
+        if not usable or self._by_id.get((rec.account_id, rec.rsid)) is not rec \
+                or rec.session_id != sid:
+            if rec.session_id == sid:
+                await self._end(rec, "token_revoked")
+            raise _revoked_during_registration()
 
     async def _rebind(
         self, rec: _Remote, runtime: str, label: str, machine: str, inbound: bool,
@@ -386,14 +398,10 @@ class RemoteSessionManager:
         old_data = self._event_data(rec)
         sid, participant_id, token = await self._open_session(
             rec.account_id, rec.rsid, runtime, label)
-        usable = await self._usable(rec.account_id, token_id)
         # No await from this check to the swap below.
-        if self._by_id.get(key) is not rec or rec.session_id != old_sid or not usable:
+        if self._by_id.get(key) is not rec or rec.session_id != old_sid:
             with contextlib.suppress(Exception):
                 await self._registry.end_session(sid, "remote_session_register_failed")
-            if not usable:
-                raise ToolError(ErrorCode.INVALID_ACCOUNT_TOKEN,
-                                "the account token was revoked or expired during registration")
             raise ToolError(ErrorCode.REMOTE_SESSION_ID_TAKEN,
                             f"{rec.rsid} was just taken")
         # Synchronous swap: no await until the record is consistent again.
@@ -419,6 +427,7 @@ class RemoteSessionManager:
         await self._emit(rec.account_id, "remote_session.ended",
                          {**old_data, "reason": "reclaimed"})
         await self._emit(rec.account_id, "remote_session.started", self._event_data(rec))
+        await self._confirm_token(rec, sid, token_id)
         return {
             "remote_session_id": rec.rsid, "session_id": sid,
             "participant_id": participant_id, "participant_token": token,
