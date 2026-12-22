@@ -8,7 +8,7 @@ This guide is for:
   including a **coordinator** that discovers and launches agents through launchers.
 
 Everything here works with the broker alone: no Cockpit or Runner is required. Versions
-this guide was written against: **broker 0.39.1** (`sessionweave-broker`), **SDK 0.16.0** (`sessionweave-sdk`). The
+this guide was written against: **broker 0.40.0** (`sessionweave-broker`), **SDK 0.17.0** (`sessionweave-sdk`). The
 OpenAPI spec the broker serves at `/api` stays the reference for request and answer
 details. The broker's [security notes](../security.md) and
 [development notes](../development.md) are separate documents.
@@ -134,7 +134,7 @@ participants and exits; the process exit code is `-SIGTERM`, which is expected.
 ### 2.3 Docker
 
 ```bash
-docker run --rm -p 8765:8765 ghcr.io/reinventyoursolutions/sessionweave-broker:v0.39.1
+docker run --rm -p 8765:8765 ghcr.io/reinventyoursolutions/sessionweave-broker:v0.40.0
 ```
 
 The image runs as `nobody` (uid 65534) and starts
@@ -155,7 +155,7 @@ services:
     volumes: [broker-data:/data]
 
   broker:
-    image: ghcr.io/reinventyoursolutions/sessionweave-broker:v0.39.1
+    image: ghcr.io/reinventyoursolutions/sessionweave-broker:v0.40.0
     depends_on:
       broker-init: {condition: service_completed_successfully}
     restart: unless-stopped
@@ -3733,8 +3733,9 @@ Cockpit and `@rs-` works in opencode and pi. In Claude Code:
 
 pi asks for a permission on every tool except reads.
 
-What has been seen working live: Claude Code following the conversation, its commands and sending
-with `@`. Its inbound messages and permission relay were simulated only, never seen live.
+What has been seen working live: Claude Code (with channels allowed by the organization) following
+the conversation, its commands, receiving messages, `@` between two sessions, and tool approvals
+answered remotely.
 opencode with a real model and pi with a scripted local model ran end to end in the distributed test.
 
 A normal account token is still an account token: besides its own remote sessions it keeps the

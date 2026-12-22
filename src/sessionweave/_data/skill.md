@@ -1288,8 +1288,8 @@ but channels blocked by the organization: the plugin cannot know in advance; the
 the message (202), Claude Code drops it, and the plugin posts a warning note in the transcript
 (it is a warning, not a verdict). Started with the flag and allowed: messages arrive.
 
-Seen working live: Claude Code following, its commands and sending with `@`. **Not** seen live:
-its inbound messages and permission relay (simulated only). opencode with a real model and pi
+Seen working live: Claude Code (channels allowed by the organization) following, its commands,
+inbound messages, `@` between two sessions and permission relay. opencode with a real model and pi
 with a scripted local model ran end to end in the distributed test. Do not claim more than
 this: never tell the user that Cockpit messages "work" on Claude Code unless the channel flag
 was used and no "blocked by org policy" banner appeared.

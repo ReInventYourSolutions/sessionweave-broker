@@ -5,6 +5,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-22
+
 ### Added
 
 - **Remote session control.** The broker keeps a RAM registry of remote sessions (`rs-` IDs
