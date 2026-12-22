@@ -121,12 +121,13 @@ def test_check_requires_provenance_for_every_file(monkeypatch: pytest.MonkeyPatc
         guard.check("sessionweave-sdk", req, REPO, "release.yml")
 
 
-def test_pyproject_sdk_range_accepts_0_13_to_0_16(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pyproject_sdk_range_accepts_0_13_to_0_17(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(Path(__file__).resolve().parents[2])
     req = guard.requirement_from_pyproject("sessionweave-sdk")
-    assert str(req.specifier) == "<0.17,>=0.13.0"
-    assert req.specifier.contains("0.13.0") and req.specifier.contains("0.16.0")
-    assert not req.specifier.contains("0.17.0") and not req.specifier.contains("0.12.9")
+    assert str(req.specifier) == "<0.18,>=0.13.0"
+    assert req.specifier.contains("0.13.0") and req.specifier.contains("0.17.0")
+    assert not req.specifier.contains("0.18.0") and not req.specifier.contains("0.12.9")
     releases = {"0.13.0": [{"yanked": False}], "0.15.0": [{"yanked": False}],
-                "0.16.0": [{"yanked": False}], "0.17.0": [{"yanked": False}]}
-    assert guard.newest_satisfying(releases, req.specifier) == "0.16.0"
+                "0.16.0": [{"yanked": False}], "0.17.0": [{"yanked": False}],
+                "0.18.0": [{"yanked": False}]}
+    assert guard.newest_satisfying(releases, req.specifier) == "0.17.0"

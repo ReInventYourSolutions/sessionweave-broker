@@ -653,7 +653,7 @@ should not emit them.
 - **Python SDK**:
 
   ```bash
-  pip install 'sessionweave-sdk>=0.16.0,<0.17'
+  pip install 'sessionweave-sdk>=0.16.0,<0.18'
   ```
 
   ```python

@@ -59,6 +59,10 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 - Participant skill 0.30.0: §4.11 rewritten short (4-step quick path, per-runtime table with the honest Claude Code
   channel/org-policy limit, control rule, token rotation, `/sessionweave:remote` alias); security rules unchanged.
 
+### Dependencies
+
+- Accepts `sessionweave-sdk` 0.17.x (`>=0.13.0,<0.18`).
+
 ## [0.39.1] - 2026-12-09
 
 ### Fixed
