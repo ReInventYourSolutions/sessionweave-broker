@@ -3721,6 +3721,7 @@ paths:
     post:
       tags: [me]
       summary: Mint another token for the calling account
+      description: With `revoke_token_id` it also replaces a token; replacing a `remote_owner` token needs the admin or a `remote_owner` token (403 `permission_forbidden`, nothing is minted). `remote_owner: true` needs the same.
       security: [{ accountAuth: [] }]
       requestBody:
         required: true
@@ -3760,7 +3761,7 @@ paths:
     delete:
       tags: [me]
       summary: Revoke one of the calling account's tokens
-      description: A token id of another account answers 404 `token_not_found`.
+      description: A token id of another account answers 404 `token_not_found`. Revoking the token that registered a remote session ends that remote session. A token with `remote_owner` (the Cockpit's) can be revoked only by the admin or another `remote_owner` token (403 `permission_forbidden`).
       security: [{ accountAuth: [] }]
       responses:
         '204':
@@ -3769,7 +3770,7 @@ paths:
           description: invalid_account_token
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403':
-          description: network_not_approved (an account token used here is not approved for the caller network)
+          description: network_not_approved (an account token used here is not approved for the caller network), or permission_forbidden (revoking a remote_owner token without being the admin or a remote_owner token)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
           description: token_not_found
@@ -3804,7 +3805,7 @@ paths:
           description: invalid_account_token
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403':
-          description: network_not_approved (an account token used here is not approved for the caller network)
+          description: network_not_approved (an account token used here is not approved for the caller network), or permission_forbidden (revoking a remote_owner token without being the admin or a remote_owner token)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '429':
           description: rate_limited (too many failed attempts from this source IP)
@@ -3902,7 +3903,7 @@ paths:
     put:
       tags: [accounts]
       summary: Change a token's network policy and/or approved networks
-      description: Narrowing the policy or removing a network closes firehose streams opened with the token from addresses that are no longer allowed.
+      description: Narrowing the policy or removing a network closes firehose streams opened with the token from addresses that are no longer allowed. Changing the networks of a `remote_owner` token needs the admin or another `remote_owner` token (403 `permission_forbidden`).
       security: [{ adminAuth: [] }]
       requestBody:
         required: true
@@ -3966,7 +3967,7 @@ paths:
     post:
       tags: [accounts]
       summary: Approve a pending network approval
-      description: Adds the IP or its network to the token's approved networks and returns the token's networks. Another account's approval is 404.
+      description: Adds the IP or its network to the token's approved networks and returns the token's networks. Another account's approval is 404. Approving a network for a `remote_owner` token needs the admin or another `remote_owner` token (403 `permission_forbidden`).
       security: [{ adminAuth: [] }]
       requestBody:
         required: true
@@ -4039,7 +4040,7 @@ paths:
           description: invalid_account_token
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403':
-          description: network_not_approved (this account token is not approved for the caller network)
+          description: network_not_approved (this account token is not approved for the caller network), or permission_forbidden (the token is a remote_owner token and the caller is neither the admin nor a remote_owner token)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
           description: token_not_found
@@ -4071,7 +4072,7 @@ paths:
           description: invalid_request
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403':
-          description: network_not_approved (this account token is not approved for the caller network)
+          description: network_not_approved (this account token is not approved for the caller network), or permission_forbidden (the token is a remote_owner token and the caller is neither the admin nor a remote_owner token)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
           description: token_not_found
@@ -4132,7 +4133,7 @@ paths:
           description: invalid_request
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403':
-          description: network_not_approved (this account token is not approved for the caller network)
+          description: network_not_approved (this account token is not approved for the caller network), or permission_forbidden (approving for a remote_owner token without being the admin or a remote_owner token)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
           description: approval_not_found

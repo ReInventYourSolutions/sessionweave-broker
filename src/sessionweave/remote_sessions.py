@@ -286,6 +286,15 @@ class RemoteSessionManager:
         return await self._create(account_id, rsid, runtime, label, machine,
                                   inbound, permissions, now, token_id)
 
+    async def _usable(self, account_id: str, token_id: str | None) -> bool:
+        if self.token_check is None or token_id is None:
+            return True
+        try:
+            return await self.token_check(account_id, token_id)
+        except Exception:
+            log.exception("could not check the registering token")
+            return True
+
     def _session_overrides(self) -> dict[str, Any]:
         """The broker session must outlive the remote grace: its generic
         participant grace would otherwise evict the plugin first."""
@@ -339,6 +348,16 @@ class RemoteSessionManager:
         except BaseException:
             self._by_id.pop((account_id, rsid), None)
             raise
+        # A revoke (or disable) may have landed while the session was being opened:
+        # then the placeholder is gone, or the token is no longer usable.
+        if self._by_id.get((account_id, rsid)) is not placeholder or not await self._usable(
+                account_id, token_id):
+            if self._by_id.get((account_id, rsid)) is placeholder:
+                del self._by_id[(account_id, rsid)]
+            with contextlib.suppress(Exception):
+                await self._registry.end_session(sid, "remote_session_register_failed")
+            raise ToolError(ErrorCode.INVALID_ACCOUNT_TOKEN,
+                            "the account token was revoked or expired during registration")
         placeholder.session_id = sid
         placeholder.participant_id = participant_id
         placeholder.token_hash = hash_token(token)

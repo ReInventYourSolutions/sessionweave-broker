@@ -486,7 +486,7 @@ With one valid account token you manage the account's other tokens yourself (bro
 - Network policies and approvals: `account_token_networks` (read, or change
   `network_policy` / `approved_networks`), `account_approvals`, `account_approve`,
   `account_deny`. A token refused with `network_not_approved` leaves a pending approval
-  that another token of the account (or the admin) approves.
+  that another token of the account (or the admin) approves (for a `remote_owner` token only the admin or another `remote_owner` token can: 403 `permission_forbidden` otherwise).
 - The broker operator has the same tools for every account with the admin token:
   `admin_accounts`, `admin_account`, `admin_token_create`, `admin_token_revoke`,
   `admin_token_networks`, `admin_approvals`, `admin_approve`, `admin_deny`. Use them
@@ -1330,7 +1330,7 @@ the Cockpit's token (`token-create --remote-owner`); never put that one on the a
 and an agent's token cannot mint one. After a token rotation the new token cannot act for
 sessions the old one registered until the plugin registers again (restart or resume). Revoking
 the registering token, or disabling the account, ends its remote sessions at once; an expired
-token does within 30 seconds.
+token does within about 35 seconds.
 
 **Peer messages.** `@rs-<id> text` at the start of a prompt (typed by the user) sends to
 another remote session of the same account. A message that reaches you is wrapped as:

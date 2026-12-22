@@ -1633,8 +1633,10 @@ def _build_fastmcp(
     Without network_policy and approved_networks it only reads; with either
     it changes that setting (approved_networks replaces the whole list; []
     clears it). Live streams opened from addresses no longer allowed are
-    cut. Returns {"network_policy", "approved_networks"}. Same as REST
-    GET/PUT /v1/me/tokens/{token_id}/networks. Errors: token_not_found,
+    cut. Returns {"network_policy", "approved_networks"}. Changing a remote_owner
+    token needs the admin or another remote_owner token. Same as REST
+    GET/PUT /v1/me/tokens/{token_id}/networks. Errors: permission_forbidden
+    (changing a remote_owner token without remote_owner), token_not_found,
     invalid_request (bad policy or network), plus those of account_me.
     """
         store, auth = await _self_auth(account_token, ctx)
@@ -1675,9 +1677,10 @@ def _build_fastmcp(
     "network": its /24 or /64).
 
     Returns the token's {"network_policy", "approved_networks"} after the
-    change. Same as REST POST /v1/me/network-approvals/{id}/approve.
-    Errors: approval_not_found, invalid_request (bad scope), plus those of
-    account_me.
+    change. Approving for a remote_owner token needs the admin or another
+    remote_owner token. Same as REST POST /v1/me/network-approvals/{id}/approve.
+    Errors: permission_forbidden (that case), approval_not_found, invalid_request
+    (bad scope), plus those of account_me.
     """
         store, auth = await _self_auth(account_token, ctx)
         return await accounts_api.approve(

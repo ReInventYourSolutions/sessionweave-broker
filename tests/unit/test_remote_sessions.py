@@ -907,3 +907,29 @@ async def test_ending_expires_pending_permissions_and_reasons(w: _World) -> None
     del out2
     reasons = [d["reason"] for _a, k, d in w.account_events if k == "remote_session.ended"]
     assert reasons == ["token_revoked", "account_disabled"]
+
+
+async def test_revoke_during_a_first_registration_leaves_nothing_behind(w: _World) -> None:
+    async def revoke_now() -> None:
+        await w.mgr.end_for_token(A, "tok_agent", "token_revoked")
+
+    _slow_registry(w, revoke_now)
+    with pytest.raises(ToolError) as exc:
+        await w.reg(name="mine", token_id="tok_agent")
+    assert _code(exc) is ErrorCode.INVALID_ACCOUNT_TOKEN
+    assert not w.mgr._by_id and not w.mgr._by_token
+    assert w.mgr.list_for(A) == []
+    assert not [1 for _a, k, _d in w.account_events if k == "remote_session.started"]
+    assert not w.registry._sessions  # the backing session was cleaned up
+
+
+async def test_token_revoked_just_before_the_placeholder_is_also_refused(w: _World) -> None:
+    async def check(account_id: str, token_id: str) -> bool:
+        return False
+
+    w.mgr.token_check = check
+    with pytest.raises(ToolError) as exc:
+        await w.reg(name="mine", token_id="tok_agent")
+    assert _code(exc) is ErrorCode.INVALID_ACCOUNT_TOKEN
+    assert not w.mgr._by_id and not w.registry._sessions
+    await w.reg(name="fine")  # a registration without a token id is not checked

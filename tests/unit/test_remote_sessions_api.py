@@ -816,3 +816,55 @@ def test_agent_tokens_cannot_revoke_or_loosen_the_owner_token(app: TestClient) -
 def _token_id(app: TestClient, tok: str, label: str) -> str:
     toks = app.get("/v1/me/tokens", headers=_h(tok)).json()["tokens"]
     return str(next(t["token_id"] for t in toks if t["label"] == label))
+
+
+async def test_agent_token_cannot_approve_a_network_for_the_owner_token(
+        tmp_path: Path) -> None:
+    import time
+
+    from sessionweave import accounts_api
+    from sessionweave.account_events import Origin
+    from sessionweave.accounts import AccountStore
+    from sessionweave.errors import ErrorCode, ToolError
+    from sessionweave.persistence import PersistenceStore
+
+    db = PersistenceStore(str(tmp_path / "ap.db"))
+    await db.init(pool_size=2)
+    store = AccountStore(db)
+    acc = await store.create("Alice")
+    owner_tok, owner_meta = await store.create_token(
+        acc.account_id, "cockpit", remote_owner=True, network_policy="approved_only",
+        approved_networks=["10.9.9.0/24"])
+    plain_tok, plain_meta = await store.create_token(
+        acc.account_id, "plain", network_policy="approved_only",
+        approved_networks=["10.9.9.0/24"])
+    origin = Origin("203.0.113.5", "test")
+    now = int(time.time() * 1000)
+    for tok in (owner_tok, plain_tok):
+        res = await store.authenticate(tok, now, origin)
+        assert res.refusal == "network"
+    pending = {p["token_id"]: p["approval_id"] for p in await store.list_approvals(acc.account_id)}
+    assert set(pending) == {owner_meta.token_id, plain_meta.token_id}
+    # an agent's token (no remote_owner) cannot approve a network for the owner's token...
+    with pytest.raises(ToolError) as exc:
+        await accounts_api.approve(
+            store, acc.account_id, pending[owner_meta.token_id], {"scope": "ip"},
+            by="self", origin=origin, caller_remote_owner=False)
+    assert exc.value.code is ErrorCode.PERMISSION_FORBIDDEN
+    # ...but can for a normal one, and a remote_owner caller or the admin can for either
+    await accounts_api.approve(
+        store, acc.account_id, pending[plain_meta.token_id], {"scope": "ip"},
+        by="self", origin=origin, caller_remote_owner=False)
+    await accounts_api.approve(
+        store, acc.account_id, pending[owner_meta.token_id], {"scope": "ip"},
+        by="self", origin=origin, caller_remote_owner=True)
+    await db.close()
+
+
+def test_deleting_the_account_ends_its_remote_sessions(app: TestClient) -> None:
+    aid, agent_tok, _ = _account(app)
+    mine = _reg(app, agent_tok, name="mine")
+    r = app.delete(f"/v1/accounts/{aid}", headers=_admin_h())
+    assert r.status_code in (200, 204), r.text
+    assert app.post(f"{BASE}/rs-mine/transcript", headers=_h(mine["participant_token"]),
+                    json={"entries": [{"role": "note", "text": "x"}]}).status_code in (401, 404)

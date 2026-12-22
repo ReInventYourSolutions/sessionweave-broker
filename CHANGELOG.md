@@ -52,9 +52,10 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   start and the one rule; `--remote-owner` help describes it as the Cockpit's token.
 - Revoking the token that registered a remote session, or disabling or deleting the account, ends its remote sessions at
   once (reasons `token_revoked`, `account_disabled`; credential and WebSocket dead, pending permission prompts expire); an
-  expired token does within 30 s (`token_expired`). Only the admin or a `remote_owner` token may revoke, replace
+  expired token does within about 35 s (`token_expired`). Only the admin or a `remote_owner` token may revoke, replace
   (`revoke_token_id`), change the networks of, or approve a network for a `remote_owner` token (403 otherwise).
-  The `/openapi.yaml` of the previous commit did not parse; fixed, with a test that parses it (dev dependency `pyyaml`).
+  A test now parses `openapi.yaml` and the served copy (dev dependency `pyyaml`). A revoke or disable that lands while a
+  plugin registers for the first time refuses the registration (401) and cleans up its session.
 - Participant skill 0.30.0: §4.11 rewritten short (4-step quick path, per-runtime table with the honest Claude Code
   channel/org-policy limit, control rule, token rotation, `/sessionweave:remote` alias); security rules unchanged.
 

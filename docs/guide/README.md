@@ -816,7 +816,8 @@ Set them at mint time (`network_policy`, `approved_networks`) or later with
 A use from an unapproved network is refused with **403 `network_not_approved`** and
 records a **pending approval** (`approval_id`, `token_id`, `ip`, `client`; 24 h; at most
 10 per token; repeated attempts from the same address reuse it). The account owner (with
-another valid token) or the admin approves it, with `scope` `ip` (/32 or /128) or
+another valid token) or the admin approves it (for a `remote_owner` token only the admin or another
+`remote_owner` token can; 403 `permission_forbidden` otherwise), with `scope` `ip` (/32 or /128) or
 `network` (/24 or /64), or denies it.
 
 The check applies to **every** use of an account token: session creation, `/v1/me`,
@@ -2332,9 +2333,10 @@ be used from that address (scope "ip") or its whole network (scope
 "network": its /24 or /64).
 
 Returns the token's {"network_policy", "approved_networks"} after the
-change. Same as REST POST /v1/me/network-approvals/{id}/approve.
-Errors: approval_not_found, invalid_request (bad scope), plus those of
-account_me.
+change. Approving for a remote_owner token needs the admin or another
+remote_owner token. Same as REST POST /v1/me/network-approvals/{id}/approve.
+Errors: permission_forbidden (that case), approval_not_found, invalid_request
+(bad scope), plus those of account_me.
 
 #### `account_deny`
 
@@ -2418,8 +2420,10 @@ Show or change where one of your account's tokens may be used from.
 Without network_policy and approved_networks it only reads; with either
 it changes that setting (approved_networks replaces the whole list; []
 clears it). Live streams opened from addresses no longer allowed are
-cut. Returns {"network_policy", "approved_networks"}. Same as REST
-GET/PUT /v1/me/tokens/{token_id}/networks. Errors: token_not_found,
+cut. Returns {"network_policy", "approved_networks"}. Changing a remote_owner
+token needs the admin or another remote_owner token. Same as REST
+GET/PUT /v1/me/tokens/{token_id}/networks. Errors: permission_forbidden
+(changing a remote_owner token without remote_owner), token_not_found,
 invalid_request (bad policy or network), plus those of account_me.
 
 #### `account_token_revoke`
@@ -3745,7 +3749,7 @@ for sessions the old one registered until the plugin registers again (restart or
 Revoking the token that registered a remote session, or disabling or deleting the account, ends
 those remote sessions at once (reasons `token_revoked`, `account_disabled`): the plugin's
 credential and WebSocket die, pending permission prompts expire, a send gets 404. A token that
-expires has the same effect within 30 seconds (reason `token_expired`).
+expires has the same effect within about 35 seconds (reason `token_expired`).
 
 Reference:
 
@@ -3893,7 +3897,7 @@ text}`, `remote.permission_answer`, `remote.renamed` `{remote_session_id}` and `
 writes `@rs-x ...` in that sender's chat (a Cockpit send with `from`; `text` redacted and cut
 to 1000 characters; no action is requested, and a peer send by the agent itself is not echoed).
 Account events to
-the owner: `remote_session.started`, `.ended` (with `reason`: `ended_by_plugin`, `ended_by_owner`, `ended_by_agent`, `offline`, `session_gone`, `token_revoked`, `token_expired`, `account_disabled`), `.renamed` (with `previous_id`)
+the owner: `remote_session.started`, `.ended` (with `reason`: `ended_by_plugin`, `ended_by_owner`, `ended_by_agent`, `offline`, `session_gone`, `reclaimed`, `token_revoked`, `token_expired`, `account_disabled`), `.renamed` (with `previous_id`)
 `{remote_session_id, runtime, machine}` (no internal `session_id`: account events reach every token of the account), and `.permission`.
 
 ### 20.6 From the SDK
