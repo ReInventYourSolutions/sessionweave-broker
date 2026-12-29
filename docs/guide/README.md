@@ -8,7 +8,7 @@ This guide is for:
   including a **coordinator** that discovers and launches agents through launchers.
 
 Everything here works with the broker alone: no Cockpit or Runner is required. Versions
-this guide was written against: **broker 0.40.0** (`sessionweave-broker`), **SDK 0.17.0** (`sessionweave-sdk`). The
+this guide was written against: **broker 0.40.1** (`sessionweave-broker`), **SDK 0.17.0** (`sessionweave-sdk`). The
 OpenAPI spec the broker serves at `/api` stays the reference for request and answer
 details. The broker's [security notes](../security.md) and
 [development notes](../development.md) are separate documents.
@@ -134,7 +134,7 @@ participants and exits; the process exit code is `-SIGTERM`, which is expected.
 ### 2.3 Docker
 
 ```bash
-docker run --rm -p 8765:8765 ghcr.io/reinventyoursolutions/sessionweave-broker:v0.40.0
+docker run --rm -p 8765:8765 ghcr.io/reinventyoursolutions/sessionweave-broker:v0.40.1
 ```
 
 The image runs as `nobody` (uid 65534) and starts
@@ -155,7 +155,7 @@ services:
     volumes: [broker-data:/data]
 
   broker:
-    image: ghcr.io/reinventyoursolutions/sessionweave-broker:v0.40.0
+    image: ghcr.io/reinventyoursolutions/sessionweave-broker:v0.40.1
     depends_on:
       broker-init: {condition: service_completed_successfully}
     restart: unless-stopped
@@ -3703,13 +3703,7 @@ account event.
 
 1. Install the plugin from [sessionweave-plugins](https://github.com/ReInventYourSolutions/sessionweave-plugins):
    - Claude Code: `/plugin marketplace add ReInventYourSolutions/sessionweave-plugins`, then `/plugin install sessionweave@sessionweave`.
-   - opencode (the npm packages are not published, so install from a clone):
-     ```sh
-     git clone --depth 1 https://github.com/ReInventYourSolutions/sessionweave-plugins ~/.sessionweave/plugins && (cd ~/.sessionweave/plugins && npm ci --omit=dev)
-     mkdir -p ~/.config/opencode/plugins
-     echo "export { default } from \"$HOME/.sessionweave/plugins/packages/opencode/src/plugin.ts\";" > ~/.config/opencode/plugins/sessionweave.ts
-     ```
-     then restart opencode.
+   - opencode: `opencode plugin add @sessionweave/opencode`, then restart opencode.
    - pi: `pi install git:github.com/ReInventYourSolutions/sessionweave-plugins`, then `/reload`.
 2. In the Cockpit open **Remote sessions → Connect an agent** and paste the line it gives
    you into a terminal on that machine. It writes `~/.sessionweave/remote/config.json`
