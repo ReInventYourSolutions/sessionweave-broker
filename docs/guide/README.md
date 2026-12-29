@@ -3703,13 +3703,7 @@ account event.
 
 1. Install the plugin from [sessionweave-plugins](https://github.com/ReInventYourSolutions/sessionweave-plugins):
    - Claude Code: `/plugin marketplace add ReInventYourSolutions/sessionweave-plugins`, then `/plugin install sessionweave@sessionweave`.
-   - opencode (the npm packages are not published, so install from a clone):
-     ```sh
-     git clone --depth 1 https://github.com/ReInventYourSolutions/sessionweave-plugins ~/.sessionweave/plugins && (cd ~/.sessionweave/plugins && npm ci --omit=dev)
-     mkdir -p ~/.config/opencode/plugins
-     echo "export { default } from \"$HOME/.sessionweave/plugins/packages/opencode/src/plugin.ts\";" > ~/.config/opencode/plugins/sessionweave.ts
-     ```
-     then restart opencode.
+   - opencode: `opencode plugin add @sessionweave/opencode`, then restart opencode.
    - pi: `pi install git:github.com/ReInventYourSolutions/sessionweave-plugins`, then `/reload`.
 2. In the Cockpit open **Remote sessions → Connect an agent** and paste the line it gives
    you into a terminal on that machine. It writes `~/.sessionweave/remote/config.json`
