@@ -5,6 +5,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+## [0.40.1] - 2026-12-29
+
 ### Changed
 
 - Skill (0.30.1) and guide §20: the opencode plugin installs from npm (`opencode plugin add @sessionweave/opencode`) instead of a Git clone.
