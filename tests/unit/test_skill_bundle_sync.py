@@ -188,3 +188,94 @@ def test_skill_names_every_registered_mcp_tool() -> None:
     tools = asyncio.run(_build_fastmcp(MagicMock(), HandleRegistry()).list_tools())
     missing = sorted(t.name for t in tools if f"`{t.name}`" not in text)
     assert missing == [], f"tools the skill never names: {missing}"
+
+
+SETUP_CMD = "npx -y @sessionweave/setup"
+PUBLIC_BROKER = "https://broker.sessionweave.com"
+
+
+def _reference(name: str) -> str:
+    path = _broker_root() / "src" / "sessionweave" / "_data" / "skill_references" / name
+    return path.read_text(encoding="utf-8")
+
+
+def _set_up_section() -> str:
+    text = _reference("setup.md")
+    found = re.search(r"^## Set up this machine\n.*?(?=^## )", text, flags=re.M | re.S)
+    assert found is not None
+    return found.group(0)
+
+
+def test_set_up_this_machine_is_one_step_from_the_start_page() -> None:
+    row = [line for line in _start_page().splitlines() if "Set up this machine" in line]
+    assert len(row) == 1 and row[0].startswith("|")
+    assert f"{SETUP_CMD} login --broker {PUBLIC_BROKER}" in row[0]
+    assert "](references/setup.md#set-up-this-machine)" in row[0]
+    first_heading = re.search(r"^## .+$", _reference("setup.md"), flags=re.M)
+    assert first_heading is not None and first_heading.group(0) == "## Set up this machine"
+
+
+def test_set_up_commands_are_the_setup_commands() -> None:
+    section = _set_up_section()
+    commands = re.findall(rf"^{re.escape(SETUP_CMD)} (.+)$", section, flags=re.M)
+    broker = f"--broker {PUBLIC_BROKER}"
+    assert set(commands) == {
+        f"login {broker}",
+        f'login {broker} --name "<account name>"',
+        f"login {broker} --replace",
+        f"login {broker} --token-stdin",
+        "login --wait",
+        "login --confirm",
+        "login --confirm --replace",
+        "login --reject",
+        "plugin claude --yes",
+        "plugin opencode --yes",
+        "plugin pi --yes",
+    }
+    # The restart lines of the setup command, for when it prints "Already installed."
+    for line in [
+        "claude --resume <session id> --dangerously-load-development-channels "
+        "plugin:sessionweave@sessionweave",
+        "/sessionweave:remote",
+        "/remote-session-control",
+        "/reload",
+    ]:
+        assert line in section, line
+    for code in range(5):
+        assert re.search(rf"^\| {code} \|", section, flags=re.M), code
+
+
+def test_set_up_leaves_the_decisions_to_the_user() -> None:
+    text = " ".join(re.sub(r"^> ", "", _set_up_section(), flags=re.M).split())
+    assert (
+        "Approved for the account <account>. If that is yours, shall I finish and install the "
+        "SessionWeave plugin for <runtime>, so this conversation can be woken remotely?" in text
+    )
+    assert "Never ask the user to paste a token into the chat" in text
+    assert "do not open it yourself" in text
+    assert "revoke the pasted token" in text
+    assert "Node 22" in text
+
+
+def test_no_copyable_command_has_punctuation_glued_to_it() -> None:
+    for name in ("setup.md", "remote-control.md"):
+        prose = re.sub(r"^ *```.*?^ *```", "", _reference(name), flags=re.M | re.S)
+        glued = re.findall(r"`(?:npx|claude|/)[^`\n]*`[.,;:!?)]", prose)
+        if name == "setup.md":
+            end = prose.index("## 8.")
+            glued = [g for g in glued if g in prose[:end]]
+        else:
+            quick = prose[prose.index("**Quick path**"):prose.index("**What works")]
+            glued = [g for g in glued if g in quick]
+        assert glued == [], (name, glued)
+
+
+def test_only_the_development_channels_form_is_offered() -> None:
+    """``--channels`` needs an allowlisting that no run has confirmed."""
+    assert "--channels plugin:" not in _bundled_text()
+
+
+def test_remote_control_quick_path_uses_the_set_up_section() -> None:
+    text = _reference("remote-control.md")
+    quick = text[text.index("**Quick path**"):text.index("**What works")]
+    assert "](setup.md#set-up-this-machine)" in quick
