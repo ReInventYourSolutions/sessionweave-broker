@@ -101,7 +101,8 @@ first, then wait again, also after a timed-out answer. On an error
 answer do not spin: see [troubleshooting.md](references/troubleshooting.md).
 
 - `command.received`: do the work in `payload`, then respond (step 4). If a `halt` arrives too, hold the command:
-  neither start nor answer it until `continue`, and then only if `expires_at` has not passed.
+  neither start nor answer it until `continue`, and then only if `expires_at` has not passed. A `redirect` also ends
+  the pause: its instructions decide whether you still do it; if not, answer `"error"` with a short reason.
 - `command.cancelled`: stop that command and do not respond.
 - `supervisor.note`: act on its `kind` (step 5). `session.ended`: stop; do not leave.
 
@@ -129,8 +130,8 @@ curl -sS -X POST "$RELAY/v1/sessions/$SID/commands/$CID/responses" \
   changes ([§4.6](references/leaving-and-journal.md#46-working-lean-journal-cache-undo)), reply to the note with
   an `outcome`, stay paused.
 
-One long step (a sleep, a build) hides a `halt`: run it in the background or split it, and check for notes
-meanwhile, with the same wait and `-d '{"names":["supervisor.note"],"timeout_seconds":0}'`.
+During a long task, check for notes between its steps. One long step (a sleep, a build) hides a `halt`: run
+it in the background or split it, and check meanwhile, with the same wait and `-d '{"names":["supervisor.note"],"timeout_seconds":0}'`.
 
 To answer a note: `POST $RELAY/v1/sessions/$SID/supervisor/notes/$NOTE_ID/replies` (`NOTE_ID` is
 `payload.note_id`), same two headers as above, body `{"message":"…"}`; after an `undo` add

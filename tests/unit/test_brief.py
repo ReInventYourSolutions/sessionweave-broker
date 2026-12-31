@@ -71,7 +71,7 @@ def test_join_example_uses_the_purpose_role_and_capabilities():
 
 def test_join_example_with_a_single_available_role():
     out = _render({"available_roles": ["solver"]})
-    assert '{"role": "solver", "capabilities": []}' in out
+    assert '{"role": "solver", "capabilities": ["respond"]}' in out
 
 
 def test_join_example_with_several_roles_names_no_fixed_role():
@@ -163,7 +163,7 @@ def test_brief_reads_available_roles_given_as_objects() -> None:
     assert '{"role": "solver", "capabilities": ["math"]}' in out
     assert "available roles: `solver` — pick one." in out
     out = _render({"available_roles": [{"role": "solver", "description": "solves"}]})
-    assert '{"role": "solver", "capabilities": []}' in out
+    assert '{"role": "solver", "capabilities": ["respond"]}' in out
     out = _render({"available_roles": [{"role": "a"}, "b"]})
     assert "available roles: `a`, `b` — pick one." in out
     assert '"role": "<role the purpose asks for>", "capabilities": ["respond"]' in out
@@ -172,8 +172,14 @@ def test_brief_reads_available_roles_given_as_objects() -> None:
 def test_brief_ignores_malformed_available_roles() -> None:
     bad: list[Any] = [7, None, ["x"], {"name": "zzz"}, {"role": 7}, ""]
     out = _render({"available_roles": [*bad, {"role": "solver", "capabilities": "nope"}]})
-    assert '{"role": "solver", "capabilities": []}' in out
+    assert '{"role": "solver", "capabilities": ["respond"]}' in out
     assert "available roles: `solver` — pick one." in out
+    mixed = [7, "math", None, {"zzz": 1}, ["x"]]
+    out = _render({"available_roles": [{"role": "solver", "capabilities": mixed}]})
+    assert '{"role": "solver", "capabilities": ["math"]}' in out
+    assert "zzz" not in out
+    out = _render({"available_roles": [{"role": "solver", "capabilities": [7]}]})
+    assert '{"role": "solver", "capabilities": ["respond"]}' in out
     for roles in (bad, "solver"):
         out = _render({"available_roles": roles})
         assert "available roles" not in out

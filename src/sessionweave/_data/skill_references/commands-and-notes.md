@@ -83,7 +83,8 @@ A supervisor, the session creator or the relay admin steers participants with
 
 A command already in your inbox when a `halt` arrives: hold it, neither start nor answer it, and
 handle it after `continue` if its `expires_at` has not passed (past it, an answer gets
-`command_not_found`). A `continue` after an `undo` means go on with new work: never redo what you
+`command_not_found`). A `redirect` also ends the pause: the new instructions decide whether a held
+command is still done; if it is not, answer it with status `"error"` and a short reason. A `continue` after an `undo` means go on with new work: never redo what you
 reverted.
 
 **Pause state.** When a `halt` is ordered, the relay marks you
