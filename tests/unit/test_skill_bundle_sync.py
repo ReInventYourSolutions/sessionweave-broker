@@ -8,13 +8,43 @@ when the canonical source is absent (e.g. an sdist built without ``skills/``).
 """
 from __future__ import annotations
 
+import importlib.util
+import re
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 
 def _broker_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
+
+
+def _bundled_text() -> str:
+    """The bundled start page plus all bundled references."""
+    data = _broker_root() / "src" / "sessionweave" / "_data"
+    files = [data / "skill.md", *sorted((data / "skill_references").glob("*.md"))]
+    return "\n".join(f.read_text(encoding="utf-8") for f in files)
+
+
+def _anchors(md: str) -> set[str]:
+    """GitHub-style anchors of the headings, ignoring fenced code blocks."""
+    prose = re.sub(r"^ *```.*?^ *```", "", md, flags=re.M | re.S)
+    return {
+        re.sub(r"[^\w\- ]", "", h.strip().lower()).replace(" ", "-")
+        for h in re.findall(r"^#{1,6} (.+)$", prose, flags=re.M)
+    }
+
+
+def _sync_script() -> ModuleType:
+    path = _broker_root() / "scripts" / "sync_skill.py"
+    if not path.exists():
+        pytest.skip("sync script not present (isolated build)")
+    spec = importlib.util.spec_from_file_location("sync_skill", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_bundled_skill_matches_canonical_source() -> None:
@@ -30,11 +60,55 @@ def test_bundled_skill_matches_canonical_source() -> None:
     )
 
 
+def test_bundled_references_match_canonical() -> None:
+    bundled = _broker_root() / "src" / "sessionweave" / "_data" / "skill_references"
+    canonical = _broker_root() / "skills" / "sessionweave-participant" / "references"
+    if not canonical.parent.exists():
+        pytest.skip("canonical skill source not present (isolated build)")
+    ours = {p.name: p.read_bytes() for p in bundled.glob("*")}
+    theirs = {p.name: p.read_bytes() for p in canonical.glob("*")}
+    assert set(ours) == set(theirs), "run python scripts/sync_skill.py"
+    assert ours == theirs, "run python scripts/sync_skill.py"
+
+
+def test_every_reference_link_resolves() -> None:
+    skill = _broker_root() / "skills" / "sessionweave-participant"
+    if not skill.exists():
+        pytest.skip("canonical skill source not present (isolated build)")
+    broken = []
+    for source in [skill / "SKILL.md", *sorted((skill / "references").glob("*.md"))]:
+        for link in re.findall(r"\]\(([^)\s]+)\)", source.read_text(encoding="utf-8")):
+            path, _, anchor = link.partition("#")
+            if "://" in path or (path and not path.endswith(".md")):
+                continue
+            target = (source.parent / path).resolve() if path else source
+            if not target.is_file() or (
+                anchor and anchor not in _anchors(target.read_text(encoding="utf-8"))
+            ):
+                broken.append(f"{source.name}: {link}")
+    assert broken == []
+
+
+def test_sync_script_copies_and_deletes_stale_references(tmp_path: Path) -> None:
+    sync_skill = _sync_script()
+    source, data = tmp_path / "skill", tmp_path / "_data"
+    (source / "references").mkdir(parents=True)
+    (data / "skill_references").mkdir(parents=True)
+    (source / "SKILL.md").write_text("start")
+    (source / "references" / "a.md").write_text("a")
+    (data / "skill_references" / "gone.md").write_text("old")
+
+    assert sync_skill.main(["--check"], source=source, data=data) == 1
+    assert not (data / "skill.md").exists()  # --check writes nothing
+    assert sync_skill.main([], source=source, data=data) == 0
+    assert (data / "skill.md").read_text() == "start"
+    assert [p.name for p in (data / "skill_references").iterdir()] == ["a.md"]
+    assert sync_skill.main(["--check"], source=source, data=data) == 0
+
+
 def test_skill_states_the_note_reply_and_leave_rules() -> None:
     """Live-test findings: reply only when needed, never leave once removed."""
-    text = (
-        _broker_root() / "src" / "sessionweave" / "_data" / "skill.md"
-    ).read_text(encoding="utf-8")
+    text = _bundled_text()
     assert "Do not reply to `halt`, `continue` or `redirect` just to acknowledge" in text
     assert "Always reply to a private note" in text
     assert "reaches every participant" in text
@@ -50,9 +124,7 @@ def test_skill_names_every_registered_mcp_tool() -> None:
     from sessionweave.mcp_adapter import HandleRegistry
     from sessionweave.server import _build_fastmcp
 
-    text = (
-        _broker_root() / "src" / "sessionweave" / "_data" / "skill.md"
-    ).read_text(encoding="utf-8")
+    text = _bundled_text()
     tools = asyncio.run(_build_fastmcp(MagicMock(), HandleRegistry()).list_tools())
     missing = sorted(t.name for t in tools if f"`{t.name}`" not in text)
     assert missing == [], f"tools the skill never names: {missing}"

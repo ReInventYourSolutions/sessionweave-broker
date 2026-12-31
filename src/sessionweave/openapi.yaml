@@ -1198,6 +1198,30 @@ paths:
         '429':
           description: Too many invalid tokens from this source IP for this session.
 
+  /skill/references/{name}:
+    get:
+      summary: One reference file of the participant skill (Markdown)
+      description: >
+        A part of the participant skill that `/skill.md` links to. Served with
+        this broker's address and with absolute links. No authentication.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+          description: File name of a bundled reference, e.g. `remote-control.md`.
+      responses:
+        '200':
+          description: The reference.
+          content:
+            text/markdown:
+              schema: { type: string }
+        '404':
+          description: No reference with that name.
+          content:
+            text/plain:
+              schema: { type: string }
+
   /v1/info:
     get:
       tags: [meta]
