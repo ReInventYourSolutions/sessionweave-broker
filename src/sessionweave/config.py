@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
-from typing import Any
+from ipaddress import IPv4Network, IPv6Network, ip_network
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from sessionweave.errors import ErrorCode, ToolError
 
@@ -429,3 +431,76 @@ def remote_session_settings(env: Mapping[str, str]) -> RemoteSessionSettings:
         offline_grace_s=read("SW_REMOTE_OFFLINE_GRACE_S", 120, 5, 3600),
         permission_ttl_s=read("SW_REMOTE_PERMISSION_TTL_S", 600, 30, 86400),
     )
+
+
+@dataclass(frozen=True)
+class DeviceLoginSettings:
+    """The browser login of a machine and the automatic activation."""
+
+    login_url: str | None = None
+    auto_networks: tuple[IPv4Network | IPv6Network, ...] = ()
+    auto_names: Literal["new-names", "any-name"] = "new-names"
+
+
+def device_login_settings(env: Mapping[str, str]) -> DeviceLoginSettings:
+    """``SW_LOGIN_URL`` (the Cockpit page where a user approves a machine),
+    ``SW_AUTO_ACTIVATE_NETWORKS`` (comma-separated CIDRs whose machines need no
+    administrator; empty = off) and ``SW_AUTO_ACTIVATE_NAMES`` (``new-names``,
+    the default, or ``any-name``). Unlike the other settings, an invalid value
+    raises: a mistyped network must not turn into a silent default."""
+    raw_names = env.get("SW_AUTO_ACTIVATE_NAMES", "").strip() or "new-names"
+    names: Literal["new-names", "any-name"] = "new-names"
+    if raw_names == "any-name":
+        names = "any-name"
+    elif raw_names != "new-names":
+        raise ToolError(
+            ErrorCode.INVALID_CONFIG, "SW_AUTO_ACTIVATE_NAMES must be new-names or any-name"
+        )
+    networks = _auto_networks(env.get("SW_AUTO_ACTIVATE_NETWORKS", ""))
+    if networks and not env.get("SW_PERSISTENCE_DB_PATH", ""):
+        raise ToolError(
+            ErrorCode.INVALID_CONFIG,
+            "SW_AUTO_ACTIVATE_NETWORKS needs SW_PERSISTENCE_DB_PATH",
+        )
+    return DeviceLoginSettings(_login_url(env.get("SW_LOGIN_URL", "").strip()), networks, names)
+
+
+def _auto_networks(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:
+    networks: list[IPv4Network | IPv6Network] = []
+    for entry in (e.strip() for e in raw.split(",")):
+        if not entry:
+            continue
+        try:
+            net = ip_network(entry)
+        except ValueError as e:
+            raise ToolError(
+                ErrorCode.INVALID_CONFIG,
+                f"SW_AUTO_ACTIVATE_NETWORKS: {entry!r} is not a network: {e}",
+            ) from e
+        # Wider than any private range: a mistake, not a choice.
+        if net.prefixlen < (8 if net.version == 4 else 7):
+            raise ToolError(
+                ErrorCode.INVALID_CONFIG, f"SW_AUTO_ACTIVATE_NETWORKS: {entry!r} is too wide"
+            )
+        networks.append(net)
+    return tuple(networks)
+
+
+def _login_url(url: str) -> str | None:
+    if not url:
+        return None
+    # The value is never echoed: it may carry a password.
+    invalid = ToolError(
+        ErrorCode.INVALID_CONFIG,
+        "SW_LOGIN_URL must be an http(s) URL with a host and no user, query or fragment",
+    )
+    if not url.isprintable() or any(c.isspace() or c in "?#" for c in url):
+        raise invalid
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # raises on a port that is not one
+    except ValueError:
+        raise invalid from None
+    if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+        raise invalid
+    return url

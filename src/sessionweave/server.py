@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -40,7 +41,11 @@ from sessionweave.brief import BriefUpgrades
 from sessionweave.composer import PRUNE_INTERVAL_MS as COMPOSITION_PRUNE_INTERVAL_MS
 from sessionweave.compositions import CompositionStore
 from sessionweave.compositions_api import routes as compositions_routes
-from sessionweave.config import load_deployment_defaults
+from sessionweave.config import (
+    DeviceLoginSettings,
+    device_login_settings,
+    load_deployment_defaults,
+)
 from sessionweave.connections import ConnectionManager
 from sessionweave.cors import CORSConfig
 from sessionweave.errors import ErrorCode, ToolError
@@ -2867,6 +2872,7 @@ def build_app() -> Starlette:
     """Build the Starlette app exposing the MCP endpoint and health probes."""
     creation_mode = session_creation_mode(os.environ)
     deps_cfg = load_deployment_defaults(os.environ)
+    login_cfg = device_login_settings(os.environ)
     # sse_starlette logs every SSE chunk at DEBUG, i.e. whole MCP tool answers,
     # which carry one-time secrets (minted account tokens, session tokens).
     # aiosqlite logs every statement with its parameters at DEBUG (submitted
@@ -2893,6 +2899,7 @@ def build_app() -> Starlette:
         admin_token=admin_token,
     )
     tool_deps.session_creation = creation_mode
+    tool_deps.device_login_settings = login_cfg
     tool_deps.account_max_sessions = account_max_sessions()
     tool_deps.account_max_tokens = account_max_tokens()
 
@@ -2933,6 +2940,10 @@ def build_app() -> Starlette:
         # monitors and SDK clients can poll this; a change means the
         # relay has restarted and any in-memory state they remember
         # (seq cursors, participant_ids) is gone. See #65.
+        # A login needs the database and someone (or something) to approve it.
+        device_login = tool_deps.broker_id is not None and (
+            admin_token is not None or bool(login_cfg.auto_networks)
+        )
         return JSONResponse(
             {
                 "name": "sessionweave",
@@ -2941,6 +2952,10 @@ def build_app() -> Starlette:
                 "auth_model": "scoped-tokens-v1",
                 "relay_epoch": relay_epoch,
                 "session_creation": creation_mode,
+                # The Cockpit page where a user approves a machine's login, and
+                # this broker's lasting id (null without a persistence DB).
+                "login_url": login_cfg.login_url if device_login else None,
+                "broker_id": tool_deps.broker_id,
                 "transports": ["mcp", "http", "ws"],
                 "capabilities": {
                     "firehose": True,
@@ -2954,6 +2969,8 @@ def build_app() -> Starlette:
                     "launcher_protocol": PROTOCOL_VERSION,
                     # Composed sessions (they need the persistence DB).
                     "compositions": tool_deps.compositions.available,
+                    # A machine can ask for a login that a user approves.
+                    "device_login": device_login,
                 },
             }
         )
@@ -3036,6 +3053,9 @@ def build_app() -> Starlette:
                     metrics.session_stranded_recovered_total.inc()
             # Hand store to registry
             registry._store = store
+            tool_deps.broker_id = await store.meta_get_or_create(
+                "broker_id", lambda: f"brk_{secrets.token_hex(8)}"
+            )
             events = EventLog(store)
             tool_deps.accounts = AccountStore(store, events=events)
             tool_deps.events = events
@@ -3140,6 +3160,7 @@ def build_app() -> Starlette:
         )
     if admin_token is None:
         logging.getLogger(__name__).info("admin access disabled")
+    _warn_auto_activation(login_cfg, os.environ.get("SW_FORWARDED_ALLOW_IPS", ""))
     app.state.supervisor_rate = note_limiter
     app.state.public_base_url = os.environ.get("SW_PUBLIC_BASE_URL", "").rstrip("/") or None
     app.state.brief_upgrades = BriefUpgrades(
@@ -3148,6 +3169,38 @@ def build_app() -> Starlette:
         runner_install_url=os.environ.get("SW_RUNNER_INSTALL_URL", ""),
     )
     return app
+
+
+def _warn_auto_activation(cfg: DeviceLoginSettings, forwarded_allow_ips: str) -> None:
+    """Say at startup who gets an account without an administrator."""
+    if not cfg.auto_networks:
+        return
+    log = logging.getLogger(__name__)
+    networks = ", ".join(str(n) for n in cfg.auto_networks)
+    if cfg.login_url is not None:
+        log.warning(
+            "automatic activation is ON for %s: accounts requested by a Cockpit at these "
+            "addresses are active at once; names are not used because SW_LOGIN_URL is set",
+            networks,
+        )
+    elif cfg.auto_names == "new-names":
+        log.warning(
+            "automatic activation is ON (new-names) for %s: anyone on these networks gets "
+            "an active account by choosing a new name, without an administrator",
+            networks,
+        )
+    else:
+        log.warning(
+            "automatic activation is ON (any-name) for %s: the account name works as the "
+            "only credential. Anyone on these networks who knows or guesses a name gets an "
+            "ordinary token of that account",
+            networks,
+        )
+    if forwarded_allow_ips == "*":
+        log.warning(
+            "automatic activation will never apply to requests that came through a proxy, "
+            "because SW_FORWARDED_ALLOW_IPS is *"
+        )
 
 
 def _env_int(name: str, default: int, *, lo: int, hi: int) -> int:

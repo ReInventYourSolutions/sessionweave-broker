@@ -49,7 +49,7 @@ async def test_init_idempotent(tmp_path: Path) -> None:
         _n_row = await cur.fetchone()
     assert _n_row is not None
     (n,) = _n_row
-    assert n == 10
+    assert n == 11
     await s2.close()
 
 
@@ -117,3 +117,17 @@ async def test_delete_session(store: PersistenceStore) -> None:
     assert await store.exists("s_d") is True
     await store.delete_session("s_d")
     assert await store.exists("s_d") is False
+
+
+@pytest.mark.asyncio
+async def test_meta_get_or_create_keeps_the_first_value(tmp_path: Path) -> None:
+    p = str(tmp_path / "meta.db")
+    s1 = PersistenceStore(p)
+    await s1.init(pool_size=1)
+    assert await s1.meta_get_or_create("broker_id", lambda: "one") == "one"
+    assert await s1.meta_get_or_create("broker_id", lambda: "two") == "one"
+    await s1.close()
+    s2 = PersistenceStore(p)
+    await s2.init(pool_size=1)
+    assert await s2.meta_get_or_create("broker_id", lambda: "three") == "one"
+    await s2.close()

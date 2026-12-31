@@ -1274,6 +1274,19 @@ paths:
                       open_deploy: { type: boolean, description: "Open mode with a persistence DB: /v1/launchers... deploy, browse and process routes need no credential" }
                       launcher_protocol: { type: integer, description: "The launcher protocol version the broker speaks (2)" }
                       compositions: { type: boolean, description: "Composed sessions are available (/v1/compositions...; they need the persistence DB)" }
+                      device_login: { type: boolean, description: "A machine can ask for a login that is approved in a browser or automatically (a persistence DB, and an admin token or automatic activation)" }
+                  login_url:
+                    type: string
+                    nullable: true
+                    description: |
+                      `SW_LOGIN_URL`, the Cockpit page where a user approves a
+                      machine; null when unset or `device_login` is false.
+                  broker_id:
+                    type: string
+                    nullable: true
+                    description: |
+                      `brk_` and 16 hex characters, created once and kept in
+                      the database; null without a persistence DB.
                   session_creation:
                     type: string
                     enum: [open, account]

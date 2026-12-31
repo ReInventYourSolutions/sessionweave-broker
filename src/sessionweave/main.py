@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import argparse
 import os
+from typing import Any
 
 import uvicorn
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from sessionweave.access_log_filter import install_uvicorn_log_filters
 from sessionweave.logging_setup import setup_file_logging
+from sessionweave.proxy_trust import PeerTrustMiddleware
 from sessionweave.server import build_app
 
 
@@ -53,14 +56,19 @@ def cli() -> None:
     install_uvicorn_log_filters()
     if args.persistence_db_path is not None:
         os.environ["SW_PERSISTENCE_DB_PATH"] = args.persistence_db_path
+    # build_app() reads it too (its startup warnings).
+    allow = os.environ["SW_FORWARDED_ALLOW_IPS"] = args.forwarded_allow_ips
+    # uvicorn's proxy_headers, installed by hand so that the direct peer is
+    # recorded before the forwarded headers replace it.
+    broker: Any = build_app()  # uvicorn's ASGI types are narrower than Starlette's
+    app = PeerTrustMiddleware(ProxyHeadersMiddleware(broker, trusted_hosts=allow), allow)
     uvicorn.run(
-        build_app(),
+        app,
         host=args.host,
         port=args.port,
         log_level="info",
         log_config=None,
-        proxy_headers=True,
-        forwarded_allow_ips=args.forwarded_allow_ips,
+        proxy_headers=False,
     )
 
 

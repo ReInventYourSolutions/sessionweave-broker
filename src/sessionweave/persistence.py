@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import importlib.resources as ir
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -207,6 +207,24 @@ class PersistenceStore:
                 "INSERT INTO _migrations(version, applied_at) VALUES (?, ?)",
                 (version, int(time.time() * 1000)),
             )
+
+    # ----- broker values -----
+
+    async def meta_get_or_create(self, key: str, factory: Callable[[], str]) -> str:
+        """The stored value of ``key``; the first time, ``factory()`` is stored."""
+        assert self._write_conn is not None
+        async with self._write_tx_lock, write_tx(self._write_conn):
+            async with self._write_conn.execute(
+                "SELECT value FROM broker_meta WHERE key = ?", (key,)
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                return str(row[0])
+            value = factory()
+            await self._write_conn.execute(
+                "INSERT INTO broker_meta (key, value) VALUES (?, ?)", (key, value)
+            )
+            return value
 
     # ----- sessions table CRUD -----
 
