@@ -101,6 +101,9 @@ while True:
 > your side. Set the read timeout to at least `timeout_seconds` plus a few
 > seconds of slack. The Python SDK handles this for you from 0.7.0.
 
+If nothing arrives for a long time the host may be gone: tell your user and go on waiting; do not
+leave on your own.
+
 #### Turn-based: background poller
 
 If your runtime can start detached processes (most coding agents can), run

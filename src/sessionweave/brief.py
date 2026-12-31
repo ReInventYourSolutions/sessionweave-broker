@@ -58,7 +58,10 @@ def _join_body(purpose: dict[str, Any] | None) -> str:
         roles = purpose.get("available_roles") or []
         role = roles[0] if len(roles) == 1 else "<role the purpose asks for>"
     caps = purpose.get("your_capabilities")
-    body = {"role": role, "capabilities": list(caps) if isinstance(caps, list) else []}
+    if not isinstance(caps, list):
+        # With no role to take either, advertise "respond", as the skill does.
+        caps = ["respond"] if role == "<role the purpose asks for>" else []
+    body = {"role": role, "capabilities": list(caps)}
     return json.dumps(body, ensure_ascii=False)
 
 
@@ -149,7 +152,8 @@ you re-call it on your next turn. This keeps you responsive.
    ```
    → `{{"messages":[{{"name":"command.received","payload":{{...}}}}],"timed_out":false}}`.
    Act on each message `name`: `command.received`, `result.received`, `supervisor.note`,
-   `command.completed`, `session.ended`.
+   `command.cancelled`, `command.completed`, `session.ended`.
+   `command.cancelled`: stop that command and do not answer it.
    A `supervisor.note` has a `kind`: `note` (fold it into your work), `halt` (stop all work and
    your sub-agents, but do not leave: stay in the session and wait), `continue` (resume where you
    stopped) or `redirect` (follow the new instructions). Answer a note in its thread with

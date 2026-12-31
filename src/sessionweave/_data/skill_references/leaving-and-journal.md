@@ -26,6 +26,7 @@ Recommended shape (the relay only enforces a 4 KiB JSON cap):
 - `summary` — one line of plain English. What did you do? Did it work?
 - `rating` — integer 1..5, your subjective "how was the experience". Use it
   consistently so the host can spot bad patterns.
+  It rates the session as a whole.
 - `issues` — short strings: a race you observed, an ambiguous instruction in
   `purpose`, a tool that misbehaved. Empty list if none.
 - `metrics` — optional client-side counters. The host can compare them
@@ -69,6 +70,8 @@ create it yourself: mode 0700, empty `journal.jsonl`, `cache/`). Never share it.
 when your participation ends (session end, removal, leave).
 Before writing anything into it (also when `SW_SESSION_DIR` is set), create a `.gitignore`
 containing `*` there if it is missing, so that none of it is ever committed.
+`SW_SESSION_DIR` must be a private directory for this session, never a project directory: a `*`
+`.gitignore` is written there and the directory is deleted at the end.
 - `journal.jsonl` — append one JSON line **before** each change you make to the
   world (files, commands with effects, sub-agent actions too):
   `{"ts_ms":…,"trigger":{"command_id":…|"note_id":…},"op":"write_file","target":"path","reverse":<what undoes it>}`.

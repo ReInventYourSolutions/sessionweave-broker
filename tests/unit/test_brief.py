@@ -136,3 +136,22 @@ def test_brief_says_only_the_coordinator_requests_agents() -> None:
     out = _render({"kind": "demo"})
     assert "Only the session's coordinator" in out
     assert "ask it" in out
+
+
+def test_brief_says_what_to_do_with_a_cancelled_command() -> None:
+    out = _render({"kind": "demo"})
+    wait = out[out.index("**Wait for events"):out.index("**Respond to a command**")]
+    assert "`command.cancelled`" in wait
+    assert "stop that command and do not answer it" in wait
+
+
+def test_join_example_without_role_or_capabilities_offers_respond() -> None:
+    """Same default as the skill: an empty list matches no capability filter."""
+    for purpose in (None, {"kind": "demo"}, {"available_roles": ["a", "b"]}):
+        assert '"capabilities": ["respond"]' in _render(purpose)
+
+
+def test_join_example_keeps_what_the_purpose_gives() -> None:
+    assert '{"role": "O", "capabilities": []}' in _render({"your_role": "O"})
+    out = _render({"your_capabilities": ["review"]})
+    assert '"capabilities": ["review"]' in out

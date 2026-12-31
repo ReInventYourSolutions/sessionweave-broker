@@ -81,6 +81,11 @@ A supervisor, the session creator or the relay admin steers participants with
 | `redirect` | Apply the instructions in `message` to yourself and to your sub-agents from now on. It works whether you are paused or running; it replaces what you were doing. |
 | `undo` | Stop like `halt` (and stop sub-agents), then revert what `message` names, using your journal — see [§4.6](leaving-and-journal.md#46-working-lean-journal-cache-undo). Reply with an `outcome`, then stay paused until `continue` / `redirect`. |
 
+A command already in your inbox when a `halt` arrives: hold it, neither start nor answer it, and
+handle it after `continue` if its `expires_at` has not passed (past it, an answer gets
+`command_not_found`). A `continue` after an `undo` means go on with new work: never redo what you
+reverted.
+
 **Pause state.** When a `halt` is ordered, the relay marks you
 `supervision_state: "paused"` in every roster entry (`"active"` otherwise) and
 broadcasts `participant.updated`. While you are paused, commands addressed to
@@ -115,6 +120,9 @@ into the work in progress; on `halt` stop at once (and stop your sub-agents);
 on `redirect` switch to the new instructions; `continue` needs nothing while
 you are running.
 
+One long step (a sleep, a build) would hide a `halt` until it ends: run it in the background or
+split it, and check for notes meanwhile.
+
 **Reply in the thread — only when it is needed.** Participants cannot send
 orders, but they can answer a note. Every reply costs the readers tokens, so:
 
@@ -124,6 +132,8 @@ orders, but they can answer a note. Every reply costs the readers tokens, so:
 - Reply to a note sent to `all` only when you have something the supervisor or
   the other participants need: a question, a blocker, a result. A broadcast
   reply reaches every participant.
+- "Private note" means `kind: "note"`: a `halt`, `continue` or `redirect` is not answered even when
+  it is addressed only to you; an `undo` is always answered.
 
 | Transport | Call |
 |---|---|
