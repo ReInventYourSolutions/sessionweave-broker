@@ -13,6 +13,7 @@ import json
 import secrets
 import sqlite3
 import time
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -224,6 +225,13 @@ def _approval_not_found(approval_id: str) -> ToolError:
     return ToolError(ErrorCode.APPROVAL_NOT_FOUND, "unknown approval id")
 
 
+def _looks_like(name: str) -> str:
+    """``name`` as a person reads it: two names that are equal here can be taken
+    for one another."""
+    plain = unicodedata.normalize("NFKC", name).casefold()
+    return " ".join("".join(c for c in plain if unicodedata.category(c) != "Cf").split())
+
+
 def _name_taken(name: str) -> ToolError:
     return ToolError(ErrorCode.ACCOUNT_NAME_TAKEN, f"account name already in use: {name}")
 
@@ -258,7 +266,10 @@ class AccountStore:
         status: str = "active",
         contact: str | None = None,
         created_by: str = "admin",
+        distinct: bool = False,
     ) -> Account:
+        """A new account. With ``distinct``, its name may not even look like
+        another's (``account_name_taken``)."""
         _check_status(status)
         acc = Account(
             account_id="acc_" + secrets.token_hex(8),
@@ -270,6 +281,9 @@ class AccountStore:
         )
         conn = self._write_conn()
         async with self._store._write_tx_lock:
+            # Under the lock: of two look-alikes created together, one sees the other.
+            if distinct and await self.look_alikes(name):
+                raise _name_taken(name)
             try:
                 await conn.execute(
                     f"INSERT INTO accounts ({_ACCOUNT_COLS}) VALUES (?, ?, ?, ?, ?, ?)",
@@ -296,6 +310,11 @@ class AccountStore:
         ) as cur:
             row = await cur.fetchone()
         return None if row is None else Account(*row)
+
+    async def look_alikes(self, name: str) -> list[Account]:
+        """The accounts whose name reads like ``name``, the equal one included."""
+        form = _looks_like(name)
+        return [a for a in await self.list_accounts() if _looks_like(a.name) == form]
 
     async def list_accounts(self) -> list[Account]:
         async with self._read().execute(

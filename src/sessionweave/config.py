@@ -496,6 +496,9 @@ _PRIVATE_NETWORKS = tuple(ip_network(n) for n in (
 ))
 
 
+_MAPPED = IPv6Network("::ffff:0:0/96")
+
+
 def _check_trusted_proxies(forwarded_allow_ips: str) -> None:
     """Each trusted proxy may name any client, so no entry may be wider than the
     widest network one can list (public ranges: /24 and /48), and none may be of
@@ -514,8 +517,6 @@ def _check_trusted_proxies(forwarded_allow_ips: str) -> None:
             net = ip_network(entry, strict=False)
         except ValueError:
             continue  # empty, or a name: uvicorn never matches an address with it
-        if isinstance(net, IPv6Network) and net.network_address.ipv4_mapped is not None:
-            raise refuse(entry, "is IPv4-mapped: write it as IPv4")
         private = any(
             net.version == p.version and net.subnet_of(p)  # type: ignore[arg-type]
             for p in _PRIVATE_NETWORKS
@@ -524,6 +525,8 @@ def _check_trusted_proxies(forwarded_allow_ips: str) -> None:
         floor = (8 if v4 else 7) if private else (24 if v4 else 48)
         if net.prefixlen < floor:
             raise refuse(entry, "is too wide: list every proxy by its address")
+        if isinstance(net, IPv6Network) and net.overlaps(_MAPPED):
+            raise refuse(entry, "is or covers IPv4-mapped addresses: write it as IPv4")
 
 
 def _auto_networks(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:

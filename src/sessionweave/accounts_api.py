@@ -6,6 +6,7 @@ Self routes (``/v1/me...``) take an account token. Both answer 503
 """
 from __future__ import annotations
 
+import functools
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -500,14 +501,20 @@ async def create_account(request: Request) -> Response:
         created_by = body.get("created_by", "admin")
         if not isinstance(status, str) or not isinstance(created_by, str):
             raise _bad("status and created_by must be strings")
-        # "auto": active for a caller (the Cockpit) on a listed network.
+        # "auto": active for a caller (the Cockpit) on a listed network, unless the
+        # name only looks like one already there.
         auto = status == "auto"
         if auto:
             networks = deps.device_login_settings.auto_networks
             status = "active" if may_auto_approve(request.scope, networks) else "pending"
-        account = await store.create(
-            name, status=status, contact=_opt_str(body, "contact"), created_by=created_by
-        )
+        create = functools.partial(
+            store.create, name, contact=_opt_str(body, "contact"), created_by=created_by)
+        try:
+            account = await create(status=status, distinct=auto and status == "active")
+        except ToolError as exc:
+            if not auto or exc.code is not ErrorCode.ACCOUNT_NAME_TAKEN:
+                raise
+            account = await create(status="pending")  # an equal name is refused again
         if auto and account.status == "active":
             await emit_account_event(
                 deps, account.account_id, "account.auto_activated",

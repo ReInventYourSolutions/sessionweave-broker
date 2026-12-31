@@ -127,9 +127,8 @@ async def write_tx(
         raise
 
 
-# What may follow the last statement: space and comments (the semicolons of a
-# trailing comment leave it unfinished in the buffer).
-_ONLY_COMMENTS = re.compile(r"(?:\s|--[^\n]*|/\*(?:[^*]|\*(?!/))*\*/|;)*")
+# One pass, without backtracking: a comment starts in one way and ends in one way.
+_COMMENT = re.compile(r"--[^\n]*|/\*.*?(?:\*/|\Z)", re.DOTALL)
 
 
 def _statements(script: str) -> Iterator[str]:
@@ -143,7 +142,8 @@ def _statements(script: str) -> Iterator[str]:
         if sqlite3.complete_statement(buffer):
             yield buffer
             buffer = ""
-    if not _ONLY_COMMENTS.fullmatch(buffer + tail):
+    # A trailing comment's semicolons leave it unfinished in the buffer.
+    if _COMMENT.sub(" ", buffer + tail).replace(";", " ").strip():
         raise ValueError("a migration ends with a statement that has no semicolon")
 
 
