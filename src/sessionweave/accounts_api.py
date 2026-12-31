@@ -6,6 +6,7 @@ Self routes (``/v1/me...``) take an account token. Both answer 503
 """
 from __future__ import annotations
 
+import functools
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -17,6 +18,7 @@ from starlette.routing import Route
 from sessionweave.access import admin_matches
 from sessionweave.account_events import EventLog, Origin
 from sessionweave.accounts import Account, AccountStore, AccountToken, AuthResult
+from sessionweave.device_logins import ACCOUNT_NAME_RE
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.http_api import (
     _bearer,
@@ -500,14 +502,22 @@ async def create_account(request: Request) -> Response:
         created_by = body.get("created_by", "admin")
         if not isinstance(status, str) or not isinstance(created_by, str):
             raise _bad("status and created_by must be strings")
-        # "auto": active for a caller (the Cockpit) on a listed network.
+        # "auto": active for a caller (the Cockpit) on a listed network, for a plain
+        # name (as a device login's) that does not only look like one already there.
+        # Any script has too many ways to pass one name for another.
         auto = status == "auto"
         if auto:
             networks = deps.device_login_settings.auto_networks
-            status = "active" if may_auto_approve(request.scope, networks) else "pending"
-        account = await store.create(
-            name, status=status, contact=_opt_str(body, "contact"), created_by=created_by
-        )
+            listed = may_auto_approve(request.scope, networks)
+            status = "active" if listed and ACCOUNT_NAME_RE.fullmatch(name) else "pending"
+        create = functools.partial(
+            store.create, name, contact=_opt_str(body, "contact"), created_by=created_by)
+        try:
+            account = await create(status=status, distinct=auto and status == "active")
+        except ToolError as exc:
+            if not auto or exc.code is not ErrorCode.ACCOUNT_NAME_TAKEN:
+                raise
+            account = await create(status="pending")  # an equal name is refused again
         if auto and account.status == "active":
             await emit_account_event(
                 deps, account.account_id, "account.auto_activated",

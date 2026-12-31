@@ -56,7 +56,7 @@ CREATIONS_PER_MINUTE = 10
 POLLS_PER_MINUTE = 120
 AUTO_ATTEMPTS, AUTO_ATTEMPTS_WINDOW_S = 10, 600  # approved or not
 WRONG_CODES, WRONG_CODES_WINDOW_S = 30, 600
-_ACCOUNT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,63}")
+ACCOUNT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -112,8 +112,9 @@ def clean_text(value: Any, limit: int, field: str) -> str:
 def _account_name(value: Any) -> str | None:
     if value is None:
         return None
-    name = value.strip() if isinstance(value, str) else ""
-    if not _ACCOUNT_NAME_RE.fullmatch(name):
+    # Runs of whitespace are one space: "Bob  Smith" must not pass for another name.
+    name = " ".join(value.split()) if isinstance(value, str) else ""
+    if not ACCOUNT_NAME_RE.fullmatch(name):
         raise ToolError(
             ErrorCode.INVALID_REQUEST,
             "account_name must be 1-64 letters, digits, spaces or ._@- and start with a "
@@ -236,35 +237,47 @@ class DeviceLoginManager:
             "expires_in": lifetime, "interval": POLL_INTERVAL_S, "status": "pending",
         }
         if attempt and await self._auto_approve(request):
-            out.update(user_code=None, verification_url=None, status="approved")
+            out.update(
+                user_code=None, verification_url=None, status="approved",
+                expires_in=APPROVED_LIFETIME_S)
         return out
 
     async def _auto_approve(self, request: _Request) -> bool:
         """Approve ``request`` if its name may have a token without a person: a
         new name gets an account; an existing active one only with ``any-name``.
-        On any doubt or failure the request stays pending."""
+        A name that only looks like an account's, or that two accounts look like,
+        is never approved. On any doubt or failure the request stays pending."""
         store = self._store()
         level, name = self.settings.auto_names, request.account_name
         assert name is not None
         try:
-            account: Account | None = await store.find_by_name(name)
+            alike = await store.look_alikes(name)
+            account: Account | None = None
             made = False
             # A person may have decided while the database answered.
-            if account is None and request.state == "pending":
+            if not alike and request.state == "pending":
                 try:
-                    account = await store.create(name, created_by="auto")
+                    account = await store.create(name, created_by="auto", distinct=True)
                     made = True
                 except ToolError as exc:
                     if exc.code is not ErrorCode.ACCOUNT_NAME_TAKEN:
                         raise
-                    account = await store.find_by_name(name)  # someone else's, just now
+                    alike = await store.look_alikes(name)  # someone else's, just now
+            if not made:
+                account = await store.find_by_name(name)
+                if alike != [account]:
+                    if alike:
+                        logger.info(
+                            "device login not approved automatically: address=%s "
+                            "reason=a similar account name exists", request.ip)
+                    return False
             if account is None or account.status != "active":
                 return False
             if not made and level != "any-name":
                 return False
             await self._grant(
                 store, request, account.account_id, label="", owner_token_id=None,
-                by=f"auto:{level}", approver_ip=None)
+                by=f"auto:{level}", approver_ip=None, automatic=True)
         except ToolError as exc:
             logger.info(
                 "device login not approved automatically: address=%s reason=%s",
@@ -380,6 +393,7 @@ class DeviceLoginManager:
     async def _grant(
         self, store: AccountStore, request: _Request, account_id: str, *, label: str,
         owner_token_id: str | None, by: str, approver_ip: str | None,
+        automatic: bool = False,
     ) -> None:
         """Turn a pending request into an approved one of an active account, if
         it still is pending and the account has room; record it."""
@@ -413,8 +427,10 @@ class DeviceLoginManager:
         request.account_id = account_id
         request.owner_token_id = owner_token_id
         request.label = label or request.label
-        request.expires_at = max(
-            request.expires_at, self.clock_ms() + APPROVED_LIFETIME_S * 1000)
+        # An approval gives at least this long; an automatic one exactly this long,
+        # as the machine that asked is waiting for it.
+        until = self.clock_ms() + APPROVED_LIFETIME_S * 1000
+        request.expires_at = until if automatic else max(request.expires_at, until)
         await self._emit(account_id, "device_login.approved", {
             "label": request.label, "hostname": request.hostname, "ip": request.ip,
             "by": by, "approver_ip": approver_ip,

@@ -111,6 +111,9 @@ def test_wide_proxy_entries_are_refused_with_automatic_activation(value: str) ->
     [
         ("::ffff:10.0.0.1", "write it as IPv4"),
         ("127.0.0.1,::ffff:10.0.0.0/104", "write it as IPv4"),
+        ("::/48", "write it as IPv4"),
+        ("127.0.0.1,::/64", "write it as IPv4"),
+        ("::/80", "write it as IPv4"),
         ("fe80::1%eth0", "zone"),
         ("fe80::%eth0/64", "zone"),
     ],

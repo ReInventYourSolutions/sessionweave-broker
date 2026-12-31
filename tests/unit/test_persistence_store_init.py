@@ -1,4 +1,6 @@
 import sqlite3
+import subprocess
+import sys
 from importlib import resources as ir
 from pathlib import Path
 
@@ -158,6 +160,9 @@ async def test_a_failing_migration_leaves_nothing_half_done(tmp_path: Path) -> N
         "CREATE TABLE a (x);\n-- note\nDROP TABLE a -- forgot",
         "CREATE TABLE a (x);\n/* note */ DROP TABLE a /* more */",
         "CREATE TABLE a (x);\nINSERT INTO a VALUES (';')",
+        "CREATE TABLE a (x);\n/* never closed",
+        "CREATE TABLE a (x);\n/* never closed; DROP TABLE a;",
+        "CREATE TABLE a (x);\n/*/",
     ],
 )
 def test_a_statement_without_semicolon_is_refused(script: str) -> None:
@@ -178,3 +183,30 @@ def test_the_shipped_migrations_end_properly() -> None:
     assert files
     for f in files:
         assert list(_statements(f.read_text(encoding="utf-8"))), f.name
+
+
+def test_a_long_dashed_line_is_read_at_once() -> None:
+    code = (
+        "from sessionweave.persistence import _statements\n"
+        "try:\n"
+        "    list(_statements('CREATE TABLE a (x);\\n' + '-' * 200 + '\\nDROP TABLE a'))\n"
+        "except ValueError:\n"
+        "    print('refused')\n"
+    )
+    # A process of its own: a regular expression that backtracks cannot be interrupted.
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    assert done.stdout == "refused\n", done.stderr
+
+
+def test_many_unclosed_comments_are_read_at_once() -> None:
+    code = (
+        "from sessionweave.persistence import _statements\n"
+        "try:\n"
+        "    list(_statements('CREATE TABLE a (x);\\n' + '/* ' * 100_000))\n"
+        "except ValueError:\n"
+        "    print('refused')\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    assert done.stdout == "refused\n", done.stderr

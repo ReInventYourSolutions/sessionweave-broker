@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from ipaddress import ip_network
@@ -70,7 +72,7 @@ async def env(tmp_path: Path) -> AsyncIterator[Env]:
 def assert_approved(out: dict[str, Any]) -> None:
     assert out["status"] == "approved", out
     assert out["user_code"] is None and out["verification_url"] is None
-    assert out["expires_in"] == 86_400 and out["interval"] == 5
+    assert out["expires_in"] == 600 and out["interval"] == 5
 
 
 def assert_pending(out: dict[str, Any]) -> None:
@@ -197,20 +199,20 @@ async def test_two_machines_asking_for_one_new_name(env: Env, level: str) -> Non
 async def test_a_name_taken_while_creating_it_is_an_existing_one(
     env: Env, monkeypatch: pytest.MonkeyPatch, level: str, approved: bool
 ) -> None:
-    real = env.accounts.find_by_name
+    real = env.accounts.look_alikes
 
-    async def not_yet(name: str) -> Account | None:
-        monkeypatch.setattr(env.accounts, "find_by_name", real)
+    async def not_yet(name: str) -> list[Account]:
+        monkeypatch.setattr(env.accounts, "look_alikes", real)
         await env.accounts.create("bob")  # someone else, just now
-        return None
+        return []
 
-    monkeypatch.setattr(env.accounts, "find_by_name", not_yet)
+    monkeypatch.setattr(env.accounts, "look_alikes", not_yet)
     out = await start(env.manager(level), "bob")
     (assert_approved if approved else assert_pending)(out)
     assert [a.created_by for a in await env.accounts.list_accounts()] == ["admin"]
 
 
-@pytest.mark.parametrize("method", ["find_by_name", "create", "list_tokens"])
+@pytest.mark.parametrize("method", ["look_alikes", "create", "list_tokens"])
 async def test_a_failure_leaves_the_request_to_a_person(
     env: Env, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -247,3 +249,100 @@ async def test_find_by_name(env: Env) -> None:
     assert await env.accounts.find_by_name("aLICE") == account
     assert await env.accounts.find_by_name("alic") is None
     assert await env.accounts.find_by_name("Alic_") is None  # not a pattern
+
+
+async def test_an_automatic_approval_is_collected_within_ten_minutes(env: Env) -> None:
+    mgr = env.manager()
+    in_time, late = await start(mgr, "alice"), await start(mgr, "bob")
+    env.clock.ms += 599_999
+    assert (await mgr.collect(in_time["device_code"], ip="10.0.0.5"))["status"] == "approved"
+    env.clock.ms += 1
+    assert await mgr.collect(late["device_code"], ip="10.0.0.5") == {"status": "expired"}
+
+
+async def test_spaces_in_a_requested_name_count_as_one(env: Env) -> None:
+    assert_approved(await start(env.manager(), "  Bob \t  Smith "))
+    assert [a.name for a in await env.accounts.list_accounts()] == ["Bob Smith"]
+    assert_pending(await start(env.manager(), "bob    smith"))
+    assert_approved(await start(env.manager("any-name"), "bob    smith"))
+    assert len(await env.accounts.list_accounts()) == 1
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize(
+    "stored,asked",
+    [
+        ("Bob  Smith", "Bob Smith"), ("Bob\u00a0Smith", "bob smith"),
+        ("\uff22\uff4f\uff42", "Bob"), ("Bo\u200bb", "Bob"), ("Stra\u00dfe", "strasse"),
+    ],
+)
+async def test_a_look_alike_of_an_account_waits(
+    env: Env, level: str, stored: str, asked: str
+) -> None:
+    account = await env.accounts.create(stored)
+    assert_pending(await start(env.manager(level), asked))
+    assert await env.accounts.list_accounts() == [account]
+
+
+@pytest.mark.parametrize("level", LEVELS)
+async def test_a_name_two_accounts_look_like_waits(env: Env, level: str) -> None:
+    await env.accounts.create("Bob")
+    await env.accounts.create("Bo\u200bb")
+    assert_pending(await start(env.manager(level), "bob"))  # though one is equal
+    assert len(await env.accounts.list_accounts()) == 2
+
+
+async def test_two_look_alikes_created_together(env: Env) -> None:
+    got = await asyncio.gather(
+        env.accounts.create("bob", distinct=True),
+        env.accounts.create("\uff42\uff4f\uff42", distinct=True),
+        return_exceptions=True)
+    assert [g.code for g in got if isinstance(g, ToolError)] == [ErrorCode.ACCOUNT_NAME_TAKEN]
+    assert len(await env.accounts.list_accounts()) == 1
+
+
+@contextlib.asynccontextmanager
+async def busy_reader(env: Env) -> AsyncIterator[None]:
+    """A read left half done: its connection keeps seeing the database as it was."""
+    for name in ("one", "two"):
+        await env.accounts.create(name)
+    async with env.accounts._read().execute("SELECT name FROM accounts") as cur:
+        await cur.fetchone()
+        yield
+
+
+async def test_a_look_alike_committed_a_moment_ago_is_seen(env: Env) -> None:
+    async with busy_reader(env):
+        await env.accounts.create("bob")
+        with pytest.raises(ToolError) as e:
+            await env.accounts.create("\uff42\uff4f\uff42", distinct=True)
+    assert e.value.code is ErrorCode.ACCOUNT_NAME_TAKEN
+
+
+async def test_a_second_look_alike_just_committed_keeps_the_request_waiting(env: Env) -> None:
+    await env.accounts.create("bob")
+    async with busy_reader(env):
+        await env.accounts.create("bo\u200bb")
+        assert_pending(await start(env.manager("any-name"), "bob"))
+
+
+async def test_invisible_characters_do_not_hide_a_composed_letter(env: Env) -> None:
+    account = await env.accounts.create("Jose\u200b\u0301")
+    assert await env.accounts.look_alikes("jos\u00e9") == [account]
+
+
+@pytest.mark.parametrize("level", LEVELS)
+async def test_the_log_says_that_a_similar_name_exists(
+    env: Env, level: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    await env.accounts.create("Bo\u200bb")
+    with caplog.at_level(logging.INFO, logger="sessionweave.device_logins"):
+        out = await start(env.manager(level), "bob")
+    assert_pending(out)
+    lines = [r for r in caplog.records if "similar" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in lines] == [(
+        logging.INFO,
+        "device login not approved automatically: address=10.0.0.5 reason=a similar "
+        "account name exists")]
+    for secret in ("bob", out["user_code"], out["device_code"]):
+        assert secret not in caplog.text.lower() and secret not in caplog.text
