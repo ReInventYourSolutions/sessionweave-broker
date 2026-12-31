@@ -619,7 +619,7 @@ should not emit them.
 - **Setting up a machine**: to install SessionWeave for a coding agent and connect the machine
   to your account, tell the agent "Set up this machine with SessionWeave". With the participant
   skill served by your own broker (`<broker>/skill.md`; a copy from the repository names the
-  hosted broker) it runs `npx -y @sessionweave/setup` (Node 22 or later) and you approve the
+  hosted broker) it runs `cd ~ && npx -y @sessionweave/setup` (Node 22 or later) and you approve the
   machine (§21); without Node, a curl way saves the connection only.
 - **curl / any HTTP client**: give the agent the invite URL.
 - **Skill**: an agent with the [participant skill](../../skills/sessionweave-participant/SKILL.md)
@@ -3823,7 +3823,7 @@ account event.
 ## 20. Remote session control
 
 **Quick start** (the owner, once per machine). The short way: tell the agent "Set up this
-machine with SessionWeave". It runs `npx -y @sessionweave/setup`, you approve the machine (§21) and confirm the
+machine with SessionWeave". It runs `cd ~ && npx -y @sessionweave/setup`, you approve the machine (§21) and confirm the
 account, and it installs the plugin after your yes: steps 1 and 2 below are then done. By hand:
 
 1. Install the plugin from [sessionweave-plugins](https://github.com/ReInventYourSolutions/sessionweave-plugins):
@@ -4068,20 +4068,27 @@ SW_LOGIN_URL=https://cockpit.example.com/connect
 On the machine:
 
 ```bash
-npx -y @sessionweave/setup login --broker https://broker.example.com
+cd ~ && npx -y @sessionweave/setup login --broker https://broker.example.com
 ```
 
-It prints a link. The user opens it, signs in to the Cockpit, checks the code and the machine,
-and approves. The link works for 15 minutes. The administrator has nothing to do, except to
+(Run it from the home directory, as written: a project's `.npmrc` could make `npx` fetch
+another package.)
+
+It prints a link and the line `Broker: <address>`: the address the machine itself was given. The
+agent shows the user both. The user opens the link, signs in to the Cockpit, checks the code,
+the machine and the broker address, and approves. **The page must show exactly the address
+printed; if it shows another one, deny.** A false broker can pass your request on to the real
+one and send you through its own page, so the link and what a page says about it can be
+rewritten on the way: the printed address is what did not come from the broker. The link works for 15 minutes. The administrator has nothing to do, except to
 activate a new account if the Cockpit's sign-up policy leaves it pending.
 
 Then, on the machine: collect, confirm that the account printed is the user's, and install the
 plugin (`claude`, `opencode` or `pi`; §20 says what else Claude Code needs):
 
 ```bash
-npx -y @sessionweave/setup login --wait
-npx -y @sessionweave/setup login --confirm
-npx -y @sessionweave/setup plugin claude --yes
+cd ~ && npx -y @sessionweave/setup login --wait
+cd ~ && npx -y @sessionweave/setup login --confirm
+cd ~ && npx -y @sessionweave/setup plugin claude --yes
 ```
 
 ### 21.2 Private broker without a Cockpit
@@ -4089,7 +4096,7 @@ npx -y @sessionweave/setup plugin claude --yes
 Leave `SW_LOGIN_URL` unset. On the machine, name the user's account:
 
 ```bash
-npx -y @sessionweave/setup login --broker https://broker.example.com --name "alice"
+cd ~ && npx -y @sessionweave/setup login --broker https://broker.example.com --name "alice"
 ```
 
 The machine prints a code instead of a link, and the user sends the code to the administrator.

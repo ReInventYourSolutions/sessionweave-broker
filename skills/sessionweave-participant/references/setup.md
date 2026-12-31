@@ -24,7 +24,7 @@ cd ~ && npx -y @sessionweave/setup login --broker https://broker.sessionweave.co
 
 | It prints | Do |
 |---|---|
-| a link | Show it to the user exactly as printed; do not open it yourself. Go to step 2 |
+| a link and `Broker: <address>` | Show the user BOTH exactly as printed and say: the approval page must show exactly this broker address, else deny. Show the link, do not open it yourself. Go to step 2 |
 | `Send the code … to the broker's administrator` | Give the user the code to send, then step 2. If they already have a token: [With a token](#with-a-token-from-an-administrator) |
 | `Approved for the account …` | Step 3 |
 | `Already connected to … as …` | Ask whether that account is theirs. Yes: if you are Claude Code, opencode or pi, ask whether to install the plugin, then step 4. No: run the `--replace` command below |
@@ -45,7 +45,7 @@ cd ~ && npx -y @sessionweave/setup login --broker https://broker.sessionweave.co
 
 ### 2. Wait for the approval
 
-First make sure the user has seen the link or the code, then run:
+First make sure the user has seen the link and the `Broker:` line, or the code, then run:
 
 ```bash
 cd ~ && npx -y @sessionweave/setup login --wait

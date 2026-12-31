@@ -45,6 +45,15 @@ for their own account) says yes; the machine collects an ordinary token once
   approved one you should not have: **revoke that token** (the Cockpit, My broker tokens, or
   `token-revoke`). That now also ends every token made with it, at any depth. Look as well at
   the agent definitions and sessions of your machines: what was deployed stays.
+- **Compare the broker address.** Setup prints `Broker: <address>` beside the link, the agent
+  shows both, and the approval page shows the broker's address: they must be the same, else
+  deny. The link comes from the broker, so a false one can pass the request on to the real
+  broker, send you through its own page and rewrite the address carried in the link; only your
+  comparison with what the machine printed catches that. The curl way prints no such line: the
+  agent says which address it called.
+- **A token that replaced itself** (`revoke_token_id` naming the token that asks) leaves the
+  list of active tokens; its successor shows which token made it (`minted_by`), and revoking
+  either of the two ends the successor.
 - Only a hash of the device code is kept; codes and tokens never reach a log, an event or
   the database. Requests live in memory.
 - The machine's routes refuse web pages (`Origin`, `Sec-Fetch-Site`); limits go by client
