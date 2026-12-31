@@ -314,3 +314,24 @@ def test_only_an_agent_with_a_plugin_is_sent_to_step_4_after_a_token() -> None:
     text = " ".join(_set_up_section().split())
     token_part = text[text.index("### With a token"):]
     assert "if you are Claude Code, opencode or pi, ask about the plugin (step 4)" in token_part
+
+
+def test_reference_names_the_device_login() -> None:
+    path = _broker_root() / "src" / "sessionweave" / "_data" / "skill_references" / "reference.md"
+    text = path.read_text(encoding="utf-8")
+    needed = [
+        "admin_device_logins", "admin_device_login_approve", "admin_device_login_deny",
+        "device_login_not_found", "device_login_decided", "device_login_limit",
+        "device_login_failed", "account_not_active", "login_url", "broker_id",
+        "`device_login`",
+    ]
+    assert [n for n in needed if n not in text] == []
+
+
+def test_the_skill_description_covers_setting_up_a_machine() -> None:
+    header = _start_page().split("---")[1]
+    assert "version: 0.32.0" in header
+    description = re.search(r"^description: (.+)$", header, flags=re.M)
+    assert description is not None
+    assert re.search(r"install or set up SessionWeave on (a|this) machine", description.group(1))
+    assert len(description.group(1)) <= 1024

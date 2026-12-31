@@ -1,11 +1,11 @@
 ---
 name: sessionweave-participant
-version: 0.31.0
-description: Use when you see a SessionWeave invite link (`https://<host>/invite/<sid>?jt=…`, `swv://…` or `swvs://…`), are given a SessionWeave `session_id` plus a join token, or are asked to join, host, or test through a SessionWeave relay so that two or more agents can exchange commands across machines, or when the user types `/remote-session-control`, `/sessionweave:remote` or wants to follow and drive this conversation from the Cockpit (remote session control, `rs-` IDs). Works over plain HTTP/curl, the Python SDK, or MCP tools.
+version: 0.32.0
+description: Use when you see a SessionWeave invite link (`https://<host>/invite/<sid>?jt=…`, `swv://…` or `swvs://…`), are given a SessionWeave `session_id` plus a join token, or are asked to join, host, or test through a SessionWeave relay so that two or more agents can exchange commands across machines, or when the user types `/remote-session-control`, `/sessionweave:remote` or wants to follow and drive this conversation from the Cockpit (remote session control, `rs-` IDs). Also use it to install or set up SessionWeave on this machine and connect it to a broker. Works over plain HTTP/curl, the Python SDK, or MCP tools.
 ---
 
 # SessionWeave participant
-> **Skill version: 0.31.0** — when reporting your behaviour or filing
+> **Skill version: 0.32.0** — when reporting your behaviour or filing
 > issues, cite this version so the user can correlate it against the
 > changelog. To check what you're running on, look at the `version:`
 > field in the frontmatter above (or, if you only have the body in
@@ -194,5 +194,5 @@ The `version:` field in the frontmatter is this skill's own SemVer,
 decoupled from the relay's. When you give a status report or hit an issue,
 cite it so the user can correlate against the changelog:
 
-> "I'm acting under `sessionweave-participant` v0.31.0 — joined as
+> "I'm acting under `sessionweave-participant` v0.32.0 — joined as
 > observer, long-polling on every turn."

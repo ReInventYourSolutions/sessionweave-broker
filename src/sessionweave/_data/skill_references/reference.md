@@ -90,6 +90,12 @@ validation, e.g. `dispatch="all"` with an empty `target`), `participant_paused`
 your sub-agents), `note_not_found` (404 — no such note in this session). All carry a
 human-readable `message`.
 
+**Device login:** `device_login_not_found` (404 — the code is wrong, expired or already
+used), `device_login_decided` (409 — already approved or denied), `device_login_limit`
+(429 — too many open login requests), `device_login_failed` (503 — the token could not be
+created: start the login again), `account_not_active` (409 — the account is pending or
+disabled).
+
 **Persistence-related:** `no_history` (409 — you asked for the timeline of
 an ephemeral session), `persistence_failed` (503 — **this relay has
 persistence disabled**, so a `persistence` block at create is refused),
@@ -134,6 +140,12 @@ Your unauthenticated pre-flight probe:
 - `capabilities` — feature flags (`firehose`, `supervisor_notes`,
   `session_delete`, …). Branch on these to decide which endpoints to call;
   new flags may appear without a major bump.
+- `capabilities`.`device_login` — a machine can ask this relay for a login (false or
+  missing: it cannot; use a token from the administrator).
+- `login_url` — the Cockpit page where a user approves a machine, or `null` (then the
+  administrator approves, or automatic activation does).
+- `broker_id` — `brk_` and 16 hex characters, the relay's lasting id (`null` without a
+  persistence DB). Unlike `relay_epoch` it survives a restart.
 
 ### 6.6 Persistence and ownership
 

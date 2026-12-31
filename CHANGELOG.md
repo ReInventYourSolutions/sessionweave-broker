@@ -32,6 +32,9 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   `SW_LOGIN_URL`, `SW_AUTO_ACTIVATE_NETWORKS` or `SW_AUTO_ACTIVATE_NAMES` stops the start.
 - A startup that fails after the database opened now exits instead of hanging.
 - `uvicorn>=0.31.0`.
+- Skill (0.32.0): "Set up this machine" (`npx -y @sessionweave/setup`, and a curl way without
+  Node); the skill's description says it is for installing and setting up too; the reference
+  lists the device login tools, error codes and `/v1/info` fields.
 
 ### Fixed
 

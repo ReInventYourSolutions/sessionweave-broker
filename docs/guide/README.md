@@ -616,6 +616,10 @@ should not emit them.
 
 ### 6.3 Connecting agents
 
+- **Setting up a machine**: to install SessionWeave for a coding agent and connect the machine
+  to your account, tell the agent "Set up this machine". With the participant skill it runs
+  `npx -y @sessionweave/setup` (Node 22 or later) and you approve the machine (§21); without
+  Node, a curl way saves the connection only.
 - **curl / any HTTP client**: give the agent the invite URL.
 - **Skill**: an agent with the [participant skill](../../skills/sessionweave-participant/SKILL.md)
   (under `~/.claude/skills/`, or from `GET <broker>/skill.md?download=1`) knows the whole
@@ -3796,7 +3800,9 @@ account event.
 
 ## 20. Remote session control
 
-**Quick start** (the owner, once per machine):
+**Quick start** (the owner, once per machine). The short way: tell the agent "Set up this
+machine". It runs `npx -y @sessionweave/setup`, you approve the machine (§21) and confirm the
+account, and it installs the plugin after your yes: steps 1 and 2 below are then done. By hand:
 
 1. Install the plugin from [sessionweave-plugins](https://github.com/ReInventYourSolutions/sessionweave-plugins):
    - Claude Code: `/plugin marketplace add ReInventYourSolutions/sessionweave-plugins`, then `/plugin install sessionweave@sessionweave`.
