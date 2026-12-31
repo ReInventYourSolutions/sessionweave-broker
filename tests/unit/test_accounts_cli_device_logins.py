@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -75,15 +76,17 @@ def test_approve(
     started = _start(app)
     account = {"id": aid, "name": "Ada Lovelace", "name in another case": "ada lovelace"}[by]
     rc, out, err = _run(capsys, "device-login-approve", started["user_code"], account)
-    assert (rc, err) == (0, "")
+    assert rc == 0 and err.startswith("approving: ")
     assert out == {
         "status": "approved", "account_id": aid, "account_name": "Ada Lovelace",
         "label": "build-01",
     }
     approve = ("POST", "/v1/device-logins/approve",
                {"user_code": started["user_code"], "account_id": aid})
-    # An id needs no listing; a name is looked up first.
-    assert calls == ([approve] if by == "id" else [("GET", "/v1/accounts", None), approve])
+    # The code is looked up first; an id needs no account listing.
+    waiting = ("GET", "/v1/device-logins", None)
+    accounts = [] if by == "id" else [("GET", "/v1/accounts", None)]
+    assert calls == [waiting, *accounts, approve]
 
 
 def test_approve_with_a_label(
@@ -111,7 +114,7 @@ def test_approve_for_a_missing_account(
     assert err == (
         f"error: no account named {name}; create it first: sessionweave-accounts create {shown}\n"
     )
-    assert calls == [("GET", "/v1/accounts", None)]
+    assert calls == [("GET", "/v1/device-logins", None), ("GET", "/v1/accounts", None)]
     # Nothing was decided.
     assert len(app.get("/v1/device-logins", headers=_admin(app)).json()["requests"]) == 1
 
@@ -174,15 +177,109 @@ def test_output_has_no_control_characters(
     assert not {"\x1b", "\x7f", "\x9b"} & set(printed)
 
 
-def test_an_answer_that_is_not_json_is_printed_safely(
+def _answering(monkeypatch: pytest.MonkeyPatch, **kw: Any) -> list[str]:
+    """A server that answers every request with 200 and ``kw``; the methods asked."""
+    asked: list[str] = []
+
+    class _Other:
+        def request(self, method: str, url: str, **_: Any) -> httpx.Response:
+            asked.append(method)
+            return httpx.Response(200, **kw)
+
+    monkeypatch.setattr(accounts_cli, "_client", lambda u, t: contextlib.nullcontext(_Other()))
+    return asked
+
+
+@pytest.mark.parametrize("answer", [
+    {"text": "<html>\x1b[2J"}, {"text": ""}, {"json": ["a list"]},
+], ids=["a web page", "empty", "a list"])
+@pytest.mark.parametrize("argv", [
+    ["device-logins"], ["device-login-deny", "BCDF-GHJK"],
+    ["device-login-approve", "BCDF-GHJK", "alice"],
+    ["list"], ["tokens", "acc_1"], ["create", "alice"], ["token-revoke", "acc_1", "t"],
+    ["token-create", "acc_1", "--label", "x"],
+    ["token-create", "acc_1", "--label", "x", "--revoke", "t"],
+    ["--token=swa_x", "me"], ["--token=swa_x", "remote-sessions"],
+    ["--token=swa_x", "composition-update", "cmp_1", "--time-limit", "60"],
+    ["definition-template", "coordinator", "--workdir", "/srv"],
+], ids=" ".join)
+def test_a_success_that_is_not_the_brokers_json_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    argv: list[str], answer: dict[str, Any],
+) -> None:
+    """A URL that is not the broker's: an error, no traceback, nothing on stdout."""
+    asked = _answering(monkeypatch, **answer)
+    assert accounts_cli.main(["--url", "http://web.test", "--admin-token", ADMIN, *argv]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert cap.err == (
+        "error: http://web.test did not answer as a broker does (HTTP 200): "
+        "is SW_URL the broker?\n")
+    assert set(asked) == {"GET"} or len(asked) == 1
+
+
+@pytest.mark.parametrize("argv", [
+    ["device-logins"], ["device-login-approve", "BCDF-GHJK", "alice"],
+])
+def test_json_without_the_requests_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    _answering(monkeypatch, json={})
+    assert accounts_cli.main(["--admin-token", ADMIN, *argv]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and "is SW_URL the broker?" in cap.err
+
+
+# ---------- approve shows what it approves ----------
+
+
+def test_approve_shows_the_request_before_and_the_result_after(
+    app: TestClient, calls: list[Call], capsys: pytest.CaptureFixture[str]
+) -> None:
+    aid, _, _ = _account(app)
+    code = _start(app, label="ci box", account_name="alice")["user_code"]
+    typed = code.lower().replace("-", " ")
+    assert accounts_cli.main(["--admin-token", ADMIN, "device-login-approve", typed, aid]) == 0
+    cap = capsys.readouterr()
+    assert cap.err == (
+        'approving: hostname "build-01", label "ci box", address "testclient", '
+        'asked for the account "alice"\n')
+    # stdout stays one JSON document, for scripts.
+    assert json.loads(cap.out)["status"] == "approved"
+    assert [c[:2] for c in calls] == [
+        ("GET", "/v1/device-logins"), ("POST", "/v1/device-logins/approve")]
+
+
+def test_approve_of_a_code_that_is_not_listed(
+    app: TestClient, calls: list[Call], capsys: pytest.CaptureFixture[str]
+) -> None:
+    aid, _, _ = _account(app)
+    _start(app)
+    rc, out, err = _run(capsys, "device-login-approve", "BCDF-GHJK", aid)
+    assert (rc, out) == (1, None)
+    assert err == (
+        "error: no machine is waiting with the code BCDF-GHJK: it is wrong, expired or "
+        "already used (see sessionweave-accounts device-logins)\n")
+    assert [c[0] for c in calls] == ["GET"]
+
+
+def test_approve_shows_a_strangers_text_safely(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A URL that is not the broker's: no traceback, no control characters."""
+    hostile = 'box\x1b[2J\x7f\x9b\nerror: fake'
+    request = {"user_code": "BCDF-GHJK", "hostname": hostile, "label": hostile,
+               "ip": "10.0.0.1", "account_name": None}
 
-    class _Page:
+    class _Hostile:
         def request(self, method: str, url: str, **kw: Any) -> httpx.Response:
-            return httpx.Response(200, text="<html>\x1b[2J")
+            body = {"requests": [request]} if method == "GET" else {"status": "approved"}
+            return httpx.Response(200, json=body)
 
-    monkeypatch.setattr(accounts_cli, "_client", lambda u, t: contextlib.nullcontext(_Page()))
-    assert accounts_cli.main(["--admin-token", ADMIN, "device-logins"]) == 0
-    assert capsys.readouterr().out == "<html>\\x1b[2J\n"
+    monkeypatch.setattr(accounts_cli, "_client", lambda u, t: contextlib.nullcontext(_Hostile()))
+    assert accounts_cli.main(
+        ["--admin-token", ADMIN, "device-login-approve", "BCDFGHJK",
+         "acc_0123456789abcdef"]) == 0
+    err = capsys.readouterr().err
+    assert "box" in err and "asked for the account none" in err
+    assert not {"\x1b", "\x7f", "\x9b"} & set(err)
+    assert err.count("\n") == 1

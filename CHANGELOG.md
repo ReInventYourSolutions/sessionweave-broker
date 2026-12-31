@@ -22,11 +22,19 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 - **Automatic activation**, off by default: `SW_AUTO_ACTIVATE_NETWORKS` and
   `SW_AUTO_ACTIVATE_NAMES` (`new-names` or `any-name`); `POST /v1/accounts` takes
   `status: "auto"` (event `account.auto_activated`). An automatic approval is collected within
-  600 s; a name that only looks like an existing one is never approved automatically.
+  600 s; a name that only looks like an existing one is never approved automatically, and
+  `status: "auto"` activates only a plain name (ASCII letters, digits, spaces and `. _ @ -`;
+  `José` waits for the administrator). Without `SW_LOGIN_URL`, machines that name an account
+  are approved on the listed networks, also on a broker that has a Cockpit.
 - A migration (broker id) applies at startup, safe when two processes upgrade together.
 
 ### Changed
 
+- The broker writes its own INFO log lines (other libraries keep their level); the lines that
+  came once per request or event are DEBUG.
+- `sessionweave-accounts`: a success answer that is not the broker's JSON is an error (exit 1),
+  no longer printed as it came. `device-login-approve` shows the request on stderr before
+  approving.
 - With automatic activation on, the broker does not start when `SW_FORWARDED_ALLOW_IPS` trusts
   everyone, a wide network, an IPv4-mapped entry or one with a zone id. An invalid
   `SW_LOGIN_URL`, `SW_AUTO_ACTIVATE_NETWORKS` or `SW_AUTO_ACTIVATE_NAMES` stops the start.

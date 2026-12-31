@@ -726,7 +726,7 @@ async def post_inbox_wait(request: Request) -> JSONResponse:
                 # 499 is the conventional "client closed request"
                 # status (nginx); the client won't see this body, but
                 # it makes the log line accurate.
-                logger.info(
+                logger.debug(
                     "wait_for_event cancelled by client disconnect "
                     "(sid=%s)",
                     sid,

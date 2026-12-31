@@ -132,14 +132,14 @@ class DeployManager:
         try:
             await lnc.conn.send_json(frame)
         except Exception:
-            log.info("launcher %s: could not send %s", lnc.launcher_id, frame.get("type"))
+            log.debug("launcher %s: could not send %s", lnc.launcher_id, frame.get("type"))
 
     async def _event(
         self, owner: str, kind: str, machine: str, key: str, def_id: str, revision: int,
         *, client: str = "", **extra: Any,
     ) -> None:
         if owner == OPEN_OWNER:
-            log.info("%s %s on %s (%s) rev %d%s", kind, def_id, key, machine, revision,
+            log.debug("%s %s on %s (%s) rev %d%s", kind, def_id, key, machine, revision,
                      f" from {client}" if client else "")
             return
         from sessionweave.tools import emit_account_event
@@ -237,7 +237,7 @@ class DeployManager:
             not isinstance(def_id, str) or not _ID_RE.fullmatch(def_id)
             or not _is_int(revision) or state not in STATUS_STATES
         ):
-            log.info("launcher %s: definition_status ignored (invalid)", launcher_id)
+            log.debug("launcher %s: definition_status ignored (invalid)", launcher_id)
             return
         assert isinstance(revision, int)
         owner = owner_key(lnc)
@@ -431,7 +431,7 @@ class DeployManager:
             if ready is not None:
                 await self._send(ready, self._delete_frame(gone))
             if owner == OPEN_OWNER:
-                log.info("definition %s removal asked on %s from %s", def_id, launcher_key,
+                log.debug("definition %s removal asked on %s from %s", def_id, launcher_key,
                          client)
         return {"definition_id": def_id, "revision": gone.revision, "state": gone.state}
 
@@ -448,7 +448,7 @@ class DeployManager:
                     "the machine's launcher is connected; stop it before forgetting it",
                 )
             await store.forget_machine(owner, launcher_key)
-        log.info("machine %s forgotten%s", launcher_key,
+        log.debug("machine %s forgotten%s", launcher_key,
                  f" from {client}" if owner == OPEN_OWNER and client else "")
 
     async def machines(self, owner: str) -> list[dict[str, Any]]:

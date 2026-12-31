@@ -1137,7 +1137,7 @@ async def launcher_ws(websocket: WebSocket) -> None:
             else:
                 issued_secret = registry.claim_key(lnc, presented_secret)
         except LauncherKeyInUseError:
-            log.info(
+            log.debug(
                 "launcher key in use: refused a connection without its secret"
                 " (if its secret was lost, forget the machine in the Cockpit)"
             )
@@ -1281,7 +1281,7 @@ async def _receive(websocket: WebSocket, launcher_id: str, deps: Any) -> None:
             if kind == "profiles":
                 rejected = registry.replace_profiles(launcher_id, body.get("profiles"))
                 if rejected:
-                    log.info("launcher %s: profiles rejected: %s", launcher_id, rejected)
+                    log.debug("launcher %s: profiles rejected: %s", launcher_id, rejected)
             elif kind == "prereqs":
                 await _on_prereqs(registry, deps.machines, launcher_id, body.get("prereqs"))
             elif kind == "definition_status":
@@ -1307,7 +1307,7 @@ async def _on_prereqs(
     try:
         prereqs = parse_prereqs(raw)
     except ValueError as exc:
-        log.info("launcher %s: prereqs ignored: %s", launcher_id, exc)
+        log.debug("launcher %s: prereqs ignored: %s", launcher_id, exc)
         return
     registry.set_prereqs(launcher_id, prereqs)
     lnc = registry.get(launcher_id)

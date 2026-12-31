@@ -45,8 +45,11 @@ for their own account) says yes; the machine collects an ordinary token once
   address.
 - **Automatic activation** (`SW_AUTO_ACTIVATE_NETWORKS`, off by default) trusts the client
   address, so a proxy that adds no forwarding header, inside a listed network, lets everyone
-  in. With `any-name` the account name is the only credential. A name that only looks like
-  an existing one is never approved automatically. Read
+  in. It approves machines by name whenever `SW_LOGIN_URL` is unset, also on a broker that
+  has a Cockpit. With `any-name` the account name is the only credential. A name that only
+  looks like an existing one is never approved automatically, and a sign-up is activated only
+  for a plain name (ASCII letters, digits, spaces and `. _ @ -`): `José` waits for the
+  administrator. Read
   [guide §21.3](guide/README.md#213-automatic-activation-optional-and-a-risk) before using it.
 
 ## Participant hijack

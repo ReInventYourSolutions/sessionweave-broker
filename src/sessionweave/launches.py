@@ -796,7 +796,7 @@ class LaunchManager:
             try:
                 await conn.send_json(msg)
             except Exception:
-                log.info("could not send stop for %s: launcher gone", lch.launch_id)
+                log.debug("could not send stop for %s: launcher gone", lch.launch_id)
 
         self._spawn(_send())
 

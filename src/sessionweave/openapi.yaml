@@ -1094,8 +1094,9 @@ components:
           default: active
           description: |
             `auto`: `active` when the calling address (the Cockpit's) is on a network of
-            `SW_AUTO_ACTIVATE_NETWORKS` and the name does not only look like an existing
-            one, else `pending`.
+            `SW_AUTO_ACTIVATE_NETWORKS`, the name is a plain one (ASCII letters, digits,
+            spaces and `. _ @ -`, starting with a letter or digit, at most 64; `José` is
+            not) and does not only look like an existing one, else `pending`.
         created_by: { type: string, default: admin }
     PatchAccountRequest:
       type: object
@@ -4346,7 +4347,7 @@ paths:
                   expires_at: { type: integer, description: ms }
         '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { description: "invalid_account_token (no Bearer header, or a refused one)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '403': { description: "permission_forbidden (not remote_owner, or another account)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (not remote_owner)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "device_login_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: "device_login_decided", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '413': { description: "payload_too_large (over 4 KiB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -4401,7 +4402,7 @@ paths:
                   status: { type: string }
         '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '401': { description: "invalid_account_token (no Bearer header, or a refused one)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '403': { description: "permission_forbidden (not remote_owner, or another account)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (not remote_owner)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { description: "device_login_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '409': { description: "device_login_decided", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '413': { description: "payload_too_large (over 4 KiB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }

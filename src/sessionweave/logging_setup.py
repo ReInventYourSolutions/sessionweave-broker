@@ -102,6 +102,12 @@ def setup_file_logging(
     if not sinks:
         return None  # nothing to install
 
+    # The package's own INFO lines are written (the guide promises some, such as a
+    # denied device login); every other library keeps its level.
+    own = logging.getLogger("sessionweave")
+    if own.level == logging.NOTSET:
+        own.setLevel(logging.INFO)
+
     log_queue: queue.Queue[logging.LogRecord] = queue.Queue()  # unbounded
     listener = QueueListener(log_queue, *sinks, respect_handler_level=False)
     listener.start()

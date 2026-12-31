@@ -654,7 +654,7 @@ class CompositionManager:
             await self._end(c, "coordinator_failed")
             raise ToolError(ErrorCode.LAUNCHER_OFFLINE,
                             "the coordinator's machine went offline; nothing was started")
-        log.info("composition %s started (session %s, team of %d)", cid, sid, len(d.team))
+        log.debug("composition %s started (session %s, team of %d)", cid, sid, len(d.team))
         await self._event(c, "composition.started", {
             "composition_id": cid, "session_id": sid, "title": d.title,
             "coordinator": {"machine": coord_lnc.machine, "profile_id": d.coordinator.profile_id},
@@ -951,7 +951,7 @@ class CompositionManager:
             if c.definition.end_mode == "stays_active":
                 c.state = "report_delivered"
             await self._save(c)
-        log.info("composition %s: report %d delivered (%d bytes)", cid, meta.seq, meta.size)
+        log.debug("composition %s: report %d delivered (%d bytes)", cid, meta.seq, meta.size)
         await self._event(c, "composition.report_delivered", self._report_data(c, meta))
         if c.closing_at_ms is not None:
             await self._end(c, "closed")
@@ -1038,7 +1038,7 @@ class CompositionManager:
             raise bad
         if len(data) != meta.size or hashlib.sha256(data).hexdigest() != meta.sha256:
             raise changed
-        log.info("composition %s: report %d relayed (%d bytes)", cid, meta.seq, meta.size)
+        log.debug("composition %s: report %d relayed (%d bytes)", cid, meta.seq, meta.size)
         return ReportBody(bytes(data), meta)
 
     # --- startup and retention -------------------------------------------------
@@ -1103,7 +1103,7 @@ class CompositionManager:
         if session_reason is not None and self._deps.registry.get(c.session_id) is not None:
             with contextlib.suppress(ToolError):
                 await self._deps.registry.delete(c.session_id, reason=session_reason)
-        log.info("composition %s ended (%s)", cid, reason)
+        log.debug("composition %s ended (%s)", cid, reason)
         await self._event(c, "composition.ended", {
             "composition_id": cid, "session_id": c.session_id, "reason": reason,
             "report_seq": None if c.report is None else c.report.seq,
