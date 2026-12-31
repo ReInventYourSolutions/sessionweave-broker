@@ -67,6 +67,8 @@ through the Runner or long waits — never poll frequently.
 `.sessionweave/<session_id>/` in your working dir (if `SW_SESSION_DIR` is unset,
 create it yourself: mode 0700, empty `journal.jsonl`, `cache/`). Never share it. Delete it
 when your participation ends (session end, removal, leave).
+Before writing anything into it (also when `SW_SESSION_DIR` is set), create a `.gitignore`
+containing `*` there if it is missing, so that none of it is ever committed.
 - `journal.jsonl` — append one JSON line **before** each change you make to the
   world (files, commands with effects, sub-agent actions too):
   `{"ts_ms":…,"trigger":{"command_id":…|"note_id":…},"op":"write_file","target":"path","reverse":<what undoes it>}`.

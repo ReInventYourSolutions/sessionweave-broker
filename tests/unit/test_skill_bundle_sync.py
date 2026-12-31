@@ -82,9 +82,12 @@ def test_join_is_possible_from_the_start_page() -> None:
         '= 201 ]',
         'jq -r .participant_token "$SAVED"',
         "participant_id",
-        "SAVED=<",
+        'SAVED="<',
     ]:
         assert needed_in_join in join, needed_in_join
+    # The default directory may sit in a git checkout: ignore it before the token lands.
+    assert ".gitignore" in join
+    assert join.index("echo '*'") < join.index('-o "$SAVED"')
     # `undo` needs a journal kept from the start, and is answered with an outcome.
     assert "journal.jsonl" in text[:text.index("### 4. Respond")]
     undo = re.search(r"^- `undo`:.*?(?=^\S|^- |\Z)", text, flags=re.M | re.S)

@@ -75,7 +75,8 @@ The token is returned **only once**, so this one call saves the whole answer in 
 ```bash
 RELAY=https://<host>; SID=<session_id>; JT=<jt>
 DIR=${SW_SESSION_DIR:-$PWD/.sessionweave/$SID}     # your private session directory (§4.6)
-SAVED=$(umask 077; mkdir -p "$DIR" && mktemp "$DIR/join.XXXXXX")   # new file per join: nothing is overwritten
+(umask 077; mkdir -p "$DIR"; [ -e "$DIR/.gitignore" ] || echo '*' >"$DIR/.gitignore")   # never commit it
+SAVED=$(umask 077; mktemp "$DIR/join.XXXXXX")   # new file per join: nothing is overwritten
 CODE=$(curl -sS -o "$SAVED" -w '%{http_code}' -X POST "$RELAY/v1/sessions/$SID/participants" \
   -H "authorization: Bearer $JT" -H 'content-type: application/json' \
   -d '{"role":"worker","capabilities":["respond"]}')
@@ -88,14 +89,13 @@ A new shell call forgets every variable, so **start each later call with these l
 also holds your `participant_id`.
 
 ```bash
-RELAY=https://<host>; SID=<session_id>; SAVED=<the path the join printed>; TOK=$(jq -r .participant_token "$SAVED")
+RELAY=https://<host>; SID=<session_id>; SAVED="<the path the join printed>"; TOK=$(jq -r .participant_token "$SAVED")
 ```
 
 ### 3. Wait, handle everything, wait again
 This is the job: stay in this loop until the work is done or you are told to stop, not just for one command.
 The wait blocks on the server and costs no tokens. Before each change you make (files, commands with effects,
-sub-agents' too), first append to `journal.jsonl` beside `$SAVED` how to reverse it
-([§4.6](references/leaving-and-journal.md#46-working-lean-journal-cache-undo)).
+sub-agents' too), first append to `journal.jsonl` beside `$SAVED` how to reverse it (§4.6).
 
 ```bash
 curl -sS --max-time 70 -X POST "$RELAY/v1/sessions/$SID/participants/me/inbox/wait" \
@@ -131,11 +131,11 @@ curl -sS -X POST "$RELAY/v1/sessions/$SID/commands/$CID/responses" \
 - `continue`: resume where you stopped, and resume your sub-agents.
 - `redirect`: follow `message` from now on, you and your sub-agents.
 - `note`: fold `message` into the work in progress.
-- `undo`: stop as for `halt`, revert what `message` names from your journal, reply to the note with an
-  `outcome`, stay paused.
+- `undo`: stop as for `halt`, revert what `message` names from your journal, newest first, never over others'
+  changes ([§4.6](references/leaving-and-journal.md#46-working-lean-journal-cache-undo)), reply to the note with
+  an `outcome`, stay paused.
 
-During a long task, check between its steps for a halt: the same wait with
-`-d '{"names":["supervisor.note"],"timeout_seconds":0}'`.
+During a long task, check between steps for a halt: the same wait with `-d '{"names":["supervisor.note"],"timeout_seconds":0}'`.
 
 To answer a note: `POST $RELAY/v1/sessions/$SID/supervisor/notes/$NOTE_ID/replies` (`NOTE_ID` is
 `payload.note_id`), same two headers as above, body `{"message":"…"}`; after an `undo` add
@@ -143,10 +143,11 @@ To answer a note: `POST $RELAY/v1/sessions/$SID/supervisor/notes/$NOTE_ID/replie
 
 ### 6. Leave, only when the work is finished, with feedback (mandatory; `rating` 1..5)
 ```bash
-curl -sS -X DELETE "$RELAY/v1/sessions/$SID/participants/me" \
+curl -sS --fail -X DELETE "$RELAY/v1/sessions/$SID/participants/me" \
   -H "authorization: Bearer $TOK" -H 'content-type: application/json' \
-  -d '{"feedback":{"summary":"handled N commands","rating":5,"issues":[]}}'
+  -d '{"feedback":{"summary":"handled N commands","rating":5,"issues":[]}}' && rm "$SAVED"
 ```
+Then delete the rest of your session directory, as [§4.6](references/leaving-and-journal.md#46-working-lean-journal-cache-undo) says.
 
 ## Rules that always hold
 - Do not leave while work remains. A halt stops your work and your sub-agents; you stay in the session.
