@@ -655,6 +655,8 @@ async def create_my_token(request: Request) -> Response:
     deps = _deps(request)
     try:
         store = _store(deps)
+        # The whole body first: a token revoked while it was arriving must mint nothing.
+        await request.body()
         auth = await self_auth(deps, _bearer(request), origin_from_request(request))
         assert auth.account is not None
         return await _mint_response(

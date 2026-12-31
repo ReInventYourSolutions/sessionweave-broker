@@ -1,6 +1,7 @@
 """Accounts REST API, ``/v1/me`` and account-lifecycle effects over HTTP."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -365,3 +366,30 @@ async def test_label_and_contact_validation(relay: Seeded) -> None:
             "/v1/accounts", json={"name": "carol", "contact": "x" * 257}, headers=bearer(ADMIN)
         )
         assert r.status_code == 400
+
+
+async def test_a_token_revoked_while_the_body_arrives_mints_nothing(relay: Seeded) -> None:
+    s = relay
+    body = b'{"label": "late"}'
+    async with httpx.AsyncClient(base_url=s.base) as c:
+        me = (await c.get("/v1/me", headers=bearer(s.token))).json()
+        token_id = me["current_token"]["token_id"]
+        host, port = s.base.removeprefix("http://").split(":")
+        reader, writer = await asyncio.open_connection(host, int(port))
+        head = (
+            f"POST /v1/me/tokens HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            f"Authorization: Bearer {s.token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        )
+        writer.write(head.encode() + body[:5])
+        await writer.drain()
+        await asyncio.sleep(0.5)
+        url = f"/v1/accounts/{s.acc.account_id}/tokens/{token_id}"
+        assert (await c.delete(url, headers=bearer(ADMIN))).status_code == 204
+        writer.write(body[5:])
+        await writer.drain()
+        answer = await asyncio.wait_for(reader.read(), 10)
+        writer.close()
+        assert int(answer.split()[1]) == 401, answer
+        account = await c.get(f"/v1/accounts/{s.acc.account_id}", headers=bearer(ADMIN))
+    assert "late" not in [t["label"] for t in account.json()["tokens"]]
