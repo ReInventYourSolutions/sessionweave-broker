@@ -97,6 +97,8 @@ def test_the_headers_of_nodes_own_fetch_are_accepted() -> None:
 FORWARDING = [
     "forwarded", "via", "x-real-ip", "true-client-ip", "cf-connecting-ip",
     "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-anything",
+    "x-original-forwarded-for", "x-client-ip", "x-cluster-client-ip", "fly-client-ip",
+    "x-envoy-external-address", "x-forwarded",
 ]
 
 
@@ -228,7 +230,39 @@ CASES: dict[str, tuple[str, str, list[tuple[str, str]], tuple[str, ...], bool]] 
         ONE, PROXY, via("forwarded", f'for=10.1.2.3;proto=https, For="{PROXY}"'), LAN, True),
     "forwarded ipv6 with a port": (
         ONE, PROXY, via("forwarded", 'for="[fd00::7]:4711"', "fd00::7"), LAN, True),
-    "forwarded without for": (ONE, PROXY, via("forwarded", "proto=https"), LAN, True),
+    "forwarded without for": (ONE, PROXY, via("forwarded", "proto=https"), LAN, False),
+    "forwarded empty": (ONE, PROXY, via("forwarded", ""), LAN, False),
+    "second forwarded without for": (
+        ONE, PROXY, [*via("forwarded", "for=10.1.2.3"), ("forwarded", "proto=https")],
+        LAN, False),
+    "via of one proxy": (ONE, PROXY, via("via", "1.1 caddy"), LAN, True),
+    "via of two, one proxy": (ONE, PROXY, via("via", "1.0 fred, 1.1 caddy"), LAN, False),
+    "via repeated, one proxy": (
+        ONE, PROXY, [*via("via", "1.0 fred"), ("via", "1.1 caddy")], LAN, False),
+    "via of two, two proxies": (
+        TWO, PROXY, [*xff(f"10.1.2.3, {INNER}"), ("via", "1.1 a, 1.1 b")], LAN, True),
+    "via of three, two proxies": (
+        TWO, PROXY, [*xff(f"10.1.2.3, {INNER}"), ("via", "1.1 a, 1.1 b, 1.1 c")], LAN, False),
+    "x-original-forwarded-for is the client": (
+        ONE, PROXY, via("x-original-forwarded-for", "10.1.2.3"), LAN, True),
+    "x-original-forwarded-for names another": (
+        ONE, PROXY, via("x-original-forwarded-for", "203.0.113.5, 10.1.2.3"), LAN, False),
+    "x-client-ip is the client": (ONE, PROXY, via("x-client-ip", "10.1.2.3"), LAN, True),
+    "x-client-ip is another": (ONE, PROXY, via("x-client-ip", "203.0.113.5"), LAN, False),
+    "x-cluster-client-ip is another": (
+        ONE, PROXY, via("x-cluster-client-ip", "203.0.113.5"), LAN, False),
+    "fly-client-ip is a proxy": (TWO, PROXY, via("fly-client-ip", INNER), LAN, True),
+    "fly-client-ip is another": (ONE, PROXY, via("fly-client-ip", "203.0.113.5"), LAN, False),
+    "x-envoy-external-address is another": (
+        ONE, PROXY, via("x-envoy-external-address", "203.0.113.5"), LAN, False),
+    "x-envoy-external-address is junk": (
+        ONE, PROXY, via("x-envoy-external-address", ""), LAN, False),
+    "x-forwarded names the client": (
+        ONE, PROXY, via("x-forwarded", "for=10.1.2.3;proto=https"), LAN, True),
+    "x-forwarded is the client": (ONE, PROXY, via("x-forwarded", "10.1.2.3"), LAN, True),
+    "x-forwarded names another": (
+        ONE, PROXY, via("x-forwarded", "for=203.0.113.5"), LAN, False),
+    "x-forwarded unreadable": (ONE, PROXY, via("x-forwarded", "proto=https"), LAN, False),
     "forwarded names another": (
         ONE, PROXY, via("forwarded", "for=203.0.113.5, for=10.1.2.3"), LAN, False),
     "forwarded hides the client": (ONE, PROXY, via("forwarded", "for=unknown"), LAN, False),

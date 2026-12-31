@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.resources as ir
+import re
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -126,15 +127,24 @@ async def write_tx(
         raise
 
 
+# What may follow the last statement: space and comments (the semicolons of a
+# trailing comment leave it unfinished in the buffer).
+_ONLY_COMMENTS = re.compile(r"(?:\s|--[^\n]*|/\*(?:[^*]|\*(?!/))*\*/|;)*")
+
+
 def _statements(script: str) -> Iterator[str]:
     """The statements of a migration, one by one: ``executescript`` would commit
-    the transaction they must run in."""
+    the transaction they must run in. Raises when the last one has no semicolon:
+    it must not be dropped, nor passed for complete."""
+    *parts, tail = script.split(";")
     buffer = ""
-    for part in script.split(";"):
+    for part in parts:
         buffer += part + ";"
         if sqlite3.complete_statement(buffer):
             yield buffer
             buffer = ""
+    if not _ONLY_COMMENTS.fullmatch(buffer + tail):
+        raise ValueError("a migration ends with a statement that has no semicolon")
 
 
 def _in_transaction(conn: aiosqlite.Connection) -> bool:

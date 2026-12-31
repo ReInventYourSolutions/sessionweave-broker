@@ -20,8 +20,13 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 # sec-fetch-mode: Node's own fetch, which the setup uses, sends it too.
 _BROWSER_HEADERS = frozenset({b"origin", b"sec-fetch-site"})
 # Headers in which a proxy names the client with one address.
-_CLIENT_HEADERS = frozenset({b"x-real-ip", b"true-client-ip", b"cf-connecting-ip"})
-_PROXY_HEADERS = _CLIENT_HEADERS | {b"forwarded", b"via"}
+_CLIENT_HEADERS = frozenset({
+    b"x-real-ip", b"true-client-ip", b"cf-connecting-ip", b"x-original-forwarded-for",
+    b"x-client-ip", b"x-cluster-client-ip", b"fly-client-ip", b"x-envoy-external-address",
+})
+# In the syntax of Forwarded (x-forwarded: sometimes plain addresses).
+_FORWARDED_HEADERS = frozenset({b"forwarded", b"x-forwarded"})
+_PROXY_HEADERS = _CLIENT_HEADERS | _FORWARDED_HEADERS | {b"via"}
 
 _Address = IPv4Address | IPv6Address
 
@@ -95,7 +100,7 @@ def _proxies_name(
     headers: list[tuple[bytes, str]], client: _Address, trusted: Callable[[str], bool]
 ) -> bool:
     """Only trusted hops stand between the broker and ``client``, and no header
-    names anyone else."""
+    names anyone else or shows a hop more."""
     hops = [
         _hop(entry)
         for name, value in headers
@@ -104,20 +109,27 @@ def _proxies_name(
     ]
     if None in hops:
         return False
+    seen = 1  # the peer, which the caller found trusted
     while hops and trusted(str(hops[-1])):
         hops.pop()
+        seen += 1
     # More than one left: something before the client wrote its own entry, or
     # a proxy that is not listed stands in the way.
     if hops != [client]:
         return False
+    if sum(len(value.split(",")) for name, value in headers if name == b"via") > seen:
+        return False
     for name, value in headers:
-        if name in _CLIENT_HEADERS:
-            named = [_hop(value)]
-        elif name == b"forwarded":
+        if name == b"forwarded" or (name == b"x-forwarded" and "=" in value):
             named = list(_forwarded_for(value))
+        elif name in _CLIENT_HEADERS or name == b"x-forwarded":
+            named = [_hop(entry) for entry in value.split(",")]
         else:
             continue
-        if any(ip is None or (ip != client and not trusted(str(ip))) for ip in named):
+        # A header that is there and names nobody is one we cannot read.
+        if not named or any(
+            ip is None or (ip != client and not trusted(str(ip))) for ip in named
+        ):
             return False
     return True
 

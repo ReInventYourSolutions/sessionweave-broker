@@ -630,3 +630,99 @@ async def test_a_collecting_entry_is_not_evicted(
         await env.start(ip=_ip(3))
     release.set()
     assert (await task)["status"] == "approved"
+
+
+@pytest.mark.parametrize("end", ["revoked", "expired"])
+async def test_approvals_of_an_ended_token_do_not_count(env: Env, end: str) -> None:
+    env.deps.account_max_tokens = 100
+    made = [await env.start(ip=_ip(i)) for i in range(11)]
+    for out in made[:10]:
+        await env.approve(out["user_code"])
+    assert env.owner.token_id is not None
+    if end == "revoked":
+        await env.accounts.revoke_token(env.acc.account_id, env.owner.token_id)
+    else:
+        await env.accounts._write_conn().execute(
+            "UPDATE account_tokens SET expires_at = 1 WHERE token_id = ?",
+            (env.owner.token_id,))
+    await _approve_admin(env, made[10])  # not the eleventh: the ten are gone
+    assert await env.collect(made[0]["device_code"]) == {"status": "expired"}
+    assert (await env.collect(made[10]["device_code"]))["status"] == "approved"
+
+
+async def test_approvals_of_an_ended_token_leave_the_token_limit(env: Env) -> None:
+    env.deps.account_max_tokens = 3
+    made = [await env.start(ip=_ip(i)) for i in range(3)]
+    for out in made[:2]:
+        await env.approve(out["user_code"])
+    assert env.owner.token_id is not None
+    await env.accounts.revoke_token(env.acc.account_id, env.owner.token_id)
+    await _approve_admin(env, made[2])
+
+
+@pytest.mark.parametrize("stalled", ["token inserted", "recording the event"])
+async def test_a_token_being_made_counts_once(
+    env: Env, monkeypatch: pytest.MonkeyPatch, stalled: str
+) -> None:
+    env.deps.account_max_tokens = 3  # the Cockpit's, the one being made, one more
+    first, second = await env.start(), await env.start()
+    await _approve_admin(env, first)
+    reached, release = asyncio.Event(), asyncio.Event()
+    owner, name = (
+        (env.accounts, "create_token") if stalled == "token inserted" else (env.events, "emit"))
+    real = getattr(owner, name)
+
+    async def slow(*a: Any, **k: Any) -> Any:
+        result = await real(*a, **k)
+        if stalled == "token inserted" or a[1] == "token.created":
+            reached.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(owner, name, slow)
+    collect = asyncio.create_task(env.collect(first["device_code"]))
+    await reached.wait()
+    approve = asyncio.create_task(_approve_admin(env, second))
+    await asyncio.sleep(0.2)
+    release.set()
+    await approve
+    assert (await collect)["status"] == "approved"
+
+
+async def test_a_token_being_made_is_never_missed(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.deps.account_max_tokens = 2  # full: the Cockpit's and the approved machine
+    first, second = await env.start(), await env.start()
+    await _approve_admin(env, first)
+    real = env.accounts.list_tokens
+    collects: list[asyncio.Task[Any]] = []
+
+    async def list_then_collect(account_id: str) -> Any:
+        tokens = await real(account_id)
+        if not collects:  # the token appears after the approval has read them
+            collects.append(asyncio.create_task(env.collect(first["device_code"])))
+            await asyncio.sleep(0.2)
+        return tokens
+
+    monkeypatch.setattr(env.accounts, "list_tokens", list_then_collect)
+    with fails(ErrorCode.ACCOUNT_TOKEN_LIMIT):
+        await _approve_admin(env, second)
+    assert (await collects[0])["status"] == "approved"
+
+
+async def test_a_revocation_queued_before_the_insert_wins(env: Env) -> None:
+    out = await env.start()
+    await env.approve(out["user_code"])
+    assert env.owner.token_id is not None
+    lock = env.accounts._store._write_tx_lock
+    await lock.acquire()
+    revoke = asyncio.create_task(
+        env.accounts.revoke_token(env.acc.account_id, env.owner.token_id))
+    await asyncio.sleep(0.05)  # first in the queue
+    collect = asyncio.create_task(env.collect(out["device_code"]))
+    await asyncio.sleep(0.2)  # everything it checks before writing is done
+    lock.release()
+    await revoke
+    assert await collect == {"status": "expired"}
+    assert await env.minted() == []

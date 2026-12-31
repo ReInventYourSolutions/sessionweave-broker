@@ -448,8 +448,8 @@ def device_login_settings(env: Mapping[str, str]) -> DeviceLoginSettings:
     administrator; empty = off) and ``SW_AUTO_ACTIVATE_NAMES`` (``new-names``,
     the default, or ``any-name``). Unlike the other settings, an invalid value
     raises: a mistyped network must not turn into a silent default. With
-    automatic activation on, ``SW_FORWARDED_ALLOW_IPS`` may not trust everyone:
-    any client could then write its own address."""
+    automatic activation on, ``SW_FORWARDED_ALLOW_IPS`` may hold neither
+    everyone nor a wide network: whoever is trusted writes any client address."""
     raw_names = env.get("SW_AUTO_ACTIVATE_NAMES", "").strip() or "new-names"
     names: Literal["new-names", "any-name"] = "new-names"
     if raw_names == "any-name":
@@ -471,6 +471,8 @@ def device_login_settings(env: Mapping[str, str]) -> DeviceLoginSettings:
             "'*' or a /0 network: any client could then write its own address. List every "
             "proxy by its address",
         )
+    if networks:
+        _check_trusted_proxies(env.get("SW_FORWARDED_ALLOW_IPS", ""))
     return DeviceLoginSettings(_login_url(env.get("SW_LOGIN_URL", "").strip()), networks, names)
 
 
@@ -485,6 +487,43 @@ def _trusts_everyone(forwarded_allow_ips: str) -> bool:
             except ValueError:
                 pass  # uvicorn matches it as a name, not as a network
     return False
+
+
+# Where a whole range may be one's own; anywhere else only a small one may be.
+_PRIVATE_NETWORKS = tuple(ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
+    "::1/128", "fc00::/7", "fe80::/10",
+))
+
+
+def _check_trusted_proxies(forwarded_allow_ips: str) -> None:
+    """Each trusted proxy may name any client, so no entry may be wider than the
+    widest network one can list (public ranges: /24 and /48), and none may be of
+    a form that would never match the connection's address."""
+
+    def refuse(entry: str, why: str) -> ToolError:
+        return ToolError(
+            ErrorCode.INVALID_CONFIG,
+            f"SW_FORWARDED_ALLOW_IPS: {entry!r} {why} (with SW_AUTO_ACTIVATE_NETWORKS set)",
+        )
+
+    for entry in (e.strip() for e in forwarded_allow_ips.split(",")):
+        if "%" in entry:
+            raise refuse(entry, "has a zone id: write the address without it")
+        try:
+            net = ip_network(entry, strict=False)
+        except ValueError:
+            continue  # empty, or a name: uvicorn never matches an address with it
+        if isinstance(net, IPv6Network) and net.network_address.ipv4_mapped is not None:
+            raise refuse(entry, "is IPv4-mapped: write it as IPv4")
+        private = any(
+            net.version == p.version and net.subnet_of(p)  # type: ignore[arg-type]
+            for p in _PRIVATE_NETWORKS
+        )
+        v4 = net.version == 4
+        floor = (8 if v4 else 7) if private else (24 if v4 else 48)
+        if net.prefixlen < floor:
+            raise refuse(entry, "is too wide: list every proxy by its address")
 
 
 def _auto_networks(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:

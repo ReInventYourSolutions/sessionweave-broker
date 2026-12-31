@@ -1,4 +1,5 @@
 import sqlite3
+from importlib import resources as ir
 from pathlib import Path
 
 import pytest
@@ -6,7 +7,7 @@ import pytest_asyncio
 
 from sessionweave.access import generate_token as generate_creator_token
 from sessionweave.access import hash_token as hash_creator_token
-from sessionweave.persistence import PersistenceStore, SessionMetadata
+from sessionweave.persistence import PersistenceStore, SessionMetadata, _statements
 
 
 def _now_ms() -> int:
@@ -147,3 +148,33 @@ async def test_a_failing_migration_leaves_nothing_half_done(tmp_path: Path) -> N
     with pytest.raises(sqlite3.OperationalError, match="already exists"):
         await s2.init(pool_size=1)
     assert s2._write_conn is None and s2._read_pool == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "CREATE TABLE a (x);\nCREATE TABLE b (y)",
+        "CREATE TABLE b (y)",
+        "CREATE TABLE a (x);\n-- note\nDROP TABLE a -- forgot",
+        "CREATE TABLE a (x);\n/* note */ DROP TABLE a /* more */",
+        "CREATE TABLE a (x);\nINSERT INTO a VALUES (';')",
+    ],
+)
+def test_a_statement_without_semicolon_is_refused(script: str) -> None:
+    with pytest.raises(ValueError, match="semicolon"):
+        list(_statements(script))
+
+
+@pytest.mark.parametrize(
+    "tail", ["", "\n\n", "\n-- the end", "\n-- a; b\n", "\n/* a; b */\n", "\n;\n"])
+def test_comments_may_follow_the_last_statement(tail: str) -> None:
+    got = list(_statements("CREATE TABLE a (x);" + tail))
+    assert got[0].strip() == "CREATE TABLE a (x);"
+
+
+def test_the_shipped_migrations_end_properly() -> None:
+    files = [f for f in ir.files("sessionweave.persistence_migrations").iterdir()
+             if f.name.endswith(".sql")]
+    assert files
+    for f in files:
+        assert list(_statements(f.read_text(encoding="utf-8"))), f.name

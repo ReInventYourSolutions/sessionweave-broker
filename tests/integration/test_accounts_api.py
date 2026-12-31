@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 from tests.integration.accounts_fixtures import ADMIN, Seeded, seeded_relay
 from tests.integration.client import bearer
 from tests.integration.harness import relay_subprocess
+from tests.integration.inproc import inproc_relay
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -393,3 +395,74 @@ async def test_a_token_revoked_while_the_body_arrives_mints_nothing(relay: Seede
         assert int(answer.split()[1]) == 401, answer
         account = await c.get(f"/v1/accounts/{s.acc.account_id}", headers=bearer(ADMIN))
     assert "late" not in [t["label"] for t in account.json()["tokens"]]
+
+
+async def test_a_token_revoked_while_the_body_arrives_changes_no_networks(
+    relay: Seeded,
+) -> None:
+    s = relay
+    body = b'{"network_policy": "approved_only"}'
+    async with httpx.AsyncClient(base_url=s.base) as c:
+        me = (await c.get("/v1/me", headers=bearer(s.token))).json()
+        token_id = me["current_token"]["token_id"]
+        host, port = s.base.removeprefix("http://").split(":")
+        reader, writer = await asyncio.open_connection(host, int(port))
+        head = (
+            f"PUT /v1/me/tokens/{token_id}/networks HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            f"Authorization: Bearer {s.token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        )
+        writer.write(head.encode() + body[:5])
+        await writer.drain()
+        await asyncio.sleep(0.5)
+        url = f"/v1/accounts/{s.acc.account_id}/tokens/{token_id}"
+        assert (await c.delete(url, headers=bearer(ADMIN))).status_code == 204
+        writer.write(body[5:])
+        await writer.drain()
+        answer = await asyncio.wait_for(reader.read(), 10)
+        writer.close()
+        assert int(answer.split()[1]) == 401, answer
+        account = await c.get(f"/v1/accounts/{s.acc.account_id}", headers=bearer(ADMIN))
+    policies = {t["token_id"]: t["network_policy"] for t in account.json()["tokens"]}
+    assert policies[token_id] == "any"
+
+
+@pytest.mark.parametrize("method,path", [("POST", "/v1/me/tokens"),
+                                         ("PUT", "/v1/me/tokens/{}/networks")])
+async def test_a_client_gone_while_sending_a_token_request_is_not_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    method: str, path: str,
+) -> None:
+    env = {"SW_PERSISTENCE_DB_PATH": str(tmp_path / "gone.db"), "SW_ADMIN_TOKEN": ADMIN}
+    async with inproc_relay(monkeypatch, env) as relay:
+        store = relay.deps.accounts
+        account = await store.create("Carol")
+        token, meta = await store.create_token(account.account_id, "t")
+        caplog.clear()  # the startup warnings
+        caplog.set_level(logging.DEBUG)
+        messages: list[dict[str, Any]] = [
+            {"type": "http.request", "body": b"{", "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return messages.pop(0)
+
+        async def send(message: Any) -> None:
+            sent.append(message)
+
+        path = path.format(meta.token_id)
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+            "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
+            "query_string": b"", "root_path": "", "client": ("203.0.113.7", 1),
+            "server": ("127.0.0.1", 8765),
+            "headers": [(b"host", b"127.0.0.1:8765"),
+                        (b"authorization", f"Bearer {token}".encode())],
+        }
+        await relay.app(scope, receive, send)
+        assert sent[0]["status"] == 400
+        loud = [r for r in caplog.records
+                if r.name.startswith("sessionweave") and (r.levelno > logging.DEBUG or r.exc_info)]
+        assert loud == []

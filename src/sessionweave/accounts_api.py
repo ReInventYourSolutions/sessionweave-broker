@@ -10,7 +10,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
@@ -94,6 +94,11 @@ async def cut_unapproved_streams(
         await launchers.close_for_account(
             account_id, token_id, unapproved, reason="network not approved"
         )
+
+
+def _body_not_received() -> JSONResponse:
+    logger.debug("accounts: the client went away while sending")
+    return _error_response(_bad("the body was not received"))
 
 
 def _unauthorized() -> JSONResponse:
@@ -664,6 +669,8 @@ async def create_my_token(request: Request) -> Response:
             caller_remote_owner=auth.remote_owner)
     except ToolError as exc:
         return _error_response(exc)
+    except ClientDisconnect:
+        return _body_not_received()
 
 
 async def revoke_my_token(request: Request) -> Response:
@@ -699,12 +706,16 @@ async def put_my_token_networks(request: Request) -> Response:
     deps = _deps(request)
     try:
         store = _store(deps)
+        # The whole body first: a token revoked while it was arriving must change nothing.
+        await request.body()
         auth = await self_auth(deps, _bearer(request), origin_from_request(request))
         assert auth.account is not None
         request.state.caller_remote_owner = auth.remote_owner
         return await _set_networks(request, deps, store, auth.account.account_id)
     except ToolError as exc:
         return _error_response(exc)
+    except ClientDisconnect:
+        return _body_not_received()
 
 
 def _admin_account(handler: Any) -> Any:

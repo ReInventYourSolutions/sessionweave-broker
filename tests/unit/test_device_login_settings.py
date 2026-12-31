@@ -90,6 +90,50 @@ def test_trusting_everyone_is_refused_with_automatic_activation(value: str) -> N
     assert device_login_settings({**DB, ALLOW: value}).auto_networks == ()
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0.0.0.0/1", "0.0.0.0/1,128.0.0.0/1", "10.0.0.0/7", "172.0.0.0/8",
+        "8.8.8.0/23", "127.0.0.1,8.0.0.0/8", "100.64.0.0/10",
+        "::/1", "fc00::/6", "2600::/47", "2000::/7",
+        "10.0.0.1/1",  # host bits set
+    ],
+)
+def test_wide_proxy_entries_are_refused_with_automatic_activation(value: str) -> None:
+    with pytest.raises(ToolError, match=f"{ALLOW}.*too wide") as e:
+        device_login_settings({**DB, NETS: "10.0.0.0/8", ALLOW: value})
+    assert e.value.code == ErrorCode.INVALID_CONFIG
+    assert device_login_settings({**DB, ALLOW: value}).auto_networks == ()
+
+
+@pytest.mark.parametrize(
+    "value,message",
+    [
+        ("::ffff:10.0.0.1", "write it as IPv4"),
+        ("127.0.0.1,::ffff:10.0.0.0/104", "write it as IPv4"),
+        ("fe80::1%eth0", "zone"),
+        ("fe80::%eth0/64", "zone"),
+    ],
+)
+def test_unmatchable_proxy_entries_are_refused_with_automatic_activation(
+    value: str, message: str
+) -> None:
+    with pytest.raises(ToolError, match=f"{ALLOW}.*{message}") as e:
+        device_login_settings({**DB, NETS: "10.0.0.0/8", ALLOW: value})
+    assert e.value.code == ErrorCode.INVALID_CONFIG
+    assert device_login_settings({**DB, ALLOW: value}).auto_networks == ()
+
+
+def test_narrow_proxy_entries_are_accepted() -> None:
+    value = (
+        "127.0.0.1, ::1, 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7,"
+        "fd00::/8, fe80::/10, 100.64.0.0/24, 8.8.8.0/24, 8.8.8.8, 2600::/48, 2600::1,"
+        "my-proxy,"
+    )
+    got = device_login_settings({**DB, NETS: "10.0.0.0/8", ALLOW: value})
+    assert got.auto_networks == (ip_network("10.0.0.0/8"),)
+
+
 def test_networks_need_a_database() -> None:
     with pytest.raises(ToolError) as e:
         device_login_settings({NETS: "10.0.0.0/8"})
@@ -174,8 +218,10 @@ ADVICE = (
     "automatic activation believes the client address. Never list a network that contains "
     "a proxy, a Docker bridge or gateway, a load balancer or a tunnel endpoint; never list "
     "loopback if anything on this host forwards to the broker; list every proxy in "
-    "SW_FORWARDED_ALLOW_IPS by its exact address, and each must set X-Forwarded-For. Before "
-    "relying on it, make one request from outside and check that it is NOT approved"
+    "SW_FORWARDED_ALLOW_IPS by its exact address, and each must overwrite X-Forwarded-For or "
+    "append to it, never pass the client's through. Before relying on it, make one request "
+    "from outside and check that it is NOT approved, then repeat it with a forged header "
+    '(curl -H "X-Forwarded-For: <an address of the listed network>"): neither may be approved'
 )
 
 
@@ -205,3 +251,16 @@ def test_startup_warnings(
     with caplog.at_level(logging.WARNING):
         build_app()
     assert _warnings(caplog) == expected
+
+
+def test_the_example_env_gives_the_same_advice() -> None:
+    text = (Path(__file__).parents[2] / ".env.example").read_text()
+    comments = " ".join(line.lstrip("# ") for line in text.splitlines() if line.startswith("#"))
+    comments = " ".join(comments.split())
+    for part in (
+        "overwrite X-Forwarded-For or append to it, never pass the client's through",
+        "repeat it with a forged header",
+        'curl -H "X-Forwarded-For: <an address of the listed network>"',
+        "neither may be approved",
+    ):
+        assert part in comments, part

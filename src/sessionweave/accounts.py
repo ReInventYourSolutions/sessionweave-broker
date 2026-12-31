@@ -66,6 +66,10 @@ LAST_USED_INTERVAL_MS = 60_000
 APPROVALS_PRUNE_INTERVAL_MS = 60_000
 
 
+class ApproverGoneError(Exception):
+    """The token that approved a machine is no longer usable."""
+
+
 @dataclass(frozen=True)
 class Account:
     account_id: str
@@ -347,6 +351,8 @@ class AccountStore:
         approved_networks: list[str] | None = None,
         replacing: str | None = None,
         remote_owner: bool = False,
+        approved_by: str | None = None,
+        token_id: str | None = None,
     ) -> tuple[str, AccountToken]:
         """Mint a token; the plaintext is returned here and never stored.
 
@@ -354,6 +360,11 @@ class AccountStore:
         already has that many tokens that are neither revoked nor expired. The
         token ``replacing`` (revoked by the caller right after) is not counted,
         so an account at its limit can still replace a token.
+
+        ``approved_by`` names a token of the account that must still be usable
+        when the new one is written (else :class:`ApproverGoneError`): a revocation
+        that got there first wins. ``token_id`` lets the caller know the new
+        token's id before it is written.
         """
         if not 1 <= len(label.strip()) <= LABEL_MAX_LEN or len(label) > LABEL_MAX_LEN:
             raise ToolError(
@@ -367,7 +378,7 @@ class AccountStore:
         await self.get(account_id)
         plaintext = TOKEN_PREFIX + secrets.token_urlsafe(32)
         meta = AccountToken(
-            token_id=secrets.token_hex(8),
+            token_id=token_id or secrets.token_hex(8),
             account_id=account_id,
             label=label,
             created_at=int(time.time() * 1000),
@@ -378,7 +389,16 @@ class AccountStore:
             remote_owner=remote_owner,
         )
         conn = self._write_conn()
-        async with self._store._write_tx_lock:
+        async with self._store._write_tx_lock, write_tx(conn):
+            if approved_by is not None:
+                async with conn.execute(
+                    "SELECT 1 FROM account_tokens t JOIN accounts a USING (account_id)"
+                    " WHERE t.account_id = ? AND t.token_id = ? AND t.revoked_at IS NULL"
+                    " AND (t.expires_at IS NULL OR t.expires_at > ?) AND a.status = 'active'",
+                    (account_id, approved_by, meta.created_at),
+                ) as cur:
+                    if await cur.fetchone() is None:
+                        raise ApproverGoneError
             if max_tokens is not None:
                 async with conn.execute(
                     "SELECT COUNT(*) FROM account_tokens WHERE account_id = ?"

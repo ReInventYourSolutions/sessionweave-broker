@@ -20,7 +20,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from sessionweave.access import AuthFailureLimiter, hash_token
-from sessionweave.accounts import LABEL_MAX_LEN, AccountStore, address_key, parse_ip
+from sessionweave.accounts import (
+    LABEL_MAX_LEN,
+    AccountStore,
+    ApproverGoneError,
+    address_key,
+    parse_ip,
+)
 from sessionweave.config import DeviceLoginSettings
 from sessionweave.errors import ErrorCode, ToolError
 
@@ -76,6 +82,9 @@ class _Request:
     account_id: str = ""
     # The token of an owner's approval, checked again at collection.
     owner_token_id: str | None = None
+    # Chosen before the token is written: once it is among the account's tokens,
+    # the request no longer counts as waiting.
+    token_id: str | None = None
 
     def public(self) -> dict[str, Any]:
         return {
@@ -145,6 +154,7 @@ class DeviceLoginManager:
         # Oldest first (the insertion order).
         self._requests: dict[bytes, _Request] = {}
         self._by_code: dict[str, _Request] = {}
+        self._collected = 0  # collections that are over
         # Collections under way: they finish even if their request is cancelled.
         self._minting: set[asyncio.Task[dict[str, Any]]] = set()
 
@@ -242,19 +252,17 @@ class DeviceLoginManager:
             account = await store.get(request.account_id)
             if account.status != "active":
                 raise _not_active()
-            if request.owner_token_id is not None and not await store.token_usable(
-                account.account_id, request.owner_token_id, int(time.time() * 1000)
-            ):
-                logger.info(
-                    "device login dropped (the approving token is no longer valid): address=%s",
-                    request.ip)
-                return {"status": "expired"}
+            request.token_id = secrets.token_hex(8)
             token, meta = await store.create_token(
-                account.account_id, request.label, max_tokens=self._deps.account_max_tokens)
+                account.account_id, request.label, max_tokens=self._deps.account_max_tokens,
+                approved_by=request.owner_token_id, token_id=request.token_id)
             await self._emit(account.account_id, "token.created", {
                 "token": {"id": meta.token_id, "label": meta.label}, "by": "device_login",
                 "ip": ip, "hostname": request.hostname,
             })
+        except ApproverGoneError:
+            _log_orphaned(request)
+            return {"status": "expired"}
         except ToolError:
             raise
         except Exception as exc:
@@ -265,6 +273,7 @@ class DeviceLoginManager:
         finally:
             # Handed over or failed, the request is over.
             self._remove(request)
+            self._collected += 1
         return {
             "status": "approved", "token": token, "token_id": meta.token_id,
             "account_id": account.account_id, "account_name": account.name,
@@ -307,11 +316,8 @@ class DeviceLoginManager:
         account = await store.get(account_id)
         if account.status != "active":
             raise _not_active()
-        now_real = int(time.time() * 1000)  # token times are wall clock
-        active = sum(
-            t.revoked_at is None and (t.expires_at is None or t.expires_at > now_real)
-            for t in await store.list_tokens(account_id)
-        )
+        await self._drop_orphaned(store, account_id)
+        active = await self._active_tokens(store, account_id)
 
         # It may have been decided, or have expired, while the database answered.
         self._purge()
@@ -322,6 +328,7 @@ class DeviceLoginManager:
         # Counted with no await before the change: concurrent approvals see each other.
         waiting = sum(
             r.account_id == account_id and r.state in ("approved", "collecting")
+            and r.token_id not in active
             for r in self._requests.values()
         )
         if waiting >= MAX_APPROVED_PER_ACCOUNT:
@@ -330,10 +337,10 @@ class DeviceLoginManager:
                 f"this account already has {waiting} approved machines that have not "
                 "collected their token")
         limit = self._deps.account_max_tokens
-        if active + waiting >= limit:
+        if len(active) + waiting >= limit:
             raise ToolError(
                 ErrorCode.ACCOUNT_TOKEN_LIMIT,
-                f"this account already has {active} active tokens and {waiting} approved "
+                f"this account already has {len(active)} active tokens and {waiting} approved "
                 f"machines (limit {limit}); revoke one before approving a machine")
         request.state = "approved"
         request.account_id = account_id
@@ -370,6 +377,35 @@ class DeviceLoginManager:
         ]
 
     # ----- internals -----
+
+    async def _active_tokens(self, store: AccountStore, account_id: str) -> set[str]:
+        """The ids of the account's active tokens, read again if a collection
+        ended meanwhile: its token would be missed both here and as waiting."""
+        while True:
+            collected = self._collected
+            now_real = int(time.time() * 1000)  # token times are wall clock
+            active = {
+                t.token_id for t in await store.list_tokens(account_id)
+                if t.revoked_at is None and (t.expires_at is None or t.expires_at > now_real)
+            }
+            if self._collected == collected:
+                return active
+
+    async def _drop_orphaned(self, store: AccountStore, account_id: str) -> None:
+        """Forget the approvals of the account whose approving token ended: their
+        machines get ``expired``, and they take no place."""
+        now_real = int(time.time() * 1000)
+        for request in [
+            r for r in self._requests.values()
+            if r.account_id == account_id and r.state == "approved"
+            and r.owner_token_id is not None
+        ]:
+            assert request.owner_token_id is not None
+            usable = await store.token_usable(account_id, request.owner_token_id, now_real)
+            # Not one that started collecting meanwhile: it checks for itself.
+            if not usable and request.state == "approved":
+                self._remove(request)
+                _log_orphaned(request)
 
     def _store(self) -> AccountStore:
         if self._deps.accounts is None:
@@ -430,6 +466,12 @@ class DeviceLoginManager:
             return None
         address = max((a for a in open_of if a in waiting), key=open_of.__getitem__)
         return next(r for r in requests if r.address == address and r.state == "pending")
+
+
+def _log_orphaned(request: _Request) -> None:
+    logger.info(
+        "device login dropped (the approving token is no longer valid): address=%s",
+        request.ip)
 
 
 def _not_found() -> ToolError:
