@@ -84,9 +84,9 @@ def _base_url(url: str) -> str:
 
 
 def _client(url: str, token: str) -> httpx.Client:
-    return httpx.Client(
-        base_url=url, headers={"Authorization": f"Bearer {token}"}, timeout=30
-    )
+    # No token, no header: "Bearer " is not a legal value on the wire.
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return httpx.Client(base_url=url, headers=headers, timeout=30)
 
 
 def _token_create_args(tc: argparse.ArgumentParser) -> None:

@@ -46,6 +46,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ### Fixed
 
+- `sessionweave-accounts definition-template` works against a real server: it sent an empty
+  `Authorization` header, which is not legal.
 - A token is created with one statement, so a refusal (token limit) rolls back nothing else.
 - `POST` and `PUT` on the `/v1/me` token routes read the body before authenticating, so a token
   revoked while it was arriving does nothing.
