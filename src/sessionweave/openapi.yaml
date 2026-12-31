@@ -988,6 +988,10 @@ components:
         last_used_at: { type: integer, format: int64, nullable: true, description: Unix epoch milliseconds }
         last_used_ip: { type: string, nullable: true }
         remote_owner: { type: boolean, description: The Cockpit's token - controls every remote session of the account and may answer permission prompts }
+        minted_by:
+          type: string
+          nullable: true
+          description: token_id of the ordinary token that made this one; revoking it revokes this one too. Null for tokens made by the administrator, a device login or a remote_owner token.
     NetworkPolicy:
       type: string
       enum: [any, first_use, approved_only]
@@ -3706,6 +3710,7 @@ paths:
     delete:
       tags: [accounts]
       summary: Revoke an account token
+      description: Every token made with it (`minted_by`), at any depth, is revoked with it.
       security: [{ adminAuth: [] }]
       responses:
         '204':
@@ -3779,7 +3784,7 @@ paths:
     post:
       tags: [me]
       summary: Mint another token for the calling account
-      description: With `revoke_token_id` it also replaces a token; replacing a `remote_owner` token needs the admin or a `remote_owner` token (403 `permission_forbidden`, nothing is minted). Minting a token with `remote_owner` needs the same.
+      description: With `revoke_token_id` it also replaces a token; replacing a `remote_owner` token needs the admin or a `remote_owner` token (403 `permission_forbidden`, nothing is minted). Minting a token with `remote_owner` needs the same. A token made with an ordinary token records it (`minted_by`) and is revoked with it; `revoke_token_id` keeps the new token even when it replaces the caller or a token the caller hangs under.
       security: [{ accountAuth: [] }]
       requestBody:
         required: true
@@ -3819,7 +3824,7 @@ paths:
     delete:
       tags: [me]
       summary: Revoke one of the calling account's tokens
-      description: A token id of another account answers 404 `token_not_found`. Revoking the token that registered a remote session ends that remote session. A token with `remote_owner` (the Cockpit's) can be revoked only by the admin or another `remote_owner` token (403 `permission_forbidden`).
+      description: A token id of another account answers 404 `token_not_found`. Revoking the token that registered a remote session ends that remote session. A token with `remote_owner` (the Cockpit's) can be revoked only by the admin or another `remote_owner` token (403 `permission_forbidden`). Every token made with the revoked one (`minted_by`), at any depth, is revoked with it.
       security: [{ accountAuth: [] }]
       responses:
         '204':

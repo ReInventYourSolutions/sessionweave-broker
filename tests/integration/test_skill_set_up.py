@@ -41,7 +41,7 @@ def blocks(no_node_md: str, base: str) -> list[str]:
     """The four blocks, their broker checked: nothing else may be contacted."""
     found = [
         b for b in re.findall(r"^```bash\n(.*?)^```", no_node_md, flags=re.M | re.S)
-        if not b.startswith("npx ")
+        if not b.startswith("cd ~ && npx ")
     ]
     assert len(found) == 4
     for block in found:

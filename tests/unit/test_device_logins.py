@@ -746,3 +746,38 @@ async def test_only_an_ip_address_is_logged(
         "device login created: address=unknown", "device login denied: address=unknown",
         "device login created: address=unknown", "device login expired: address=unknown",
     ]
+
+
+async def test_denied_requests_do_not_count_as_open(env: Env) -> None:
+    for _ in range(10):
+        out = await env.start()
+        env.mgr.deny(out["user_code"], ADMIN)
+    env.clock.advance(61)  # creations per minute
+    for _ in range(10):
+        await env.start()
+    env.clock.advance(61)
+    with fails(ErrorCode.DEVICE_LOGIN_LIMIT):
+        await env.start()
+
+
+@pytest.mark.parametrize("who", ["owner", "admin"])
+async def test_an_account_disabled_as_the_token_is_written_gets_none(
+    env: Env, monkeypatch: pytest.MonkeyPatch, who: str
+) -> None:
+    out = await env.start()
+    if who == "admin":
+        await env.approve(out["user_code"], ADMIN, account_id=env.acc.account_id)
+    else:
+        await env.approve(out["user_code"])
+    create = env.accounts.create_token
+
+    async def disabled_first(*args: Any, **kw: Any) -> Any:
+        await env.accounts.update(env.acc.account_id, status="disabled")
+        return await create(*args, **kw)
+
+    monkeypatch.setattr(env.accounts, "create_token", disabled_first)
+    try:
+        assert (await env.collect(out["device_code"]))["status"] != "approved"
+    except ToolError as exc:
+        assert exc.code is ErrorCode.ACCOUNT_NOT_ACTIVE
+    assert await env.minted() == []

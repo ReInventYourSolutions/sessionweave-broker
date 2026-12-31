@@ -24,7 +24,7 @@ SessionWeave is for *agent-to-agent* work.
 ## What do you want to do?
 | You want to | Shortest path | Open |
 |---|---|---|
-| **Set up this machine**: install SessionWeave and connect it to this broker | `npx -y @sessionweave/setup login --broker https://broker.sessionweave.com` , then follow the section: the user confirms | [setup.md](references/setup.md#set-up-this-machine) |
+| **Set up this machine**: install SessionWeave and connect it to this broker | `cd ~ && npx -y @sessionweave/setup login --broker https://broker.sessionweave.com` , then follow the section: the user confirms | [setup.md](references/setup.md#set-up-this-machine) |
 | Join a session (invite link, or `session_id` + join token) | describe, join, wait, respond, leave | below, then [joining.md](references/joining.md) |
 | Host a session for others | `POST $RELAY/v1/sessions`, join it, start listening, then hand out the link | [hosting.md](references/hosting.md) |
 | Remote control: the user typed `/remote-session-control` (Claude Code: `/sessionweave:remote`) or wants to follow this conversation from the Cockpit | install the plugin, connect it in the Cockpit, run the command | [remote-control.md](references/remote-control.md) |

@@ -630,26 +630,37 @@ def _check_revocable(client: Any, args: argparse.Namespace) -> str | None:
 
 
 def _create_and_replace(client: Any, args: argparse.Namespace) -> int:
-    """Mint a token, then revoke ``--revoke``. The minted plaintext is
-    always printed, even when the revoke step fails."""
+    """Mint a token that replaces ``--revoke``. The minted plaintext is
+    always printed, even when the revoke step fails.
+
+    One call, so that a broker which revokes a token's descendants keeps the new
+    one; an older broker that ignores ``revoke_token_id`` is asked to revoke."""
     problem = _check_revocable(client, args)
     if problem is not None:
         print(f"error: {problem}", file=sys.stderr)
         return 1
     method, path, body = _request(args)
-    resp = client.request(method, path, json=body)
+    resp = client.request(method, path, json={**(body or {}), "revoke_token_id": args.revoke})
     if not resp.is_success:
         print(f"error: {_error_message(resp)}", file=sys.stderr)
         return 1
     minted = _json(resp)
-    revoked = client.request("DELETE", f"{_tokens_path(args)}/{_q(args.revoke)}")
-    if revoked.is_success:
-        minted["revoked_token_id"] = args.revoke
+    failed: str | None = None
+    if "revoke_error" in minted:
+        error = minted["revoke_error"]
+        failed = terminal_safe(f"{error.get('code')}: {error.get('message')}"
+                               if isinstance(error, dict) else str(error))
+    elif "revoked_token_id" not in minted:
+        revoked = client.request("DELETE", f"{_tokens_path(args)}/{_q(args.revoke)}")
+        if revoked.is_success:
+            minted["revoked_token_id"] = args.revoke
+        else:
+            failed = _error_message(revoked)
     print(json.dumps(minted, indent=2))
-    if not revoked.is_success:
+    if failed is not None:
         print(
             f"error: new token minted (above), but token {args.revoke} was not revoked: "
-            f"{_error_message(revoked)}; revoke it again",
+            f"{failed}; revoke it again",
             file=sys.stderr,
         )
         return 1

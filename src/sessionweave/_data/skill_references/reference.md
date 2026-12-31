@@ -37,7 +37,7 @@ token named in their row.
 | `agents_discover`, `agents_launch`, `agents_launch_status` | `GET /v1/agents[/domains]`, `POST /v1/sessions/{sid}/agents`, `GET /v1/sessions/{sid}/agents/{launch_id}` | the coordinator discovers and launches agents — [§4.7](launching-agents.md#47-launching-agents-the-coordinator). |
 | `account_me`, `account_tokens` | `GET /v1/me`, `GET /v1/me/tokens` | `{account_token?}` → the account and its tokens (metadata, never secrets). |
 | `account_token_create` | `POST /v1/me/tokens` | `{label, expires_at?, network_policy?, approved_networks?, revoke_token_id?, account_token?}` → **`token`** (once), `token_id`, …, `revoked_token_id?`. |
-| `account_token_revoke` | `DELETE /v1/me/tokens/{token_id}` | `{token_id, account_token?}` → `{token_id, revoked: true}`. |
+| `account_token_revoke` | `DELETE /v1/me/tokens/{token_id}` | `{token_id, account_token?}` → `{token_id, revoked: true}`. Also revokes every token made with it (`minted_by`). |
 | `account_token_networks` | `GET`/`PUT /v1/me/tokens/{token_id}/networks` | `{token_id, network_policy?, approved_networks?, account_token?}` → `{network_policy, approved_networks}`. |
 | `account_approvals`, `account_approve`, `account_deny` | `/v1/me/network-approvals[/{id}/approve\|deny]` | pending network approvals; approve with `scope` `ip` or `network`. |
 | `admin_accounts`, `admin_account`, `admin_token_create`, `admin_token_revoke`, `admin_token_networks`, `admin_approvals`, `admin_approve`, `admin_deny` | `/v1/accounts/...` | the same for any account, with `admin_token`. |

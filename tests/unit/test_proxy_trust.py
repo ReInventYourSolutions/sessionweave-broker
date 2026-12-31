@@ -266,6 +266,27 @@ CASES: dict[str, tuple[str, str, list[tuple[str, str]], tuple[str, ...], bool]] 
     "forwarded names another": (
         ONE, PROXY, via("forwarded", "for=203.0.113.5, for=10.1.2.3"), LAN, False),
     "forwarded hides the client": (ONE, PROXY, via("forwarded", "for=unknown"), LAN, False),
+    **{
+        f"{name} is another": (ONE, PROXY, via(name, "203.0.113.5"), LAN, False)
+        for name in (
+            "fastly-client-ip", "x-azure-clientip", "x-appengine-user-ip", "x-proxyuser-ip",
+            "wl-proxy-client-ip")
+    },
+    **{
+        f"{name} from a proxy that names no client": (
+            ONE, PROXY, [(name, "10.1.2.3")], LAN, False)
+        for name in (
+            "fastly-client-ip", "x-azure-clientip", "x-appengine-user-ip", "x-proxyuser-ip",
+            "wl-proxy-client-ip", "cdn-loop", "x-original-host", "x-arr-ssl",
+            "x-envoy-internal")
+    },
+    **{
+        f"{name} from a client that is no proxy": (
+            ONE, "10.1.2.3", [(name, "10.1.2.3")], LAN, False)
+        for name in (
+            "fastly-client-ip", "cdn-loop", "x-original-host", "x-arr-ssl", "x-envoy-internal")
+    },
+    "a request id is not a proxy": (ONE, "10.1.2.3", [("x-request-id", "abc")], LAN, True),
     "trust 0.0.0.0/0": ("0.0.0.0/0", "203.0.113.5", xff("10.1.2.3"), LAN, False),
     "trust two halves": ("0.0.0.0/1,128.0.0.0/1", "203.0.113.5", xff("10.1.2.3"), LAN, False),
     "trust star": ("*", "203.0.113.5", xff("10.1.2.3"), LAN, False),

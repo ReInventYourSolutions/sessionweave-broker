@@ -17,7 +17,13 @@ from starlette.routing import Route
 
 from sessionweave.access import admin_matches
 from sessionweave.account_events import EventLog, Origin
-from sessionweave.accounts import Account, AccountStore, AccountToken, AuthResult
+from sessionweave.accounts import (
+    Account,
+    AccountStore,
+    AccountToken,
+    ApproverGoneError,
+    AuthResult,
+)
 from sessionweave.device_logins import ACCOUNT_NAME_RE
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.http_api import (
@@ -250,6 +256,7 @@ async def mint_token(
     origin: Origin,
     firehose: Any = None,
     caller_remote_owner: bool = False,
+    caller_token_id: str | None = None,
 ) -> dict[str, Any]:
     """Mint a token for ``account_id`` from a REST-shaped ``body`` (``label``,
     optional ``expires_at``, ``network_policy``, ``approved_networks``,
@@ -265,7 +272,11 @@ async def mint_token(
     ``revoke_token_id`` names a token of the same account to revoke once the
     new one exists (checked before minting, so an unknown id mints nothing);
     the answer then carries ``revoked_token_id`` (or ``revoke_error`` if that
-    revoke failed: the new token is never lost)."""
+    revoke failed: the new token is never lost).
+
+    A token made with an ordinary token (``caller_token_id``) remembers it and is
+    revoked with it; one made by the admin or a ``remote_owner`` token does not.
+    Replacing the caller, or one it hangs under, keeps the new token."""
     await store.get(account_id)  # account_not_found first
     replace = body.get("revoke_token_id")
     if replace is not None and (not isinstance(replace, str) or not replace):
@@ -289,12 +300,19 @@ async def mint_token(
             ErrorCode.PERMISSION_FORBIDDEN,
             "only the relay admin or a token that has the remote_owner capability "
             "can mint a token with remote_owner")
-    plaintext, meta = await store.create_token(
-        account_id, label, expires_at_ms=_expires_ms(body),
-        max_tokens=deps.account_max_tokens,
-        network_policy=policy, approved_networks=body.get("approved_networks"),
-        replacing=replace, remote_owner=owner,
-    )
+    try:
+        plaintext, meta = await store.create_token(
+            account_id, label, expires_at_ms=_expires_ms(body),
+            max_tokens=deps.account_max_tokens,
+            network_policy=policy, approved_networks=body.get("approved_networks"),
+            replacing=replace, remote_owner=owner,
+            # The calling token must still be usable as the new one is written.
+            approved_by=caller_token_id,
+            minted_by=None if caller_remote_owner else caller_token_id,
+        )
+    except ApproverGoneError as exc:
+        raise ToolError(
+            ErrorCode.INVALID_ACCOUNT_TOKEN, "the account token is no longer valid") from exc
     await emit_account_event(
         deps, account_id, "token.created",
         {"token": {"id": meta.token_id, "label": meta.label}, "by": by, "ip": origin.ip},
@@ -313,7 +331,7 @@ async def mint_token(
         try:
             await revoke_token(
                 deps, store, firehose, account_id, replace, by=by, origin=origin,
-                caller_remote_owner=caller_remote_owner,
+                caller_remote_owner=caller_remote_owner, keep=meta.token_id,
             )
         except ToolError as exc:
             # The new plaintext must never be lost: report, don't raise.
@@ -346,17 +364,22 @@ async def guard_remote_owner_token(
 async def revoke_token(
     deps: ToolDeps, store: AccountStore, firehose: Any, account_id: str,
     token_id: str, *, by: str, origin: Origin, caller_remote_owner: bool = False,
+    keep: str | None = None,
 ) -> None:
-    """Revoke a token (idempotent), cut what it opened, record the event once."""
+    """Revoke a token (idempotent) and every token made with it, cut what they
+    opened, record each revocation once. ``keep``: see ``revoke_token_tree``."""
     await guard_remote_owner_token(
         store, account_id, token_id, by=by, caller_remote_owner=caller_remote_owner,
         action="revoke")
-    after, changed = await store.revoke_token_changed(account_id, token_id)
-    await cut_streams(deps, firehose, account_id, token_id, reason="account token revoked")
-    if changed:
+    _, changed = await store.revoke_token_tree(account_id, token_id, keep=keep)
+    # The named token's streams are cut even when it was revoked already.
+    for cut in dict.fromkeys([token_id, *(tid for tid, _ in changed)]):
+        if cut != keep:
+            await cut_streams(deps, firehose, account_id, cut, reason="account token revoked")
+    for revoked_id, label in changed:
         await emit_account_event(
             deps, account_id, "token.revoked",
-            {"token": {"id": token_id, "label": after.label}, "by": by, "ip": origin.ip},
+            {"token": {"id": revoked_id, "label": label}, "by": by, "ip": origin.ip},
         )
 
 
@@ -370,12 +393,12 @@ async def admin_revoke_token(
 
 async def _mint_response(
     request: Request, deps: ToolDeps, store: AccountStore, account_id: str, *, by: str,
-    caller_remote_owner: bool = False,
+    caller_remote_owner: bool = False, caller_token_id: str | None = None,
 ) -> JSONResponse:
     out = await mint_token(
         deps, store, account_id, await _body(request), by=by,
         origin=origin_from_request(request), firehose=_firehose(request),
-        caller_remote_owner=caller_remote_owner,
+        caller_remote_owner=caller_remote_owner, caller_token_id=caller_token_id,
     )
     return JSONResponse(out, status_code=201)
 
@@ -686,7 +709,7 @@ async def create_my_token(request: Request) -> Response:
         assert auth.account is not None
         return await _mint_response(
             request, deps, store, auth.account.account_id, by="self",
-            caller_remote_owner=auth.remote_owner)
+            caller_remote_owner=auth.remote_owner, caller_token_id=auth.token_id)
     except ToolError as exc:
         return _error_response(exc)
     except ClientDisconnect:

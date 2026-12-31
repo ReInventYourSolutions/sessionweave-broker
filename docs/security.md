@@ -39,6 +39,12 @@ for their own account) says yes; the machine collects an ordinary token once
   cleaned and length-capped, and proves nothing. The approver checks the **code** with the
   person asking. Approving a code somebody else sent you connects their machine to the
   account.
+- **What one approval of a stranger's link gives away:** an ordinary token of your account,
+  with no expiry and no network limit. With it the stranger reads your sessions, deploys and
+  starts agents and so runs commands on your connected machines, and makes more tokens. If you
+  approved one you should not have: **revoke that token** (the Cockpit, My broker tokens, or
+  `token-revoke`). That now also ends every token made with it, at any depth. Look as well at
+  the agent definitions and sessions of your machines: what was deployed stays.
 - Only a hash of the device code is kept; codes and tokens never reach a log, an event or
   the database. Requests live in memory.
 - The machine's routes refuse web pages (`Origin`, `Sec-Fetch-Site`); limits go by client

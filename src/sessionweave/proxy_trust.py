@@ -23,10 +23,17 @@ _BROWSER_HEADERS = frozenset({b"origin", b"sec-fetch-site"})
 _CLIENT_HEADERS = frozenset({
     b"x-real-ip", b"true-client-ip", b"cf-connecting-ip", b"x-original-forwarded-for",
     b"x-client-ip", b"x-cluster-client-ip", b"fly-client-ip", b"x-envoy-external-address",
+    b"fastly-client-ip", b"x-azure-clientip", b"x-appengine-user-ip", b"x-proxyuser-ip",
+    b"wl-proxy-client-ip",
+})
+# A proxy adds these, and they name nobody. Not x-request-id: clients send it
+# themselves, to follow their own requests.
+_PROXY_MARKERS = frozenset({
+    b"via", b"cdn-loop", b"x-original-host", b"x-arr-ssl", b"x-envoy-internal",
 })
 # In the syntax of Forwarded (x-forwarded: sometimes plain addresses).
 _FORWARDED_HEADERS = frozenset({b"forwarded", b"x-forwarded"})
-_PROXY_HEADERS = _CLIENT_HEADERS | _FORWARDED_HEADERS | {b"via"}
+_PROXY_HEADERS = _CLIENT_HEADERS | _FORWARDED_HEADERS | _PROXY_MARKERS
 
 _Address = IPv4Address | IPv6Address
 

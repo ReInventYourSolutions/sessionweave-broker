@@ -190,7 +190,7 @@ def test_skill_names_every_registered_mcp_tool() -> None:
     assert missing == [], f"tools the skill never names: {missing}"
 
 
-SETUP_CMD = "npx -y @sessionweave/setup"
+SETUP_CMD = "cd ~ && npx -y @sessionweave/setup"
 PUBLIC_BROKER = "https://broker.sessionweave.com"
 
 
@@ -272,7 +272,7 @@ def test_no_copyable_command_has_punctuation_glued_to_it() -> None:
         spans = re.finditer(r"`([^`\n]*)`(.?)", text)
         glued = [
             s.group(0) for s in spans
-            if re.match(r"(npx |claude |opencode |pi |/)", s.group(1))
+            if re.match(r"(cd ~ && npx |npx |claude |opencode |pi |/)", s.group(1))
             and s.group(2) in tuple(".,;:!?)")
         ]
         assert glued == [], (name, glued)

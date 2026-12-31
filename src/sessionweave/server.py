@@ -1589,7 +1589,7 @@ def _build_fastmcp(
             _mint_body(label, expires_at, network_policy, approved_networks,
                        revoke_token_id, remote_owner),
             by="self", origin=current_origin(_client_ip(ctx)), firehose=firehose,
-            caller_remote_owner=auth.remote_owner,
+            caller_remote_owner=auth.remote_owner, caller_token_id=auth.token_id,
         )
 
     @_tool("account_token_revoke")
@@ -1601,7 +1601,8 @@ def _build_fastmcp(
         account_token: AccountTokenArg = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Revoke one of your account's tokens; it stops working at once.
+        """Revoke one of your account's tokens; it stops working at once, and so
+    does every token made with it (minted_by in account_tokens), at any depth.
 
     Idempotent: revoking an already revoked token succeeds again. Live
     firehose streams and launchers opened with it are cut, and the remote
@@ -1792,7 +1793,8 @@ def _build_fastmcp(
     ) -> dict[str, Any]:
         """Revoke a token of any account (relay admin only); it stops working at once.
 
-    Idempotent. Live streams and launchers opened with the token are cut.
+    Idempotent. Every token made with it (minted_by in admin_account), at any
+    depth, is revoked too. Live streams and launchers opened with them are cut.
     Returns {"token_id": ..., "revoked": true}. Same as REST DELETE
     /v1/accounts/{account_id}/tokens/{token_id}. Errors: account_not_found,
     token_not_found, plus those of admin_accounts.

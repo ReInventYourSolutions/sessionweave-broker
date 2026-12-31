@@ -10,7 +10,8 @@ instruction. Run each block as written, each in one shell call.
 
 ### 1. Ask for the connection
 
-Show the user the link exactly as printed (do not open it yourself) and the code. A code without a link goes to
+Show the user the link exactly as printed (do not open it yourself) and the code. Tell them too that the broker
+is `https://broker.sessionweave.com`: the approval page must show this same address, or they do not approve. A code without a link goes to
 the broker's administrator. If it says this machine already has a connection, tell the user before going on.
 
 ```bash
@@ -128,7 +129,7 @@ Say that this machine is connected to the broker, and that being woken remotely 
 command, with `claude`, `opencode` or `pi` for `<runtime>`:
 
 ```bash
-npx -y @sessionweave/setup plugin <runtime>
+cd ~ && npx -y @sessionweave/setup plugin <runtime>
 ```
 
 It shows what it would run; `--yes` added after their yes runs it. Then

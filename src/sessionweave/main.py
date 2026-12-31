@@ -22,9 +22,11 @@ def cli() -> None:
         default=os.environ.get("SW_FORWARDED_ALLOW_IPS", "127.0.0.1"),
         help=(
             "Comma-separated CIDRs/IPs whose X-Forwarded-* and Host headers "
-            "uvicorn will trust. Set to '*' or include the docker bridge "
-            "(e.g. '172.17.0.0/16,127.0.0.1') when running behind a "
-            "reverse proxy / TLS terminator. Default: 127.0.0.1."
+            "uvicorn will trust. Behind a reverse proxy / TLS terminator, set this "
+            "to the proxy's exact address (e.g. '172.28.0.10,127.0.0.1'), never a "
+            "Docker network or bridge. A bridge gateway only when it is the address "
+            "a proxy on the host has and nobody else can reach the broker's port. "
+            "Default: 127.0.0.1."
         ),
     )
     parser.add_argument(

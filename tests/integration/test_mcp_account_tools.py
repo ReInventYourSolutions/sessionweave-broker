@@ -631,6 +631,10 @@ async def test_replace_at_the_token_limit(
         resp = await r.http.post(f"/v1/accounts/{aid}/tokens", headers=bearer(ADMIN),
                                  json={"label": "four", "revoke_token_id": tid})
         assert resp.status_code == 201 and resp.json()["revoked_token_id"] == tid
+        # replacing tid also ended "three", made with it: fill the slot again
+        resp = await r.http.post(f"/v1/accounts/{aid}/tokens", headers=bearer(ADMIN),
+                                 json={"label": "filler"})
+        assert resp.status_code == 201, resp.text
         # a revoke_token_id that is already revoked frees nothing
         resp = await r.http.post(f"/v1/accounts/{aid}/tokens", headers=bearer(ADMIN),
                                  json={"label": "five", "revoke_token_id": tid})

@@ -151,6 +151,9 @@ With one valid account token you manage the account's other tokens yourself (bro
 - **A lost token cannot be recovered** (the broker keeps only a hash). Mint a new one
   and revoke the old one in one call: `account_token_create` with `label` and
   `revoke_token_id` (REST: `revoke_token_id` in the `POST /v1/me/tokens` body).
+- Revoking a token also revokes everything made with it (`minted_by` in `account_tokens`), at any
+  depth. So to replace a token use `revoke_token_id`, which keeps the new one; a separate revoke of
+  the old one after the mint would end the new one too.
 - The new `token` is in that answer only. Hand it to the user who asked, labelled,
   and never put it in a session message, a log or a file you did not create for it.
 - Network policies and approvals: `account_token_networks` (read, or change

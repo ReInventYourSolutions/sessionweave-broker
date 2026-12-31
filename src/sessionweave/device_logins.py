@@ -205,11 +205,13 @@ class DeviceLoginManager:
         account_name = None if login_url else _account_name(body.get("account_name"))
 
         address = _address(ip)
-        if sum(r.address == address for r in self._requests.values()) >= MAX_OPEN_PER_ADDRESS:
+        # A refused request is over: it takes no place of its address.
+        open_now = [r for r in self._requests.values() if r.state != "denied"]
+        if sum(r.address == address for r in open_now) >= MAX_OPEN_PER_ADDRESS:
             raise ToolError(
                 ErrorCode.DEVICE_LOGIN_LIMIT, "too many open login requests from this address")
         site = _site(ip)
-        if site and sum(r.site == site for r in self._requests.values()) >= MAX_OPEN_PER_SITE:
+        if site and sum(r.site == site for r in open_now) >= MAX_OPEN_PER_SITE:
             raise ToolError(
                 ErrorCode.DEVICE_LOGIN_LIMIT, "too many open login requests from this network")
         full = len(self._requests) >= MAX_OPEN
@@ -330,7 +332,8 @@ class DeviceLoginManager:
             request.token_id = secrets.token_hex(8)
             token, meta = await store.create_token(
                 account.account_id, request.label, max_tokens=self._deps.account_max_tokens,
-                approved_by=request.owner_token_id, token_id=request.token_id)
+                approved_by=request.owner_token_id, token_id=request.token_id,
+                require_active=True)
             await self._emit(account.account_id, "token.created", {
                 "token": {"id": meta.token_id, "label": meta.label}, "by": "device_login",
                 "ip": ip, "hostname": request.hostname,

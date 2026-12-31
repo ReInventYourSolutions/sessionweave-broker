@@ -57,7 +57,8 @@ def session_creation_mode(env: Mapping[str, str]) -> Literal["open", "account"]:
 _ACCOUNT_COLS = "account_id, name, status, contact, created_by, created_at"
 _TOKEN_COLS = (
     "token_id, account_id, label, created_at, expires_at, revoked_at,"
-    " network_policy, approved_networks, last_used_at, last_used_ip, remote_owner"
+    " network_policy, approved_networks, last_used_at, last_used_ip, remote_owner,"
+    " minted_by"
 )
 # The token (account, id) when it is usable at a time, and the account's tokens
 # neither revoked nor expired at a time, one id left out.
@@ -116,12 +117,14 @@ class AccountToken:
     last_used_ip: str | None = None
     # May answer a remote session's permission prompts (the Cockpit's token).
     remote_owner: bool = False
+    # The ordinary token that made this one: revoking it revokes this one too.
+    minted_by: str | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> AccountToken:
         return cls(
             row[0], row[1], row[2], row[3], row[4], row[5],
-            row[6], tuple(json.loads(row[7])), row[8], row[9], bool(row[10]),
+            row[6], tuple(json.loads(row[7])), row[8], row[9], bool(row[10]), row[11],
         )
 
     def to_public(self) -> dict[str, Any]:
@@ -131,6 +134,7 @@ class AccountToken:
             "last_used_at": self.last_used_at,
             "last_used_ip": self.last_used_ip,
             "remote_owner": self.remote_owner,
+            "minted_by": self.minted_by,
             "token_id": self.token_id,
             "account_id": self.account_id,
             "label": self.label,
@@ -402,6 +406,8 @@ class AccountStore:
         remote_owner: bool = False,
         approved_by: str | None = None,
         token_id: str | None = None,
+        minted_by: str | None = None,
+        require_active: bool = False,
     ) -> tuple[str, AccountToken]:
         """Mint a token; the plaintext is returned here and never stored.
 
@@ -413,7 +419,10 @@ class AccountStore:
         ``approved_by`` names a token of the account that must still be usable
         when the new one is written (else :class:`ApproverGoneError`): a revocation
         that got there first wins. ``token_id`` lets the caller know the new
-        token's id before it is written.
+        token's id before it is written. ``minted_by`` is stored: revoking that
+        token revokes this one (give it as ``approved_by`` too, so it cannot be
+        revoked while this one is written). With ``require_active`` the account
+        must be active when the token is written (``account_not_active``).
         """
         if not 1 <= len(label.strip()) <= LABEL_MAX_LEN or len(label) > LABEL_MAX_LEN:
             raise ToolError(
@@ -436,6 +445,7 @@ class AccountStore:
             network_policy=network_policy,
             approved_networks=tuple(networks),
             remote_owner=remote_owner,
+            minted_by=minted_by,
         )
         conn = self._write_conn()
         # One statement, atomic by itself and with no transaction: other writers
@@ -445,15 +455,18 @@ class AccountStore:
                 cur = await conn.execute(
                     "INSERT INTO account_tokens (token_id, account_id, token_hash,"
                     " label, created_at, expires_at, revoked_at, network_policy,"
-                    " approved_networks, remote_owner)"
-                    " SELECT ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?"
+                    " approved_networks, remote_owner, minted_by)"
+                    " SELECT ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?"
                     f" WHERE (? IS NULL OR EXISTS ({_USABLE_TOKEN_SQL}))"
-                    f" AND (? IS NULL OR ({_ACTIVE_COUNT_SQL}) < ?)",
+                    f" AND (? IS NULL OR ({_ACTIVE_COUNT_SQL}) < ?)"
+                    " AND (? = 0 OR EXISTS (SELECT 1 FROM accounts"
+                    " WHERE account_id = ? AND status = 'active'))",
                     (meta.token_id, account_id, hash_token(plaintext), label,
                      meta.created_at, expires_at_ms, network_policy,
-                     json.dumps(networks), int(remote_owner),
+                     json.dumps(networks), int(remote_owner), minted_by,
                      approved_by, account_id, approved_by, meta.created_at,
-                     max_tokens, account_id, meta.created_at, replacing or "", max_tokens),
+                     max_tokens, account_id, meta.created_at, replacing or "", max_tokens,
+                     int(require_active), account_id),
                 )
             except sqlite3.IntegrityError as exc:  # account deleted concurrently
                 raise _not_found(account_id) from exc
@@ -461,12 +474,13 @@ class AccountStore:
             await cur.close()
             if not inserted:
                 raise await self._why_not_created(
-                    account_id, meta.created_at, max_tokens, replacing, approved_by)
+                    account_id, meta.created_at, max_tokens, replacing, approved_by,
+                    require_active)
         return plaintext, meta
 
     async def _why_not_created(
         self, account_id: str, now_ms: int, max_tokens: int | None,
-        replacing: str | None, approved_by: str | None,
+        replacing: str | None, approved_by: str | None, require_active: bool,
     ) -> Exception:
         """Why ``create_token`` wrote nothing (the approving token first). Should
         the reason be gone by now, the limit, else the approver, is still named."""
@@ -477,6 +491,8 @@ class AccountStore:
             ) as cur:
                 if await cur.fetchone() is None:
                     return ApproverGoneError()
+        if require_active and (await self.get(account_id)).status != "active":
+            return ToolError(ErrorCode.ACCOUNT_NOT_ACTIVE, "the account is not active")
         if max_tokens is None:
             return ApproverGoneError()
         async with conn.execute(
@@ -499,23 +515,34 @@ class AccountStore:
             return [AccountToken.from_row(row) async for row in cur]
 
     async def revoke_token(self, account_id: str, token_id: str) -> AccountToken:
-        """Revoke a token. Idempotent: a revoked token keeps its first revoke time."""
-        return (await self.revoke_token_changed(account_id, token_id))[0]
+        """Revoke a token and what it made. Idempotent: a revoked token keeps its
+        first revoke time."""
+        return (await self.revoke_token_tree(account_id, token_id))[0]
 
-    async def revoke_token_changed(
-        self, account_id: str, token_id: str
-    ) -> tuple[AccountToken, bool]:
-        """Revoke a token; also report whether this call changed the row, so a
-        caller emits ``token.revoked`` exactly once under concurrent revokes."""
+    async def revoke_token_tree(
+        self, account_id: str, token_id: str, *, keep: str | None = None
+    ) -> tuple[AccountToken, list[tuple[str, str]]]:
+        """Revoke a token and every token made with it, at any depth; also return
+        ``(token_id, label)`` of the rows this call changed, so a caller emits
+        ``token.revoked`` exactly once for each under concurrent revokes. It also
+        ends what still lives under an already revoked token. ``keep`` is left
+        alone: the replacement just made by the token it replaces."""
         conn = self._write_conn()
+        # One statement: a token is written either before it (and found) or after
+        # (and then its parent is no longer usable).
         async with self._store._write_tx_lock:
-            cur = await conn.execute(
+            rows = await conn.execute_fetchall(
                 "UPDATE account_tokens SET revoked_at = ?"
-                " WHERE account_id = ? AND token_id = ? AND revoked_at IS NULL",
-                (int(time.time() * 1000), account_id, token_id),
+                " WHERE account_id = ? AND revoked_at IS NULL AND token_id IS NOT ?"
+                " AND token_id IN ("
+                "  WITH RECURSIVE tree(id) AS ("
+                "   SELECT ? UNION SELECT t.token_id FROM account_tokens t"
+                "   JOIN tree ON t.minted_by = tree.id WHERE t.account_id = ?)"
+                "  SELECT id FROM tree)"
+                " RETURNING token_id, label",
+                (int(time.time() * 1000), account_id, keep, token_id, account_id),
             )
-            changed = cur.rowcount > 0
-            await cur.close()
+        changed = [(str(row[0]), str(row[1])) for row in rows]
         return await self._get_token(account_id, token_id), changed
 
     async def _get_token(self, account_id: str, token_id: str) -> AccountToken:

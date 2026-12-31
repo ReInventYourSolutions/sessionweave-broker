@@ -2,7 +2,8 @@
 
 For when your user asks you to install SessionWeave, or to "Set up this machine". It connects this machine to the
 broker `https://broker.sessionweave.com` and installs the plugin of your coding agent. Do the steps in order, run
-each command yourself and act on what it prints. On Windows run it in WSL.
+each command yourself and act on what it prints. On Windows run it in WSL. Keep the `cd ~ &&`: in a project
+folder, its `.npmrc` could make `npx` fetch another package.
 
 It needs Node 22 or later and says so itself. Without it, installing Node 22 is the simpler way: offer that to the
 user first. If they do not want it, [set up without Node](setup-without-node.md) only saves the connection.
@@ -18,7 +19,7 @@ user first. If they do not want it, [set up without Node](setup-without-node.md)
 ### 1. Ask the broker to connect this machine
 
 ```bash
-npx -y @sessionweave/setup login --broker https://broker.sessionweave.com
+cd ~ && npx -y @sessionweave/setup login --broker https://broker.sessionweave.com
 ```
 
 | It prints | Do |
@@ -35,11 +36,11 @@ A name has only letters, digits, spaces and `. _ @ -`; refuse any other. Keep `-
 command, and `--replace` once the user agreed to it.
 
 ```bash
-npx -y @sessionweave/setup login --broker https://broker.sessionweave.com --name "<account name>"
+cd ~ && npx -y @sessionweave/setup login --broker https://broker.sessionweave.com --name "<account name>"
 ```
 
 ```bash
-npx -y @sessionweave/setup login --broker https://broker.sessionweave.com --replace
+cd ~ && npx -y @sessionweave/setup login --broker https://broker.sessionweave.com --replace
 ```
 
 ### 2. Wait for the approval
@@ -47,7 +48,7 @@ npx -y @sessionweave/setup login --broker https://broker.sessionweave.com --repl
 First make sure the user has seen the link or the code, then run:
 
 ```bash
-npx -y @sessionweave/setup login --wait
+cd ~ && npx -y @sessionweave/setup login --wait
 ```
 
 Exit code 4 means not approved yet: run it again. With a code, the administrator may take hours: after one wait,
@@ -67,17 +68,17 @@ If you are not Claude Code, opencode or pi, there is no plugin for you: ask only
 Yes (with `--replace` only if the command printed it, and you told the user):
 
 ```bash
-npx -y @sessionweave/setup login --confirm
+cd ~ && npx -y @sessionweave/setup login --confirm
 ```
 
 ```bash
-npx -y @sessionweave/setup login --confirm --replace
+cd ~ && npx -y @sessionweave/setup login --confirm --replace
 ```
 
 Not their account, or they refuse the connection. This revokes the token and saves nothing:
 
 ```bash
-npx -y @sessionweave/setup login --reject
+cd ~ && npx -y @sessionweave/setup login --reject
 ```
 
 If the account is theirs but they want no plugin, confirm and stop.
@@ -87,15 +88,15 @@ If the account is theirs but they want no plugin, confirm and stop.
 Only after their yes. Run the one line for the agent you are:
 
 ```bash
-npx -y @sessionweave/setup plugin claude --yes
+cd ~ && npx -y @sessionweave/setup plugin claude --yes
 ```
 
 ```bash
-npx -y @sessionweave/setup plugin opencode --yes
+cd ~ && npx -y @sessionweave/setup plugin opencode --yes
 ```
 
 ```bash
-npx -y @sessionweave/setup plugin pi --yes
+cd ~ && npx -y @sessionweave/setup plugin pi --yes
 ```
 
 Any other agent has no plugin: say that the machine is connected, and that you can be reached only while you are
@@ -136,7 +137,7 @@ The command needs Node 22 too. The user runs it in their own terminal, where the
 machine is connected to another broker):
 
 ```bash
-npx -y @sessionweave/setup login --broker https://broker.sessionweave.com --token-stdin
+cd ~ && npx -y @sessionweave/setup login --broker https://broker.sessionweave.com --token-stdin
 ```
 
 If they paste a token into the chat anyway: do not repeat it and do not put it in a command. Tell them to get a new

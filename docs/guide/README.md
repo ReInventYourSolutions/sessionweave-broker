@@ -794,6 +794,16 @@ network for it; any other token gets 403 `permission_forbidden`, so an agent can
 `POST /v1/accounts/{account_id}/tokens` (admin); the CLI flag is `--remote-owner` on
 `token-create` and `my-token-create`. It shows in the token listings and in the mint answer.
 
+**A token remembers who made it** (`minted_by` in the token listings): the ordinary token that
+minted it. Revoking an ordinary token revokes, in the same transaction, everything made with
+it, at any depth: each leaves its own `token.revoked` event, and what it had open ends. So
+revoking one machine's token also ends the tokens that machine made. A token made by a
+`remote_owner` token or by the administrator has no parent (rotating the Cockpit's token ends
+nobody's access), and neither has one that existed before this rule. Revoking an already revoked
+token again ends anything still alive under it. With `revoke_token_id` the new token is kept even
+when the replaced one is the caller itself or a token the caller hangs under; a later revoke of
+that replaced token ends it too.
+
 `GET /v1/me` answers the account, `tokens` (metadata of all its tokens) and
 `current_token`: the token the request used (`token_id`, `label`, `network_policy`,
 `approved_networks`, `last_used_at`, ...) plus `first_use_bound`, the network (CIDR) that
@@ -1667,7 +1677,9 @@ new one and revoke the old one. `--revoke` does both in one go. The old id is ch
 first, so a wrong id mints nothing. If the revoke fails after the mint, the new token is
 still printed and the command exits 1, so you can retry the revoke. A replacement works
 even when the account is at its token limit (`SW_ACCOUNT_MAX_TOKENS`): the token being
-replaced does not count.
+replaced does not count. The token you replace takes everything made with it along
+([§7.2](#72-account-tokens)), except the new token; replace with `revoke_token_id` (or
+`--revoke`), not with a mint and a separate revoke, which would end the new token too.
 
 ```bash
 sessionweave-accounts my-token-create --label laptop --revoke OLD_TOKEN_ID
@@ -1769,8 +1781,8 @@ elsewhere).
 `enable`, `disable` and `delete --yes` are described in [§7.1](#71-administering-accounts).
 Over REST, both mint routes (`POST /v1/me/tokens`, `POST /v1/accounts/{id}/tokens`) also
 take `revoke_token_id` in the body to replace a token in one call; the answer then carries
-`revoked_token_id` (the CLI does the same with two calls, so it works with any broker
-version).
+`revoked_token_id` (the CLI's `--revoke` uses it; with an older broker that ignores the
+field it revokes with a second call).
 
 ---
 
@@ -2487,7 +2499,8 @@ Credential: account token: `account_token`, or an `swa_...` Bearer header.
 | `token_id` | string | yes | The token_id to revoke (from account_tokens). Revoking the token you authenticate with is allowed; it stops working at once. |
 | `account_token` | string | no | One of your account's API tokens (starts with swa_). May be omitted when it arrives as the MCP Authorization: Bearer header. It is a credential: keep it secret. |
 
-Revoke one of your account's tokens; it stops working at once.
+Revoke one of your account's tokens; it stops working at once, and so
+does every token made with it (minted_by in account_tokens), at any depth.
 
 Idempotent: revoking an already revoked token succeeds again. Live
 firehose streams and launchers opened with it are cut, and the remote
@@ -2710,7 +2723,8 @@ Credential: relay admin token: the `admin_token` argument only (never the Bearer
 
 Revoke a token of any account (relay admin only); it stops working at once.
 
-Idempotent. Live streams and launchers opened with the token are cut.
+Idempotent. Every token made with it (minted_by in admin_account), at any
+depth, is revoked too. Live streams and launchers opened with them are cut.
 Returns {"token_id": ..., "revoked": true}. Same as REST DELETE
 /v1/accounts/{account_id}/tokens/{token_id}. Errors: account_not_found,
 token_not_found, plus those of admin_accounts.
@@ -4197,8 +4211,9 @@ zone id.
 A request is **not** approved automatically (it waits for a person) when:
 
 - it carries `Origin` or `Sec-Fetch-Site` (a web page);
-- it carries any forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via` and the
-  like) and did not come through a listed proxy, or the headers do not account for every hop:
+- it carries any forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`,
+  `Fastly-Client-IP`, `Cdn-Loop`, `X-Original-Host`, `X-Envoy-Internal` and the like;
+  `X-Request-Id` does not count, clients send it themselves) and did not come through a listed proxy, or the headers do not account for every hop:
   `X-Forwarded-For` must leave exactly the client once the listed proxies are removed, and no
   other header may name someone else or show a further hop;
 - it comes from a listed proxy, or from an address `SW_FORWARDED_ALLOW_IPS` trusts, with no
@@ -4270,7 +4285,8 @@ The restart also forgets the pending requests; otherwise refuse them with `devic
 ### 21.4 What the machine gets
 
 - One token, handed over once: ordinary (never `remote_owner`), network policy `any`, no
-  expiry, labelled with the approved label. Revoke it in the Cockpit or with `token-revoke`.
+  expiry, labelled with the approved label. Revoke it in the Cockpit or with `token-revoke`:
+  that also revokes every token the machine made with it (§7.2).
 - The device code (`swd_...`) is the machine's secret while it waits. The broker keeps only
   its hash. An unknown, collected or forgotten device code answers `expired`.
 - Requests live in memory only: a restart forgets them.
@@ -4289,7 +4305,7 @@ None of these has a setting. They cannot be changed:
 
 | what | limit |
 |---|---|
-| open requests per address (IPv4 address, IPv6 /64) | 10, then 429 `device_login_limit` |
+| open requests per address (IPv4 address, IPv6 /64) | 10, then 429 `device_login_limit`; denied ones do not count |
 | open requests per IPv6 /48 | 50 |
 | open requests in total | 1000; then a denied one is dropped first, else the oldest pending one of the address with the most open ones |
 | new requests per address | 10 a minute |

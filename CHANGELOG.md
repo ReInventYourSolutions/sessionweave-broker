@@ -26,7 +26,12 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   `status: "auto"` activates only a plain name (ASCII letters, digits, spaces and `. _ @ -`;
   `José` waits for the administrator). Without `SW_LOGIN_URL`, machines that name an account
   are approved on the listed networks, also on a broker that has a Cockpit.
-- A migration (broker id) applies at startup, safe when two processes upgrade together.
+- Tokens remember the ordinary token that made them (`minted_by` in token listings).
+  **Revoking an ordinary token now revokes everything made with it**, at any depth, with one
+  `token.revoked` event each. Tokens made by a `remote_owner` token or by the administrator,
+  and existing ones, have no parent. `revoke_token_id` keeps the new token; the CLI's `--revoke`
+  now replaces in one call.
+- Migrations (broker id, `minted_by`) apply at startup, safe when two processes upgrade together.
 
 ### Changed
 
@@ -44,10 +49,16 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   everyone, a wide network, an IPv4-mapped entry or one with a zone id. An invalid
   `SW_LOGIN_URL`, `SW_AUTO_ACTIVATE_NETWORKS` or `SW_AUTO_ACTIVATE_NAMES` stops the start.
 - A startup that fails after the database opened now exits instead of hanging.
+- Denied login requests no longer count towards an address's limit of open requests.
+- A token is not written for an account disabled while its device login is collected.
+- More proxy headers keep a request from being approved automatically (`Fastly-Client-IP`,
+  `Cdn-Loop`, `X-Original-Host`, `X-Envoy-Internal` and others).
+- The `--forwarded-allow-ips` help no longer suggests `*` or a Docker bridge.
 - `uvicorn>=0.31.0`.
 - Skill (0.32.0): "Set up this machine" (`npx -y @sessionweave/setup`, and a curl way without
   Node); the skill's description says it is for installing and setting up too; the reference
-  lists the device login tools, error codes and `/v1/info` fields.
+  lists the device login tools, error codes and `/v1/info` fields. The setup commands run from
+  the home directory, and the curl way tells the user the broker's address to compare.
 
 ### Fixed
 

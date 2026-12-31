@@ -78,7 +78,7 @@ def test_two_processes_upgrade_together(tmp_path: Path) -> None:
                 child.kill()
         with contextlib.closing(sqlite3.connect(path)) as db:
             assert db.execute(
-                "SELECT count(*), max(version) FROM _migrations").fetchone() == (11, 11)
+                "SELECT count(*), max(version) FROM _migrations").fetchone() == (12, 12)
 
 
 @pytest.mark.parametrize("recorded", [False, True], ids=["in a migration", "after them"])
