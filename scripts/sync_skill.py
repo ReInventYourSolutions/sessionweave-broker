@@ -23,7 +23,7 @@ def main(argv: list[str], *, source: Path = SOURCE, data: Path = DATA) -> int:
     wanted = {data / "skill.md": (source / "SKILL.md").read_bytes()}
     for ref in (source / "references").glob("*.md"):
         wanted[data / "skill_references" / ref.name] = ref.read_bytes()
-    stale = [p for p in (data / "skill_references").glob("*") if p not in wanted]
+    stale = [p for p in (data / "skill_references").glob("*.md") if p not in wanted]
     changed = [p for p, body in wanted.items() if not p.is_file() or p.read_bytes() != body]
 
     if check:

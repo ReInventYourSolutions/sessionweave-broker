@@ -3,8 +3,9 @@ the canonical skill in this repo (``skills/sessionweave-participant/``).
 
 The broker ships its own copy under ``src/sessionweave/_data/skill.md`` so a
 ``pip install sessionweave-broker`` is self-contained and offline (mirrors how
-``openapi.yaml`` is shipped). This test keeps the two byte-identical. It skips
-when the canonical source is absent (e.g. an sdist built without ``skills/``).
+``openapi.yaml`` is shipped). This test keeps the two byte-identical
+(``python scripts/sync_skill.py`` refreshes the copy). It skips when the
+canonical source is absent (e.g. an sdist built without ``skills/``).
 """
 from __future__ import annotations
 
@@ -47,6 +48,40 @@ def _sync_script() -> ModuleType:
     return module
 
 
+def _start_page() -> str:
+    path = _broker_root() / "src" / "sessionweave" / "_data" / "skill.md"
+    return path.read_text(encoding="utf-8")
+
+
+def test_start_page_is_short() -> None:
+    assert len(_start_page().splitlines()) <= 200
+
+
+def test_join_is_possible_from_the_start_page() -> None:
+    """An agent holding only an invite link can join and work from skill.md."""
+    text = _start_page()
+    needed = [
+        "/invite/",
+        "/participants",
+        "participant_token",
+        "/participants/me/inbox/wait",
+        "/commands/$CID/responses",
+        "/supervisor/notes/",
+        "feedback",
+        "supervisor.note",
+        "participant_removed",
+    ]
+    assert [n for n in needed if n not in text] == []
+
+
+def test_start_page_lists_every_reference() -> None:
+    text = _start_page()
+    refs = _broker_root() / "src" / "sessionweave" / "_data" / "skill_references"
+    missing = [p.name for p in refs.glob("*.md") if f"](references/{p.name}" not in text]
+    assert missing == []
+    assert len(list(refs.glob("*.md"))) == 14
+
+
 def test_bundled_skill_matches_canonical_source() -> None:
     bundled = _broker_root() / "src" / "sessionweave" / "_data" / "skill.md"
     canonical = _broker_root() / "skills" / "sessionweave-participant" / "SKILL.md"
@@ -56,7 +91,7 @@ def test_bundled_skill_matches_canonical_source() -> None:
         encoding="utf-8"
     ), (
         "broker bundled skill drifted from skills/sessionweave-participant/"
-        "SKILL.md. Re-copy the canonical skill into src/sessionweave/_data/."
+        "SKILL.md. Run python scripts/sync_skill.py."
     )
 
 
@@ -65,8 +100,8 @@ def test_bundled_references_match_canonical() -> None:
     canonical = _broker_root() / "skills" / "sessionweave-participant" / "references"
     if not canonical.parent.exists():
         pytest.skip("canonical skill source not present (isolated build)")
-    ours = {p.name: p.read_bytes() for p in bundled.glob("*")}
-    theirs = {p.name: p.read_bytes() for p in canonical.glob("*")}
+    ours = {p.name: p.read_bytes() for p in bundled.glob("*.md")}
+    theirs = {p.name: p.read_bytes() for p in canonical.glob("*.md")}
     assert set(ours) == set(theirs), "run python scripts/sync_skill.py"
     assert ours == theirs, "run python scripts/sync_skill.py"
 

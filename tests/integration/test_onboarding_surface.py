@@ -60,9 +60,10 @@ async def test_skill_md_fallback_downgrades_scheme_for_plain_http() -> None:
             body = r.text
             assert "broker.sessionweave.com" not in body
             assert f"http://{netloc}" in body
-            assert f"ws://{netloc}" in body
             # the canonical skill's one wss:// host literal must downgrade
-            assert f"wss://{netloc}" not in body
+            ref = (await c.get("/skill/references/transports.md")).text
+            assert f"ws://{netloc}" in ref
+            assert f"wss://{netloc}" not in ref
 
 
 @pytest.mark.integration

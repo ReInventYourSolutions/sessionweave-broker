@@ -5,6 +5,16 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 ## [Unreleased]
 
+### Added
+
+- `GET /skill/references/{name}`: the participant skill's reference files, rewritten for this broker.
+  Links in the served skill point at this route.
+
+### Changed
+
+- Skill (0.31.0): a short start page (enough on its own to join a session with curl) plus one
+  reference file per topic under `references/`. Section numbers are unchanged.
+
 ## [0.40.1] - 2026-12-29
 
 ### Changed

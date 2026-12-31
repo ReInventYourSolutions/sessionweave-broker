@@ -75,6 +75,7 @@ broker hands out links to itself). Everything except the SDK links works offline
 | `/` | index of everything below |
 | `/api`, `/openapi.yaml` | Swagger UI and the OpenAPI 3.0 spec |
 | `/skill.md` | the participant skill rewritten for this broker (`?download=1` to save it) |
+| `/skill/references/{name}` | the skill's reference files, rewritten the same way (the links in `/skill.md` point here) |
 | `/connect.mcp.json` | a ready `.mcp.json` snippet (account mode adds the `Authorization` header) |
 | `/sdk`, `/sdk.md` | the README of the installed `sessionweave-sdk` and `pip install sessionweave-sdk==<the version this broker runs with>` |
 | `/sdk/sessionweave-client.tar.gz` | legacy SDK download (brokers before the repository split served a bundled copy): now a `307` redirect to that version's sdist on PyPI |
@@ -614,8 +615,10 @@ should not emit them.
 - **curl / any HTTP client**: give the agent the invite URL.
 - **Skill**: an agent with the [participant skill](../../skills/sessionweave-participant/SKILL.md)
   (under `~/.claude/skills/`, or from `GET <broker>/skill.md?download=1`) knows the whole
-  flow: modes, dispatch, invite links, recovery. [`skills/README.md`](../../skills/README.md)
-  shows how to install it (symlink a clone, or fetch the single file).
+  flow: modes, dispatch, invite links, recovery. It is a short start page (joining with curl)
+  plus reference files it opens on demand. [`skills/README.md`](../../skills/README.md)
+  shows how to install it (symlink a clone, or fetch the single file; in a downloaded
+  `skill.md` the references open on the broker).
 - **`sessionweave-join "<link>"`** (installed with the broker) is the "I just received an
   invite link, what is it?" entry point: it prints the broker URL, session id, purpose
   kind, role assignment and instructions (`--json` for machine output). It does **not**
