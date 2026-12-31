@@ -4,6 +4,9 @@ Two credentials, chosen by the command:
 
 * admin commands (``create``, ``list``, ``show``, ``tokens``, ``token-create``,
   ...) need the relay admin token (``--admin-token`` or ``SW_ADMIN_TOKEN``);
+  among them ``device-logins``, ``device-login-approve`` and ``device-login-deny``
+  decide the machines that ask to be connected (the text a machine sent is printed
+  with control characters escaped);
 * ``me`` and the ``my-*`` commands act on the caller's own account and need one
   of its account tokens (``--token`` or ``SW_ACCOUNT_TOKEN``);
 * the ``composition*`` commands drive composed sessions as their operator (the
@@ -32,6 +35,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -63,6 +67,11 @@ USER_COMMANDS = frozenset({
 }) | COMPOSITION_COMMANDS | REMOTE_COMMANDS
 # Commands that need no credential.
 PUBLIC_COMMANDS = frozenset({"definition-template"})
+# The administrator's side of a machine's login.
+DEVICE_LOGIN_COMMANDS = frozenset({
+    "device-logins", "device-login-approve", "device-login-deny",
+})
+_ACCOUNT_ID_RE = re.compile(r"acc_[0-9a-f]{16}")
 
 
 def _base_url(url: str) -> str:
@@ -159,6 +168,14 @@ def _parser() -> argparse.ArgumentParser:
     tr = sub.add_parser("token-revoke", help="[admin] revoke an API token")
     tr.add_argument("account_id")
     tr.add_argument("token_id")
+    sub.add_parser("device-logins", help="[admin] list the machines waiting to be approved")
+    da = sub.add_parser("device-login-approve",
+                        help="[admin] connect a waiting machine to an account")
+    da.add_argument("code", help="the code the machine shows, XXXX-XXXX")
+    da.add_argument("account", help="the account's id (acc_...) or its exact name")
+    da.add_argument("--label", help="name the machine's token (default: the machine's own)")
+    dd = sub.add_parser("device-login-deny", help="[admin] refuse a waiting machine")
+    dd.add_argument("code", help="the code the machine shows, XXXX-XXXX")
 
     # ---- self-service commands (account token) ----
     sub.add_parser("me", help="[account] show your account and its tokens")
@@ -369,6 +386,10 @@ def _request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]
         if args.pending:
             body["status"] = "pending"
         return "POST", "/v1/accounts", body
+    if cmd == "device-logins":
+        return "GET", "/v1/device-logins", None
+    if cmd == "device-login-deny":
+        return "POST", "/v1/device-logins/deny", {"user_code": args.code}
     if cmd == "list":
         return "GET", "/v1/accounts", None
     if cmd == "events":
@@ -621,6 +642,8 @@ def main(argv: list[str] | None = None) -> int:
         with _client(args.url, token) as client:
             if replacing:
                 return _create_and_replace(client, args)
+            if args.command == "device-login-approve":
+                return _device_login_approve(client, args)
             if args.command == "composition-update":
                 body, problem = _update_body(client, args)
                 if body is None:
@@ -641,6 +664,8 @@ def main(argv: list[str] | None = None) -> int:
     except httpx.HTTPError as exc:
         print(f"error: cannot reach {args.url}: {exc}", file=sys.stderr)
         return 1
+    if args.command in DEVICE_LOGIN_COMMANDS:
+        return _finish_safely(resp)
     if not resp.is_success:
         print(f"error: {_error_message(resp)}", file=sys.stderr)
         return 1
@@ -653,6 +678,42 @@ def main(argv: list[str] | None = None) -> int:
         print(terminal_safe(json.dumps(resp.json(), indent=2)))
         return 0
     _print_json(resp)
+    return 0
+
+
+def _device_login_approve(client: Any, args: argparse.Namespace) -> int:
+    """Approve the machine of ``args.code`` for the account given by id or name."""
+    account_id: str = args.account
+    if not _ACCOUNT_ID_RE.fullmatch(account_id):
+        listing = client.request("GET", "/v1/accounts")
+        if not listing.is_success:
+            return _finish_safely(listing)
+        # As the broker compares names (unique, ASCII case ignored).
+        wanted = args.account.encode().lower()
+        found = [a["account_id"] for a in listing.json()["accounts"]
+                 if a["name"].encode().lower() == wanted]
+        if not found:
+            print(terminal_safe(
+                f"error: no account named {args.account}; create it first: "
+                f"sessionweave-accounts create {shlex.quote(args.account)}"), file=sys.stderr)
+            return 1
+        account_id = found[0]
+    body = {"user_code": args.code, "account_id": account_id}
+    if args.label is not None:
+        body["label"] = args.label
+    return _finish_safely(client.request("POST", "/v1/device-logins/approve", json=body))
+
+
+def _finish_safely(resp: httpx.Response) -> int:
+    """As ``_finish``, for answers that carry a stranger's text."""
+    if not resp.is_success:
+        print(terminal_safe(f"error: {_error_message(resp)}"), file=sys.stderr)
+        return 1
+    try:
+        text = json.dumps(resp.json(), indent=2)
+    except ValueError:
+        text = resp.text
+    print(terminal_safe(text))
     return 0
 
 

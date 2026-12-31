@@ -29,6 +29,26 @@ Only SHA-256 digests of tokens are stored (in memory and in SQLite); comparisons
 constant-time. Failed-token attempts are throttled per (session id, source IP); a valid
 token is never throttled.
 
+## Device login
+
+A machine asks for a login without a credential; an approver (the admin, or a Cockpit user
+for their own account) says yes; the machine collects an ordinary token once
+([guide §21](guide/README.md#21-connecting-a-machine-device-login)).
+
+- The requester's text (label, host name, account name) comes from a stranger: it is
+  cleaned and length-capped, and proves nothing. The approver checks the **code** with the
+  person asking. Approving a code somebody else sent you connects their machine to the
+  account.
+- Only a hash of the device code is kept; codes and tokens never reach a log, an event or
+  the database. Requests live in memory.
+- The machine's routes refuse web pages (`Origin`, `Sec-Fetch-Site`); limits go by client
+  address.
+- **Automatic activation** (`SW_AUTO_ACTIVATE_NETWORKS`, off by default) trusts the client
+  address, so a proxy that adds no forwarding header, inside a listed network, lets everyone
+  in. With `any-name` the account name is the only credential. A name that only looks like
+  an existing one is never approved automatically. Read
+  [guide §21.3](guide/README.md#213-automatic-activation-optional-and-a-risk) before using it.
+
 ## Participant hijack
 
 `ConnectionManager.bind` is intentionally **last-resume-wins**: a second client presenting

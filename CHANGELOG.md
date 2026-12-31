@@ -3,7 +3,43 @@
 All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions follow
 [Semantic Versioning](https://semver.org/); releases are tagged `vX.Y.Z`.
 
-## [Unreleased]
+## [0.42.0] - unreleased
+
+### Added
+
+- **Device login** (guide §21): a machine asks for a login, a user approves it in the Cockpit or
+  the administrator approves it, and the machine collects an ordinary account token once.
+  `POST /v1/device-logins`, `/token`, `/lookup`, `/approve`, `/deny`, `GET /v1/device-logins`;
+  errors `device_login_not_found`, `device_login_decided`, `device_login_limit`,
+  `device_login_failed`, `account_not_active`; account events `device_login.approved` and
+  `token.created` with `by: "device_login"`. Needs the persistence DB.
+- Administrator: CLI `sessionweave-accounts device-logins`, `device-login-approve CODE ACCOUNT
+  [--label]`, `device-login-deny CODE`; MCP tools `admin_device_logins`,
+  `admin_device_login_approve`, `admin_device_login_deny` (77 -> 80). No MCP tool starts or
+  collects a login.
+- `SW_LOGIN_URL`: the Cockpit page where a user approves a machine. `/v1/info` gains `login_url`,
+  `broker_id` and `capabilities.device_login`.
+- **Automatic activation**, off by default: `SW_AUTO_ACTIVATE_NETWORKS` and
+  `SW_AUTO_ACTIVATE_NAMES` (`new-names` or `any-name`); `POST /v1/accounts` takes
+  `status: "auto"` (event `account.auto_activated`). An automatic approval is collected within
+  600 s; a name that only looks like an existing one is never approved automatically.
+- A migration (broker id) applies at startup, safe when two processes upgrade together.
+
+### Changed
+
+- With automatic activation on, the broker does not start when `SW_FORWARDED_ALLOW_IPS` trusts
+  everyone, a wide network, an IPv4-mapped entry or one with a zone id. An invalid
+  `SW_LOGIN_URL`, `SW_AUTO_ACTIVATE_NETWORKS` or `SW_AUTO_ACTIVATE_NAMES` stops the start.
+- A startup that fails after the database opened now exits instead of hanging.
+- `uvicorn>=0.31.0`.
+
+### Fixed
+
+- A token is created with one statement, so a refusal (token limit) rolls back nothing else.
+- `POST` and `PUT` on the `/v1/me` token routes read the body before authenticating, so a token
+  revoked while it was arriving does nothing.
+
+## [0.41.0] - unreleased
 
 ### Added
 
