@@ -73,6 +73,23 @@ def test_join_is_possible_from_the_start_page() -> None:
     ]
     assert [n for n in needed if n not in text] == []
 
+    # A shell may forget every variable between calls, and the token comes only once.
+    join = text[text.index("### 2. Join"):text.index("### 3. Wait")]
+    for needed_in_join in [
+        "umask 077",
+        'mktemp "$DIR/',
+        '-o "$SAVED"',
+        '= 201 ]',
+        'jq -r .participant_token "$SAVED"',
+        "participant_id",
+        "SAVED=<",
+    ]:
+        assert needed_in_join in join, needed_in_join
+    # `undo` needs a journal kept from the start, and is answered with an outcome.
+    assert "journal.jsonl" in text[:text.index("### 4. Respond")]
+    undo = re.search(r"^- `undo`:.*?(?=^\S|^- |\Z)", text, flags=re.M | re.S)
+    assert undo is not None and "outcome" in undo.group(0)
+
 
 def test_start_page_lists_every_reference() -> None:
     text = _start_page()
