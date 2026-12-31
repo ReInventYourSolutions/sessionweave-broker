@@ -289,6 +289,14 @@ class AccountStore:
             raise _not_found(account_id)
         return Account(*row)
 
+    async def find_by_name(self, name: str) -> Account | None:
+        """The account of ``name``, without regard to case (as the column compares)."""
+        async with self._read().execute(
+            f"SELECT {_ACCOUNT_COLS} FROM accounts WHERE name = ?", (name,)
+        ) as cur:
+            row = await cur.fetchone()
+        return None if row is None else Account(*row)
+
     async def list_accounts(self) -> list[Account]:
         async with self._read().execute(
             f"SELECT {_ACCOUNT_COLS} FROM accounts ORDER BY created_at, account_id"

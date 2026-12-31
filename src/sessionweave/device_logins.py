@@ -1,5 +1,8 @@
 """Device login: a machine asks, an approver decides, the machine collects a token once.
 
+With automatic activation, a machine on a listed network that names an account
+may be approved at once. Whatever is unclear stays pending, for a person.
+
 The requests live in memory only, so a restart forgets them. Of the device code
 only the hash is kept; codes and tokens never reach a log, an event, an error
 text or the database. Entries go ``pending`` -> ``approved`` -> ``collecting``
@@ -22,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from sessionweave.access import AuthFailureLimiter, hash_token
 from sessionweave.accounts import (
     LABEL_MAX_LEN,
+    Account,
     AccountStore,
     ApproverGoneError,
     address_key,
@@ -50,6 +54,7 @@ MAX_ADDRESS_KEYS = 10_000
 MAX_OPEN = 1000
 CREATIONS_PER_MINUTE = 10
 POLLS_PER_MINUTE = 120
+AUTO_ATTEMPTS, AUTO_ATTEMPTS_WINDOW_S = 10, 600  # approved or not
 WRONG_CODES, WRONG_CODES_WINDOW_S = 30, 600
 _ACCOUNT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,63}")
 
@@ -166,6 +171,7 @@ class DeviceLoginManager:
 
         self._creations = limiter(CREATIONS_PER_MINUTE, 60, MAX_ADDRESS_KEYS)
         self._polls = limiter(POLLS_PER_MINUTE, 60, MAX_ADDRESS_KEYS)
+        self._attempts = limiter(AUTO_ATTEMPTS, AUTO_ATTEMPTS_WINDOW_S, MAX_ADDRESS_KEYS)
         self._wrong_codes = limiter(WRONG_CODES, WRONG_CODES_WINDOW_S)
 
     def collections(self) -> list[asyncio.Task[dict[str, Any]]]:
@@ -198,7 +204,13 @@ class DeviceLoginManager:
         victim = self._victim() if full else None
         if full and victim is None:
             raise ToolError(ErrorCode.DEVICE_LOGIN_LIMIT, "too many open login requests")
+        attempt = auto_allowed and account_name is not None
+        if attempt and self._attempts.is_throttled("", address):
+            raise ToolError(
+                ErrorCode.RATE_LIMITED, "too many automatic logins from this address")
         self._charge(self._creations, address, "too many login requests from this address")
+        if attempt:
+            self._attempts.record_failure("", address)
         if victim is not None:
             self._remove(victim)
             logger.info("device login evicted (too many open requests): address=%s", victim.ip)
@@ -216,15 +228,53 @@ class DeviceLoginManager:
         )
         self._requests[request.digest] = self._by_code[user_code] = request
         logger.info("device login created: address=%s", ip)
-        url = (
-            f"{login_url}#code={_shown(user_code)}&broker={self._deps.broker_id}"
-            if login_url else None
-        )
-        return {
+        out = {
             "device_code": device_code, "user_code": _shown(user_code),
-            "verification_url": url, "expires_in": lifetime,
-            "interval": POLL_INTERVAL_S, "status": "pending",
+            "verification_url": (
+                f"{login_url}#code={_shown(user_code)}&broker={self._deps.broker_id}"
+                if login_url else None),
+            "expires_in": lifetime, "interval": POLL_INTERVAL_S, "status": "pending",
         }
+        if attempt and await self._auto_approve(request):
+            out.update(user_code=None, verification_url=None, status="approved")
+        return out
+
+    async def _auto_approve(self, request: _Request) -> bool:
+        """Approve ``request`` if its name may have a token without a person: a
+        new name gets an account; an existing active one only with ``any-name``.
+        On any doubt or failure the request stays pending."""
+        store = self._store()
+        level, name = self.settings.auto_names, request.account_name
+        assert name is not None
+        try:
+            account: Account | None = await store.find_by_name(name)
+            made = False
+            # A person may have decided while the database answered.
+            if account is None and request.state == "pending":
+                try:
+                    account = await store.create(name, created_by="auto")
+                    made = True
+                except ToolError as exc:
+                    if exc.code is not ErrorCode.ACCOUNT_NAME_TAKEN:
+                        raise
+                    account = await store.find_by_name(name)  # someone else's, just now
+            if account is None or account.status != "active":
+                return False
+            if not made and level != "any-name":
+                return False
+            await self._grant(
+                store, request, account.account_id, label="", owner_token_id=None,
+                by=f"auto:{level}", approver_ip=None)
+        except ToolError as exc:
+            logger.info(
+                "device login not approved automatically: address=%s reason=%s",
+                request.ip, exc.code.value)
+            return False
+        except Exception:
+            logger.exception(
+                "device login: automatic approval failed, the request stays pending")
+            return False
+        return True
 
     async def collect(self, device_code: str, *, ip: str) -> dict[str, Any]:
         store = self._store()
@@ -316,6 +366,23 @@ class DeviceLoginManager:
         account = await store.get(account_id)
         if account.status != "active":
             raise _not_active()
+        owner_token_id = None
+        if approver.kind == "owner":
+            owner_token_id = approver.token_id or ""  # none: never usable
+        await self._grant(
+            store, request, account_id, label=chosen, owner_token_id=owner_token_id,
+            by="admin" if approver.kind == "admin" else "self", approver_ip=ip)
+        return {
+            "status": "approved", "account_id": account_id,
+            "account_name": account.name, "label": request.label,
+        }
+
+    async def _grant(
+        self, store: AccountStore, request: _Request, account_id: str, *, label: str,
+        owner_token_id: str | None, by: str, approver_ip: str | None,
+    ) -> None:
+        """Turn a pending request into an approved one of an active account, if
+        it still is pending and the account has room; record it."""
         await self._drop_orphaned(store, account_id)
         active = await self._active_tokens(store, account_id)
 
@@ -344,19 +411,14 @@ class DeviceLoginManager:
                 f"machines (limit {limit}); revoke one before approving a machine")
         request.state = "approved"
         request.account_id = account_id
-        if approver.kind == "owner":
-            request.owner_token_id = approver.token_id or ""  # none: never usable
-        request.label = chosen or request.label
+        request.owner_token_id = owner_token_id
+        request.label = label or request.label
         request.expires_at = max(
             request.expires_at, self.clock_ms() + APPROVED_LIFETIME_S * 1000)
         await self._emit(account_id, "device_login.approved", {
             "label": request.label, "hostname": request.hostname, "ip": request.ip,
-            "by": "admin" if approver.kind == "admin" else "self", "approver_ip": ip,
+            "by": by, "approver_ip": approver_ip,
         })
-        return {
-            "status": "approved", "account_id": account_id,
-            "account_name": account.name, "label": request.label,
-        }
 
     def deny(self, user_code: str, approver: Approver) -> dict[str, Any]:
         self._store()

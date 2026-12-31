@@ -26,6 +26,7 @@ from sessionweave.http_api import (
     _request_source_ip,
     origin_from_request,
 )
+from sessionweave.proxy_trust import may_auto_approve
 from sessionweave.tools import ToolDeps, authenticate_account, emit_account_event
 
 logger = logging.getLogger(__name__)
@@ -499,9 +500,18 @@ async def create_account(request: Request) -> Response:
         created_by = body.get("created_by", "admin")
         if not isinstance(status, str) or not isinstance(created_by, str):
             raise _bad("status and created_by must be strings")
+        # "auto": active for a caller (the Cockpit) on a listed network.
+        auto = status == "auto"
+        if auto:
+            networks = deps.device_login_settings.auto_networks
+            status = "active" if may_auto_approve(request.scope, networks) else "pending"
         account = await store.create(
             name, status=status, contact=_opt_str(body, "contact"), created_by=created_by
         )
+        if auto and account.status == "active":
+            await emit_account_event(
+                deps, account.account_id, "account.auto_activated",
+                {"ip": _request_source_ip(request)})
         return JSONResponse(account.to_public(), status_code=201)
     except ToolError as exc:
         return _error_response(exc)
