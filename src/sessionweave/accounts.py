@@ -58,6 +58,17 @@ _TOKEN_COLS = (
     "token_id, account_id, label, created_at, expires_at, revoked_at,"
     " network_policy, approved_networks, last_used_at, last_used_ip, remote_owner"
 )
+# The token (account, id) when it is usable at a time, and the account's tokens
+# neither revoked nor expired at a time, one id left out.
+_USABLE_TOKEN_SQL = (
+    "SELECT 1 FROM account_tokens t JOIN accounts a USING (account_id)"
+    " WHERE t.account_id = ? AND t.token_id = ? AND t.revoked_at IS NULL"
+    " AND (t.expires_at IS NULL OR t.expires_at > ?) AND a.status = 'active'"
+)
+_ACTIVE_COUNT_SQL = (
+    "SELECT COUNT(*) FROM account_tokens WHERE account_id = ? AND revoked_at IS NULL"
+    " AND (expires_at IS NULL OR expires_at > ?) AND token_id != ?"
+)
 NETWORK_POLICIES: frozenset[str] = frozenset({"any", "first_use", "approved_only"})
 APPROVAL_TTL_MS = 24 * 3_600_000
 MAX_PENDING_PER_TOKEN = 10
@@ -389,42 +400,57 @@ class AccountStore:
             remote_owner=remote_owner,
         )
         conn = self._write_conn()
-        async with self._store._write_tx_lock, write_tx(conn):
-            if approved_by is not None:
-                async with conn.execute(
-                    "SELECT 1 FROM account_tokens t JOIN accounts a USING (account_id)"
-                    " WHERE t.account_id = ? AND t.token_id = ? AND t.revoked_at IS NULL"
-                    " AND (t.expires_at IS NULL OR t.expires_at > ?) AND a.status = 'active'",
-                    (account_id, approved_by, meta.created_at),
-                ) as cur:
-                    if await cur.fetchone() is None:
-                        raise ApproverGoneError
-            if max_tokens is not None:
-                async with conn.execute(
-                    "SELECT COUNT(*) FROM account_tokens WHERE account_id = ?"
-                    " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
-                    " AND token_id != ?",
-                    (account_id, meta.created_at, replacing or ""),
-                ) as cur:
-                    row = await cur.fetchone()
-                if row is not None and row[0] >= max_tokens:
-                    raise ToolError(
-                        ErrorCode.ACCOUNT_TOKEN_LIMIT,
-                        f"this account already has {row[0]} active tokens (limit "
-                        f"{max_tokens}); revoke one before minting another",
-                    )
+        # One statement, atomic by itself and with no transaction: other writers
+        # use this connection without the lock, and a rollback would undo theirs.
+        async with self._store._write_tx_lock:
             try:
-                await conn.execute(
+                cur = await conn.execute(
                     "INSERT INTO account_tokens (token_id, account_id, token_hash,"
                     " label, created_at, expires_at, revoked_at, network_policy,"
-                    " approved_networks, remote_owner) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                    " approved_networks, remote_owner)"
+                    " SELECT ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?"
+                    f" WHERE (? IS NULL OR EXISTS ({_USABLE_TOKEN_SQL}))"
+                    f" AND (? IS NULL OR ({_ACTIVE_COUNT_SQL}) < ?)",
                     (meta.token_id, account_id, hash_token(plaintext), label,
                      meta.created_at, expires_at_ms, network_policy,
-                     json.dumps(networks), int(remote_owner)),
+                     json.dumps(networks), int(remote_owner),
+                     approved_by, account_id, approved_by, meta.created_at,
+                     max_tokens, account_id, meta.created_at, replacing or "", max_tokens),
                 )
             except sqlite3.IntegrityError as exc:  # account deleted concurrently
                 raise _not_found(account_id) from exc
+            inserted = cur.rowcount
+            await cur.close()
+            if not inserted:
+                raise await self._why_not_created(
+                    account_id, meta.created_at, max_tokens, replacing, approved_by)
         return plaintext, meta
+
+    async def _why_not_created(
+        self, account_id: str, now_ms: int, max_tokens: int | None,
+        replacing: str | None, approved_by: str | None,
+    ) -> Exception:
+        """Why ``create_token`` wrote nothing (the approving token first). Should
+        the reason be gone by now, the limit, else the approver, is still named."""
+        conn = self._write_conn()
+        if approved_by is not None:
+            async with conn.execute(
+                _USABLE_TOKEN_SQL, (account_id, approved_by, now_ms)
+            ) as cur:
+                if await cur.fetchone() is None:
+                    return ApproverGoneError()
+        if max_tokens is None:
+            return ApproverGoneError()
+        async with conn.execute(
+            _ACTIVE_COUNT_SQL, (account_id, now_ms, replacing or "")
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None
+        return ToolError(
+            ErrorCode.ACCOUNT_TOKEN_LIMIT,
+            f"this account already has {row[0]} active tokens (limit "
+            f"{max_tokens}); revoke one before minting another",
+        )
 
     async def list_tokens(self, account_id: str) -> list[AccountToken]:
         async with self._read().execute(
