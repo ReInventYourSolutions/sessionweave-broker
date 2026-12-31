@@ -104,7 +104,7 @@ def test_start_page_lists_every_reference() -> None:
     refs = _broker_root() / "src" / "sessionweave" / "_data" / "skill_references"
     missing = [p.name for p in refs.glob("*.md") if f"](references/{p.name}" not in text]
     assert missing == []
-    assert len(list(refs.glob("*.md"))) == 14
+    assert len(list(refs.glob("*.md"))) == 15
 
 
 def test_bundled_skill_matches_canonical_source() -> None:
@@ -258,16 +258,45 @@ def test_set_up_leaves_the_decisions_to_the_user() -> None:
 
 
 def test_no_copyable_command_has_punctuation_glued_to_it() -> None:
-    for name in ("setup.md", "remote-control.md"):
-        prose = re.sub(r"^ *```.*?^ *```", "", _reference(name), flags=re.M | re.S)
-        glued = re.findall(r"`(?:npx|claude|/)[^`\n]*`[.,;:!?)]", prose)
-        if name == "setup.md":
-            end = prose.index("## 8.")
-            glued = [g for g in glued if g in prose[:end]]
-        else:
-            quick = prose[prose.index("**Quick path**"):prose.index("**What works")]
-            glued = [g for g in glued if g in quick]
+    def prose(name: str) -> str:
+        return re.sub(r"^ *```.*?^ *```", "", _reference(name), flags=re.M | re.S)
+
+    remote = prose("remote-control.md")
+    checked = {
+        "setup.md": prose("setup.md")[:prose("setup.md").index("## 8.")],
+        "setup-without-node.md": prose("setup-without-node.md"),
+        "quick path": remote[remote.index("**Quick path**"):remote.index("**What works")],
+        "details": remote[remote.index("**Setup details**"):remote.index("**Who controls")],
+    }
+    for name, text in checked.items():
+        spans = re.finditer(r"`([^`\n]*)`(.?)", text)
+        glued = [
+            s.group(0) for s in spans
+            if re.match(r"(npx |claude |opencode |pi |/)", s.group(1))
+            and s.group(2) in tuple(".,;:!?)")
+        ]
         assert glued == [], (name, glued)
+
+
+def test_without_node_is_its_own_file_and_offers_no_plugin() -> None:
+    section = " ".join(_set_up_section().split())
+    assert "](setup-without-node.md)" in section and "```bash\nB=" not in _set_up_section()
+    assert section.index("installing Node 22") < section.index("### 1.")
+    assert "](references/setup-without-node.md)" in _start_page()
+    text = " ".join(_reference("setup-without-node.md").split())
+    assert "npx -y @sessionweave/setup plugin <runtime>" in text
+    assert "Node 22" in text
+    assert "install it by hand" not in text and "/plugin" not in text
+    assert "Is that yours?" in text and "shall I finish and install" not in text
+
+
+def test_an_agent_without_a_plugin_is_asked_about_the_account_only() -> None:
+    text = " ".join(re.sub(r"^> ", "", _set_up_section(), flags=re.M).split())
+    question = "If you are not Claude Code, opencode or pi"
+    assert question in text
+    assert text.index(question) < text.index("shall I finish and install")
+    assert "only when the user asks for one" in text
+    assert "with a token" in text.lower() and "needs Node 22 too" in text
 
 
 def test_only_the_development_channels_form_is_offered() -> None:

@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import re
 import shutil
 import stat
 import subprocess
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Iterator, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -32,21 +34,29 @@ TOKEN = "swa_" + "t" * 40
 DEVICE = "swd_" + "d" * 40
 
 
-def blocks(setup_md: str, base: str) -> list[str]:
+NO_NODE = "setup-without-node.md"
+
+
+def blocks(no_node_md: str, base: str) -> list[str]:
     """The four blocks, their broker checked: nothing else may be contacted."""
-    section = setup_md[setup_md.index("### Without Node"):setup_md.index("## 8.")]
-    found = re.findall(r"^```bash\n(.*?)^```", section, flags=re.M | re.S)
+    found = [
+        b for b in re.findall(r"^```bash\n(.*?)^```", no_node_md, flags=re.M | re.S)
+        if not b.startswith("npx ")
+    ]
     assert len(found) == 4
     for block in found:
         assert re.findall(r"https?://[A-Za-z0-9.:-]+", block) == [base] * block.count("B=http")
-        assert block.startswith(f"B={base}; ")
+        assert block.startswith(f"export LC_ALL=C\nB={base}; ")
     return found
 
 
 class Machine:
     """A temporary HOME and the output of everything run in it."""
 
-    def __init__(self, home: Path, shell: str) -> None:
+    def __init__(self, home: Path, shell: str, locale: str = "") -> None:
+        self.env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        if locale:
+            self.env |= {"LANG": locale, "LC_ALL": locale}
         self.home = home
         self.shell = shell
         self.remote = home / ".sessionweave" / "remote"
@@ -55,7 +65,7 @@ class Machine:
     async def run(self, script: str) -> str:
         done = await asyncio.to_thread(
             subprocess.run, [self.shell, "-c", script], cwd=self.home, capture_output=True,
-            text=True, timeout=60, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+            text=True, errors="replace", timeout=60, env=self.env,
         )
         out = done.stdout + done.stderr
         self.output += out
@@ -88,7 +98,7 @@ async def broker(tmp_path: Path) -> Any:
         ) as admin:
             r = await admin.post("/v1/accounts", json={"name": "alice"})
             r.raise_for_status()
-            served = await admin.get("/skill/references/setup.md")
+            served = await admin.get(f"/skill/references/{NO_NODE}")
             yield admin, base, r.json()["account_id"], blocks(served.text, base)
 
 
@@ -144,14 +154,19 @@ async def test_curl_block_revokes_a_rejected_token(tmp_path: Path, shell: str) -
 
 
 @contextlib.contextmanager
-def stand_in(answers: dict[str, tuple[int, str]]) -> Iterator[str]:
+def stand_in(
+    answers: Mapping[str, tuple[int, str | bytes]], asked: list[str] | None = None
+) -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("content-length") or 0))
-            status, body = answers[self.command + " " + self.path.rsplit("/", 1)[-1]]
+            wanted = self.command + " " + self.path.rsplit("/", 1)[-1]
+            if asked is not None:
+                asked.append(wanted)
+            status, body = answers[wanted]
             self.send_response(status)
             self.end_headers()
-            self.wfile.write(body.encode())
+            self.wfile.write(body if isinstance(body, bytes) else body.encode())
 
         do_DELETE = do_POST  # noqa: N815
 
@@ -175,7 +190,7 @@ def compact(value: Any) -> str:
 def bundled_blocks(base: str) -> list[str]:
     from sessionweave.skill_serve import load_skill_reference, render_skill
 
-    return blocks(render_skill(load_skill_reference("setup.md"), base), base)
+    return blocks(render_skill(load_skill_reference(NO_NODE), base), base)
 
 
 STARTED = (201, compact({"device_code": DEVICE, "user_code": "BBBB-BBBB",
@@ -285,4 +300,156 @@ async def test_an_approved_token_is_never_taken_to_another_broker(
         assert "another broker is dropped" in await m.run(ask)
         assert "Nothing to save" in await m.run(save)
         assert "config.json" not in m.left()
+        m.assert_no_secret_printed()
+
+
+def link_started(**over: Any) -> tuple[int, str]:
+    return 201, compact({
+        "device_code": DEVICE, "user_code": "BBBB-BBBB",
+        "verification_url": "https://c.example/connect#code=BBBB-BBBB&broker=brk_1",
+        "expires_in": 900, "status": "pending", **over})
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("locale", ["", "C.UTF-8"])
+@pytest.mark.parametrize("field", ["token_id", "account_name"])
+async def test_an_invalid_byte_neither_prints_the_token_nor_breaks_the_config(
+    tmp_path: Path, shell: str, locale: str, field: str
+) -> None:
+    status, body = approved(**{field: "MARK"})
+    answers: dict[str, tuple[int, str | bytes]] = {
+        "POST device-logins": link_started(),
+        "POST token": (status, body.encode().replace(b"MARK", b"a\xff"))}
+    with stand_in(answers) as base:
+        ask, poll, save, _ = bundled_blocks(base)
+        m = Machine(tmp_path, shell, locale)
+        await m.run(ask)
+        await m.run(poll)
+        await m.run(save)
+        assert m.config() == {"broker_url": base, "account_token": TOKEN}
+        m.assert_no_secret_printed()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("locale", ["", "C.UTF-8"])
+async def test_a_token_that_is_not_one_is_never_saved(
+    tmp_path: Path, shell: str, locale: str
+) -> None:
+    status, body = approved(token="swa_abcMARK")
+    answers: dict[str, tuple[int, str | bytes]] = {
+        "POST device-logins": link_started(),
+        "POST token": (status, body.encode().replace(b"MARK", b"\xff"))}
+    with stand_in(answers) as base:
+        ask, poll, save, _ = bundled_blocks(base)
+        m = Machine(tmp_path, shell, locale)
+        await m.run(ask)
+        assert "not understood" in await m.run(poll)
+        assert "Nothing to save" in await m.run(save)
+        assert "config.json" not in m.left()
+        m.assert_no_secret_printed()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+async def test_only_a_plain_link_and_a_plain_name_are_printed(tmp_path: Path, shell: str) -> None:
+    answers: dict[str, tuple[int, str | bytes]] = {
+        "POST device-logins": link_started(), "POST token": approved()}
+    with stand_in(answers) as base:
+        ask, poll, _, _ = bundled_blocks(base)
+        m = Machine(tmp_path, shell, "C.UTF-8")
+        assert "Open: https://c.example/connect#code=BBBB-BBBB&broker=brk_1" in await m.run(ask)
+        for link in ("https://c.example/$(x)", "https://c.example/a b", "javascript:alert(1)",
+                     "https://c.example/\u202e"):
+            shutil.rmtree(m.remote)
+            answers["POST device-logins"] = link_started(verification_url=link)
+            printed = await m.run(ask)
+            assert "Open:" not in printed and "Code: BBBB-BBBB" in printed, link
+        status, body = approved(account_name="MARK" + "n" * 100)
+        raw = b"a\x1b[2J\x07\x7f\xc2\x9b\\033]0;x"
+        answers["POST token"] = (status, body.encode().replace(b"MARK", raw))
+        printed = await m.run(poll)
+        name = re.search(r"^account: (.*)$", printed, re.M)
+        assert name and len(name.group(1)) <= 64, printed
+        assert not {"\x1b", "\x07", "\x7f", "\x9b"} & set(printed), repr(printed)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+async def test_a_pending_request_is_shown_again_until_it_ends(tmp_path: Path, shell: str) -> None:
+    answers = {"POST device-logins": link_started(),
+               "POST token": (200, compact({"status": "pending"}))}
+    asked: list[str] = []
+    with stand_in(answers, asked) as base:
+        ask, poll, _, _ = bundled_blocks(base)
+        m = Machine(tmp_path, shell)
+        first = await m.run(ask)
+        again = await m.run(ask)
+        assert "still open" in again and asked.count("POST device-logins") == 1
+        assert re.findall(r"^Open: .*$", again, re.M) == re.findall(r"^Open: .*$", first, re.M)
+        # Older than its lifetime: a new one.
+        then = time.time() - 16 * 60
+        os.utime(m.remote / "curl-login.json", (then, then))
+        await m.run(ask)
+        assert asked.count("POST device-logins") == 2
+        for over in ("expired", "denied"):
+            answers["POST token"] = (200, compact({"status": over}))
+            printed = await m.run(poll)
+            assert over in printed and "only if the user asks" in printed
+            await m.run(ask)
+        assert asked.count("POST device-logins") == 4
+        m.assert_no_secret_printed()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("body", [
+    json.dumps({"status": "approved", "token": TOKEN, "account_name": "alice"}),  # not compact
+    "<html>sign in</html>",
+    compact({"status": "approved", "token_id": "tok_1"}),
+])
+async def test_an_answer_that_is_not_understood_is_kept(
+    tmp_path: Path, shell: str, body: str
+) -> None:
+    answers = {"POST device-logins": link_started(), "POST token": (200, body)}
+    asked: list[str] = []
+    with stand_in(answers, asked) as base:
+        ask, poll, save, _ = bundled_blocks(base)
+        m = Machine(tmp_path, shell)
+        await m.run(ask)
+        assert "not understood" in await m.run(poll)
+        answers["POST token"] = (200, compact({"status": "expired"}))
+        assert "not understood" in await m.run(poll)
+        assert asked.count("POST token") == 1
+        assert (m.remote / "curl-answer.json").read_text() == body
+        assert "Nothing to save" in await m.run(save)
+        m.assert_no_secret_printed()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+async def test_a_token_without_an_id_is_said_not_to_be_revoked(tmp_path: Path, shell: str) -> None:
+    answers = {"POST device-logins": link_started(), "POST token": approved(token_id="a b/../c")}
+    asked: list[str] = []
+    with stand_in(answers, asked) as base:
+        ask, poll, _, reject = bundled_blocks(base)
+        m = Machine(tmp_path, shell)
+        await m.run(ask)
+        await m.run(poll)
+        printed = await m.run(reject)
+        assert "NOT revoked" in printed and "My broker tokens" in printed
+        assert not [a for a in asked if a.startswith("DELETE")]
+        assert "curl-answer.json" in m.left()
+        m.assert_no_secret_printed()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+async def test_a_401_counts_only_with_the_brokers_error_code(tmp_path: Path, shell: str) -> None:
+    answers = {"POST device-logins": link_started(), "POST token": approved(),
+               "DELETE tok_1": (401, "<html>sign in</html>")}
+    with stand_in(answers) as base:
+        ask, poll, _, reject = bundled_blocks(base)
+        m = Machine(tmp_path, shell)
+        await m.run(ask)
+        await m.run(poll)
+        assert "NOT revoked" in await m.run(reject)
+        assert "curl-answer.json" in m.left()
+        answers["DELETE tok_1"] = error(401, "invalid_account_token")
+        assert "Revoked" in await m.run(reject)
+        assert m.left() == []
         m.assert_no_secret_printed()

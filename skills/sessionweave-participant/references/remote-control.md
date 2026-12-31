@@ -44,9 +44,9 @@ Anything else (Cline, ...): say "not supported yet" and stop.
 **Setup details**
 
 - Install: Claude Code `/plugin marketplace add ReInventYourSolutions/sessionweave-plugins`
-  then `/plugin install sessionweave@sessionweave`; pi
-  `pi install git:github.com/ReInventYourSolutions/sessionweave-plugins`, then `/reload`;
-  opencode `opencode plugin add @sessionweave/opencode`,
+  then `/plugin install sessionweave@sessionweave` in the session; pi
+  `pi install git:github.com/ReInventYourSolutions/sessionweave-plugins` and then `/reload` in it;
+  opencode `opencode plugin add @sessionweave/opencode` and
   then restart opencode (installed from a clone before: delete
   `~/.config/opencode/plugins/sessionweave.ts` first).
 - Credential: the plugin needs an **account token of its own** (never the admin token, never the

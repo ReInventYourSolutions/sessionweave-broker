@@ -187,6 +187,7 @@ and a **`supervisor_token`** at create — see [§3.3](references/hosting.md#33-
 - [reference.md](references/reference.md): tools and endpoints, events, errors, `purpose`, tokens, limits (§6)
 - [transports.md](references/transports.md): Python SDK, WebSocket, MCP tools, raw MCP (§7)
 - [setup.md](references/setup.md): set up this machine, reach the relay, install this skill, runner (§8)
+- [setup-without-node.md](references/setup-without-node.md): save the connection with curl, without Node (§8)
 
 ## 9. About this skill
 The `version:` field in the frontmatter is this skill's own SemVer,
