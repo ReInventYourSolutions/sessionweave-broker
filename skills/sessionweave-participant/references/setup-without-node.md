@@ -18,10 +18,13 @@ export LC_ALL=C
 B=https://broker.sessionweave.com; D="$HOME/.sessionweave/remote"; A="$D/curl-answer.json"; R="$D/curl-login.json"
 umask 077; mkdir -p "$D"; chmod 700 "$HOME/.sessionweave" "$D"
 [ -e "$D/config.json" ] && echo "This machine already has a connection: $(sed -n 's/.*"broker_url" *: *"\(https*:\/\/[A-Za-z0-9._:/-]*\)".*/\1/p' "$D/config.json")"
-W=no; grep -q '"token":"swa_' "$A" 2>/dev/null && W=yes
+OK='^{"status":"approved","token":"swa_[A-Za-z0-9_-]*",.*"account_name":"[^"][^"]*".*}$'
+F=no; [ -e "$A" ] && ! grep -q '^{"status":"pending"' "$A" && ! grep -q "$OK" "$A" && F=yes
+W=no; grep -q "$OK" "$A" 2>/dev/null && W=yes
 S=no; [ "$(cat "$D/curl-broker" 2>/dev/null)" = "$B" ] && S=yes
 M=$(sed -n 's/.*"expires_in":\([1-9][0-9]*\).*/\1/p' "$R" 2>/dev/null | head -n 1)
-if [ $W$S = yesyes ]; then echo "A login is approved already: run the second block."
+if [ $F = yes ]; then echo "An earlier answer could not be read and may hold a live token. The user checks My broker tokens in the Cockpit and revokes an unknown one; then this lets you start again: rm -f $A"
+elif [ $W$S = yesyes ]; then echo "A login is approved already: run the second block."
 else
   if [ $S = yes ] && [ -n "$(find "$R" -mmin "-$((${M:-0} / 60))" 2>/dev/null)" ]; then echo "A request is still open for this broker, no new one:"
   else
@@ -56,19 +59,17 @@ if [ ! -e "$A" ] || grep -q '^{"status":"pending"' "$A"; then
 fi
 if [ -e "$A" ]; then
   S=$(sed -n 's/^{"status":"\([a-z]*\)".*/\1/p' "$A" | head -n 1)
-  T=$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$A")
-  case $T in swa_*[!A-Za-z0-9_-]*) T= ;; swa_?*) ;; *) T= ;; esac
-  case $S:${T:+token} in
-    pending:*) echo "pending" ;;
-    denied:*|expired:*) echo "$S: make a new link only if the user asks for one."; rm -f "$A" "$D/curl-login.json" ;;
-    approved:token)
+  grep -q '^{"status":"approved","token":"swa_[A-Za-z0-9_-]*",.*"account_name":"[^"][^"]*".*}$' "$A" && S=whole
+  case $S in
+    pending) echo "pending: ask the user to approve, then run this block again." ;;
+    denied|expired) echo "$S: make a new link only if the user asks for one."; rm -f "$A" "$D/curl-login.json" ;;
+    whole)
       N=$(sed -n 's/.*"account_name":"\([^"]*\)".*/\1/p' "$A" | tr -d '\000-\037\177' |
         sed "s/$(printf '\302')[$(printf '\200')-$(printf '\237')]//g" | cut -c1-64)
       printf 'approved\naccount: %s\n' "$N" ;;
-    *) echo "The answer was not understood. It is kept in $A: do not delete it, tell the user." ;;
+    *) echo "An earlier answer could not be read and may hold a live token. The user checks My broker tokens in the Cockpit and revokes an unknown one; then this lets you start again: rm -f $A" ;;
   esac
 fi
-unset T
 ```
 
 ### 3. Save, only after their yes
@@ -83,7 +84,9 @@ B=https://broker.sessionweave.com; D="$HOME/.sessionweave/remote"; A="$D/curl-an
 umask 077; REPLACE=no
 T=$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$A")
 case $T in swa_*[!A-Za-z0-9_-]*) T= ;; swa_?*) ;; *) T= ;; esac
-if [ -z "$T" ]; then echo "Nothing to save: there is no approved login."
+F=no; [ -e "$A" ] && ! grep -q '^{"status":"pending"' "$A" && ! grep -q '^{"status":"approved","token":"swa_[A-Za-z0-9_-]*",.*"account_name":"[^"][^"]*".*}$' "$A" && F=yes
+if [ $F = yes ]; then echo "Nothing saved. An earlier answer could not be read and may hold a live token. The user checks My broker tokens in the Cockpit and revokes an unknown one; then this lets you start again: rm -f $A"
+elif [ -z "$T" ]; then echo "Nothing to save: there is no approved login."
 elif [ -e "$D/config.json" ] && [ "$REPLACE" != yes ]; then echo "Not saved: this machine already has a connection. Ask the user."
 else
   printf '{"broker_url":"%s","account_token":"%s"}\n' "$B" "$T" > "$D/config.new" &&
@@ -103,7 +106,9 @@ umask 077
 T=$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$A")
 case $T in swa_*[!A-Za-z0-9_-]*) T= ;; swa_?*) ;; *) T= ;; esac
 I=$(sed -n 's/.*"token_id":"\([A-Za-z0-9_-]*\)".*/\1/p' "$A")
-if [ -z "$T" ]; then echo "Nothing to revoke: there is no approved login."
+F=no; [ -e "$A" ] && ! grep -q '^{"status":"pending"' "$A" && ! grep -q '^{"status":"approved","token":"swa_[A-Za-z0-9_-]*",.*"account_name":"[^"][^"]*".*}$' "$A" && F=yes
+if [ $F = yes ]; then echo "NOT revoked. An earlier answer could not be read and may hold a live token. The user checks My broker tokens in the Cockpit and revokes an unknown one; then this lets you start again: rm -f $A"
+elif [ -z "$T" ]; then echo "Nothing to revoke: there is no approved login."
 elif [ -z "$I" ]; then echo "NOT revoked: there is no token id. The user revokes it in the Cockpit under My broker tokens, then delete $A"
 else
   C=$(printf 'header = "Authorization: Bearer %s"\n' "$T" |

@@ -343,8 +343,8 @@ async def test_a_token_that_is_not_one_is_never_saved(
         ask, poll, save, _ = bundled_blocks(base)
         m = Machine(tmp_path, shell, locale)
         await m.run(ask)
-        assert "not understood" in await m.run(poll)
-        assert "Nothing to save" in await m.run(save)
+        assert "not be read" in await m.run(poll)
+        assert "Nothing saved" in await m.run(save)
         assert "config.json" not in m.left()
         m.assert_no_secret_printed()
 
@@ -413,12 +413,12 @@ async def test_an_answer_that_is_not_understood_is_kept(
         ask, poll, save, _ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
-        assert "not understood" in await m.run(poll)
+        assert "not be read" in await m.run(poll)
         answers["POST token"] = (200, compact({"status": "expired"}))
-        assert "not understood" in await m.run(poll)
+        assert "not be read" in await m.run(poll)
         assert asked.count("POST token") == 1
         assert (m.remote / "curl-answer.json").read_text() == body
-        assert "Nothing to save" in await m.run(save)
+        assert "Nothing saved" in await m.run(save)
         m.assert_no_secret_printed()
 
 
@@ -453,3 +453,53 @@ async def test_a_401_counts_only_with_the_brokers_error_code(tmp_path: Path, she
         assert "Revoked" in await m.run(reject)
         assert m.left() == []
         m.assert_no_secret_printed()
+
+
+WHOLE = approved()[1]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("body", [
+    json.dumps(json.loads(str(WHOLE))),  # spaced: holds a token
+    str(WHOLE)[:str(WHOLE).index(TOKEN) + 12],  # cut inside the token
+    str(WHOLE)[:str(WHOLE).index('"label"') - 4],  # cut inside the account name
+    str(approved(account_name="")[1]),
+    str(WHOLE).replace('"account_name":"alice",', ""),
+])
+async def test_an_unreadable_answer_is_never_dropped_or_called_nothing(
+    tmp_path: Path, shell: str, body: str
+) -> None:
+    answers = {"POST device-logins": link_started(), "POST token": (200, body)}
+    asked: list[str] = []
+    with stand_in(answers, asked) as base:
+        ask, poll, save, reject = bundled_blocks(base)
+        m = Machine(tmp_path, shell)
+        await m.run(ask)
+        kept = m.remote / "curl-answer.json"
+        then = time.time() - 16 * 60
+        os.utime(m.remote / "curl-login.json", (then, then))
+        for block, word in [(poll, "not be read"), (ask, "not be read"),
+                            (save, "Nothing saved"), (reject, "NOT revoked")]:
+            printed = await m.run(block)
+            assert word in printed, printed
+            assert "may hold a live token" in printed and "My broker tokens" in printed
+            assert f"rm -f {kept}" in printed
+            assert "no approved login" not in printed
+            assert kept.read_text() == body
+        assert asked == ["POST device-logins", "POST token"]
+        assert "config.json" not in m.left()
+        m.assert_no_secret_printed()
+        kept.unlink()
+        await m.run(ask)
+        assert asked.count("POST device-logins") == 2
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+async def test_pending_says_what_to_do(tmp_path: Path, shell: str) -> None:
+    answers = {"POST device-logins": link_started(),
+               "POST token": (200, compact({"status": "pending"}))}
+    with stand_in(answers) as base:
+        ask, poll, _, _ = bundled_blocks(base)
+        m = Machine(tmp_path, shell)
+        await m.run(ask)
+        assert "ask the user to approve, then run this block again" in await m.run(poll)

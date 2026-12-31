@@ -308,3 +308,9 @@ def test_remote_control_quick_path_uses_the_set_up_section() -> None:
     text = _reference("remote-control.md")
     quick = text[text.index("**Quick path**"):text.index("**What works")]
     assert "](setup.md#set-up-this-machine)" in quick
+
+
+def test_only_an_agent_with_a_plugin_is_sent_to_step_4_after_a_token() -> None:
+    text = " ".join(_set_up_section().split())
+    token_part = text[text.index("### With a token"):]
+    assert "if you are Claude Code, opencode or pi, ask about the plugin (step 4)" in token_part

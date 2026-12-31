@@ -141,7 +141,7 @@ npx -y @sessionweave/setup login --broker https://broker.sessionweave.com --toke
 
 If they paste a token into the chat anyway: do not repeat it and do not put it in a command. Tell them to get a new
 token, to run the command above with it, and to revoke the pasted token (Cockpit, My broker tokens, or the
-administrator): it stays in this conversation's history. When they have run it, ask about the plugin (step 4).
+administrator): it stays in this conversation's history. When they have run it, if you are Claude Code, opencode or pi, ask about the plugin (step 4).
 
 ## 8. Setup — do once
 
