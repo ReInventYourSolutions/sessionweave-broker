@@ -73,6 +73,16 @@ class Run:
     async def kinds(self) -> list[str]:
         return [e["kind"] for e in await self.events() if e["kind"].startswith("composition.")]
 
+    async def wait_ended_event(self, timeout: float = 5.0) -> list[str]:
+        """The composition events once ``composition.ended`` is among them: the
+        state shows ``ended`` before the session is deleted and the event recorded."""
+        async with asyncio.timeout(timeout):
+            while True:
+                kinds = await self.kinds()
+                if "composition.ended" in kinds:
+                    return kinds
+                await asyncio.sleep(0.05)
+
     async def coord_inbox(self) -> list[dict[str, Any]]:
         r = await self.c.post(f"/v1/sessions/{self.sid}/participants/me/inbox/drain",
                               headers=bearer(self.coord_token), json={})
@@ -194,8 +204,8 @@ async def test_time_limit_warns_coordinator_then_ends_after_grace(tmp_path: Path
         comp = await wait_state(run.c, run.cid, "ended", run.alice, timeout=5)
         assert comp["ended_reason"] == "time_limit" and comp["warned_at"] is not None
         assert comp["report"] is None
-        assert await run.kinds() == ["composition.started", "composition.time_warning",
-                                     "composition.ended"]
+        assert await run.wait_ended_event() == [
+            "composition.started", "composition.time_warning", "composition.ended"]
 
 
 async def test_time_limit_records_undeclared_partial_report(tmp_path: Path) -> None:
@@ -310,7 +320,7 @@ async def test_session_deleted_elsewhere_ends_composition(tmp_path: Path) -> Non
         assert r.status_code == 200
         comp = await wait_state(run.c, run.cid, "ended", run.alice)
         assert comp["ended_reason"] == "session_ended"
-        assert (await run.kinds()).count("composition.ended") == 1
+        assert (await run.wait_ended_event()).count("composition.ended") == 1
 
 
 async def test_restart_marks_live_compositions_ended(tmp_path: Path) -> None:
