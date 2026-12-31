@@ -28,9 +28,8 @@ _CLIENT_HEADERS = frozenset({
 })
 # A proxy adds these, and they name nobody. Not x-request-id: clients send it
 # themselves, to follow their own requests.
-_PROXY_MARKERS = frozenset({
-    b"via", b"cdn-loop", b"x-original-host", b"x-arr-ssl", b"x-envoy-internal",
-})
+_UNSIGNED_MARKERS = frozenset({b"x-original-host", b"x-arr-ssl", b"x-envoy-internal"})
+_PROXY_MARKERS = frozenset({b"via", b"cdn-loop"}) | _UNSIGNED_MARKERS
 # In the syntax of Forwarded (x-forwarded: sometimes plain addresses).
 _FORWARDED_HEADERS = frozenset({b"forwarded", b"x-forwarded"})
 _PROXY_HEADERS = _CLIENT_HEADERS | _FORWARDED_HEADERS | _PROXY_MARKERS
@@ -124,7 +123,11 @@ def _proxies_name(
     # a proxy that is not listed stands in the way.
     if hops != [client]:
         return False
-    if sum(len(value.split(",")) for name, value in headers if name == b"via") > seen:
+    # Via and CDN-Loop have one entry per proxy; the others do not say who added them.
+    for counted in (b"via", b"cdn-loop"):
+        if sum(len(value.split(",")) for name, value in headers if name == counted) > seen:
+            return False
+    if any(name in _UNSIGNED_MARKERS for name, _ in headers):
         return False
     for name, value in headers:
         if name == b"forwarded" or (name == b"x-forwarded" and "=" in value):

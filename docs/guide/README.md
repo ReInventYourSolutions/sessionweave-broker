@@ -4213,7 +4213,9 @@ A request is **not** approved automatically (it waits for a person) when:
 - it carries `Origin` or `Sec-Fetch-Site` (a web page);
 - it carries any forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`,
   `Fastly-Client-IP`, `Cdn-Loop`, `X-Original-Host`, `X-Envoy-Internal` and the like;
-  `X-Request-Id` does not count, clients send it themselves) and did not come through a listed proxy, or the headers do not account for every hop:
+  `X-Request-Id` does not count, clients send it themselves). `X-Original-Host`, `X-ARR-SSL` and
+  `X-Envoy-Internal` do not say who added them, so such a request waits even through a listed
+  proxy: have the proxy remove the header, or let a person approve and did not come through a listed proxy, or the headers do not account for every hop:
   `X-Forwarded-For` must leave exactly the client once the listed proxies are removed, and no
   other header may name someone else or show a further hop;
 - it comes from a listed proxy, or from an address `SW_FORWARDED_ALLOW_IPS` trusts, with no

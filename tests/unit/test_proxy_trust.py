@@ -286,6 +286,17 @@ CASES: dict[str, tuple[str, str, list[tuple[str, str]], tuple[str, ...], bool]] 
         for name in (
             "fastly-client-ip", "cdn-loop", "x-original-host", "x-arr-ssl", "x-envoy-internal")
     },
+    **{
+        f"{name} through a trusted proxy does not say who added it": (
+            ONE, PROXY, via(name, "true"), LAN, False)
+        for name in ("x-original-host", "x-arr-ssl", "x-envoy-internal")
+    },
+    "cdn-loop of one proxy": (ONE, PROXY, via("cdn-loop", "cdn"), LAN, True),
+    "cdn-loop of two, one proxy": (ONE, PROXY, via("cdn-loop", "far, near; v=1"), LAN, False),
+    "cdn-loop repeated, one proxy": (
+        ONE, PROXY, [*via("cdn-loop", "far"), ("cdn-loop", "near")], LAN, False),
+    "cdn-loop of two, two proxies": (
+        TWO, PROXY, [*xff(f"10.1.2.3, {INNER}"), ("cdn-loop", "a, b")], LAN, True),
     "a request id is not a proxy": (ONE, "10.1.2.3", [("x-request-id", "abc")], LAN, True),
     "trust 0.0.0.0/0": ("0.0.0.0/0", "203.0.113.5", xff("10.1.2.3"), LAN, False),
     "trust two halves": ("0.0.0.0/1,128.0.0.0/1", "203.0.113.5", xff("10.1.2.3"), LAN, False),

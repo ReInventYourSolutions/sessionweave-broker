@@ -71,6 +71,11 @@ _ACTIVE_COUNT_SQL = (
     "SELECT COUNT(*) FROM account_tokens WHERE account_id = ? AND revoked_at IS NULL"
     " AND (expires_at IS NULL OR expires_at > ?) AND token_id != ?"
 )
+# The ids (token_id, account_id) of a token and of everything made with it.
+_TREE_SQL = (
+    "WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT t.token_id FROM account_tokens t"
+    " JOIN tree ON t.minted_by = tree.id WHERE t.account_id = ?)"
+)
 NETWORK_POLICIES: frozenset[str] = frozenset({"any", "first_use", "approved_only"})
 APPROVAL_TTL_MS = 24 * 3_600_000
 MAX_PENDING_PER_TOKEN = 10
@@ -519,6 +524,13 @@ class AccountStore:
         first revoke time."""
         return (await self.revoke_token_tree(account_id, token_id))[0]
 
+    async def token_tree(self, account_id: str, token_id: str) -> list[str]:
+        """``token_id`` and the ids of every token made with it, revoked or not."""
+        async with self._read().execute(
+            f"{_TREE_SQL} SELECT id FROM tree", (token_id, account_id)
+        ) as cur:
+            return [str(row[0]) async for row in cur]
+
     async def revoke_token_tree(
         self, account_id: str, token_id: str, *, keep: str | None = None
     ) -> tuple[AccountToken, list[tuple[str, str]]]:
@@ -534,11 +546,7 @@ class AccountStore:
             rows = await conn.execute_fetchall(
                 "UPDATE account_tokens SET revoked_at = ?"
                 " WHERE account_id = ? AND revoked_at IS NULL AND token_id IS NOT ?"
-                " AND token_id IN ("
-                "  WITH RECURSIVE tree(id) AS ("
-                "   SELECT ? UNION SELECT t.token_id FROM account_tokens t"
-                "   JOIN tree ON t.minted_by = tree.id WHERE t.account_id = ?)"
-                "  SELECT id FROM tree)"
+                f" AND token_id IN ({_TREE_SQL} SELECT id FROM tree)"
                 " RETURNING token_id, label",
                 (int(time.time() * 1000), account_id, keep, token_id, account_id),
             )
