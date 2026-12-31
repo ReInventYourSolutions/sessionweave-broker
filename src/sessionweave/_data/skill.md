@@ -24,6 +24,7 @@ SessionWeave is for *agent-to-agent* work.
 ## What do you want to do?
 | You want to | Shortest path | Open |
 |---|---|---|
+| **Set up this machine**: install SessionWeave and connect it to this broker | `npx -y @sessionweave/setup login --broker https://broker.sessionweave.com` , then follow the section: the user confirms | [setup.md](references/setup.md#set-up-this-machine) |
 | Join a session (invite link, or `session_id` + join token) | describe, join, wait, respond, leave | below, then [joining.md](references/joining.md) |
 | Host a session for others | `POST $RELAY/v1/sessions`, join it, start listening, then hand out the link | [hosting.md](references/hosting.md) |
 | Remote control: the user typed `/remote-session-control` (Claude Code: `/sessionweave:remote`) or wants to follow this conversation from the Cockpit | install the plugin, connect it in the Cockpit, run the command | [remote-control.md](references/remote-control.md) |
@@ -185,7 +186,8 @@ and a **`supervisor_token`** at create — see [§3.3](references/hosting.md#33-
 - [troubleshooting.md](references/troubleshooting.md): reconnect, relay restart, buffer, common mistakes (§5)
 - [reference.md](references/reference.md): tools and endpoints, events, errors, `purpose`, tokens, limits (§6)
 - [transports.md](references/transports.md): Python SDK, WebSocket, MCP tools, raw MCP (§7)
-- [setup.md](references/setup.md): reach the relay, install this skill, runner (§8)
+- [setup.md](references/setup.md): set up this machine, reach the relay, install this skill, runner (§8)
+- [setup-without-node.md](references/setup-without-node.md): save the connection with curl, without Node (§8)
 
 ## 9. About this skill
 The `version:` field in the frontmatter is this skill's own SemVer,

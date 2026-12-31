@@ -104,7 +104,7 @@ def test_start_page_lists_every_reference() -> None:
     refs = _broker_root() / "src" / "sessionweave" / "_data" / "skill_references"
     missing = [p.name for p in refs.glob("*.md") if f"](references/{p.name}" not in text]
     assert missing == []
-    assert len(list(refs.glob("*.md"))) == 14
+    assert len(list(refs.glob("*.md"))) == 15
 
 
 def test_bundled_skill_matches_canonical_source() -> None:
@@ -188,3 +188,129 @@ def test_skill_names_every_registered_mcp_tool() -> None:
     tools = asyncio.run(_build_fastmcp(MagicMock(), HandleRegistry()).list_tools())
     missing = sorted(t.name for t in tools if f"`{t.name}`" not in text)
     assert missing == [], f"tools the skill never names: {missing}"
+
+
+SETUP_CMD = "npx -y @sessionweave/setup"
+PUBLIC_BROKER = "https://broker.sessionweave.com"
+
+
+def _reference(name: str) -> str:
+    path = _broker_root() / "src" / "sessionweave" / "_data" / "skill_references" / name
+    return path.read_text(encoding="utf-8")
+
+
+def _set_up_section() -> str:
+    text = _reference("setup.md")
+    found = re.search(r"^## Set up this machine\n.*?(?=^## )", text, flags=re.M | re.S)
+    assert found is not None
+    return found.group(0)
+
+
+def test_set_up_this_machine_is_one_step_from_the_start_page() -> None:
+    row = [line for line in _start_page().splitlines() if "Set up this machine" in line]
+    assert len(row) == 1 and row[0].startswith("|")
+    assert f"{SETUP_CMD} login --broker {PUBLIC_BROKER}" in row[0]
+    assert "](references/setup.md#set-up-this-machine)" in row[0]
+    first_heading = re.search(r"^## .+$", _reference("setup.md"), flags=re.M)
+    assert first_heading is not None and first_heading.group(0) == "## Set up this machine"
+
+
+def test_set_up_commands_are_the_setup_commands() -> None:
+    section = _set_up_section()
+    commands = re.findall(rf"^{re.escape(SETUP_CMD)} (.+)$", section, flags=re.M)
+    broker = f"--broker {PUBLIC_BROKER}"
+    assert set(commands) == {
+        f"login {broker}",
+        f'login {broker} --name "<account name>"',
+        f"login {broker} --replace",
+        f"login {broker} --token-stdin",
+        "login --wait",
+        "login --confirm",
+        "login --confirm --replace",
+        "login --reject",
+        "plugin claude --yes",
+        "plugin opencode --yes",
+        "plugin pi --yes",
+    }
+    # The restart lines of the setup command, for when it prints "Already installed."
+    for line in [
+        "claude --resume <session id> --dangerously-load-development-channels "
+        "plugin:sessionweave@sessionweave",
+        "/sessionweave:remote",
+        "/remote-session-control",
+        "/reload",
+    ]:
+        assert line in section, line
+    for code in range(5):
+        assert re.search(rf"^\| {code} \|", section, flags=re.M), code
+
+
+def test_set_up_leaves_the_decisions_to_the_user() -> None:
+    text = " ".join(re.sub(r"^> ", "", _set_up_section(), flags=re.M).split())
+    assert (
+        "Approved for the account <account>. If that is yours, shall I finish and install the "
+        "SessionWeave plugin for <runtime>, so this conversation can be woken remotely?" in text
+    )
+    assert "Never ask the user to paste a token into the chat" in text
+    assert "do not open it yourself" in text
+    assert "revoke the pasted token" in text
+    assert "Node 22" in text
+
+
+def test_no_copyable_command_has_punctuation_glued_to_it() -> None:
+    def prose(name: str) -> str:
+        return re.sub(r"^ *```.*?^ *```", "", _reference(name), flags=re.M | re.S)
+
+    remote = prose("remote-control.md")
+    checked = {
+        "setup.md": prose("setup.md")[:prose("setup.md").index("## 8.")],
+        "setup-without-node.md": prose("setup-without-node.md"),
+        "quick path": remote[remote.index("**Quick path**"):remote.index("**What works")],
+        "details": remote[remote.index("**Setup details**"):remote.index("**Who controls")],
+    }
+    for name, text in checked.items():
+        spans = re.finditer(r"`([^`\n]*)`(.?)", text)
+        glued = [
+            s.group(0) for s in spans
+            if re.match(r"(npx |claude |opencode |pi |/)", s.group(1))
+            and s.group(2) in tuple(".,;:!?)")
+        ]
+        assert glued == [], (name, glued)
+
+
+def test_without_node_is_its_own_file_and_offers_no_plugin() -> None:
+    section = " ".join(_set_up_section().split())
+    assert "](setup-without-node.md)" in section and "```bash\nB=" not in _set_up_section()
+    assert section.index("installing Node 22") < section.index("### 1.")
+    assert "](references/setup-without-node.md)" in _start_page()
+    text = " ".join(_reference("setup-without-node.md").split())
+    assert "npx -y @sessionweave/setup plugin <runtime>" in text
+    assert "Node 22" in text
+    assert "install it by hand" not in text and "/plugin" not in text
+    assert "Is that yours?" in text and "shall I finish and install" not in text
+
+
+def test_an_agent_without_a_plugin_is_asked_about_the_account_only() -> None:
+    text = " ".join(re.sub(r"^> ", "", _set_up_section(), flags=re.M).split())
+    question = "If you are not Claude Code, opencode or pi"
+    assert question in text
+    assert text.index(question) < text.index("shall I finish and install")
+    assert "only when the user asks for one" in text
+    assert "with a token" in text.lower() and "needs Node 22 too" in text
+
+
+def test_only_the_development_channels_form_is_offered() -> None:
+    """``--channels`` needs an allowlisting that no run has confirmed."""
+    assert "--channels plugin:" not in _bundled_text()
+
+
+def test_remote_control_quick_path_uses_the_set_up_section() -> None:
+    text = _reference("remote-control.md")
+    quick = text[text.index("**Quick path**"):text.index("**What works")]
+    assert "](setup.md#set-up-this-machine)" in quick
+
+
+def test_only_an_agent_with_a_plugin_is_sent_to_step_4_after_a_token() -> None:
+    text = " ".join(_set_up_section().split())
+    token_part = text[text.index("### With a token"):]
+    assert "if you are Claude Code, opencode or pi, ask about the plugin (step 4)" in token_part
