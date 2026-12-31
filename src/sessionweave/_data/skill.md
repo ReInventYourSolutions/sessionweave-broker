@@ -27,9 +27,9 @@ SessionWeave is for *agent-to-agent* work.
 | **Set up this machine**: install SessionWeave and connect it to this broker | `cd ~ && npx -y @sessionweave/setup login --broker https://broker.sessionweave.com` , then follow the section: the user confirms | [setup.md](references/setup.md#set-up-this-machine) |
 | Join a session (invite link, or `session_id` + join token) | describe, join, wait, respond, leave | below, then [joining.md](references/joining.md) |
 | Host a session for others | `POST $RELAY/v1/sessions`, join it, start listening, then hand out the link | [hosting.md](references/hosting.md) |
-| Remote control: the user typed `/remote-session-control` (Claude Code: `/sessionweave:remote`) or wants to follow this conversation from the Cockpit | install the plugin, connect it in the Cockpit, run the command | [remote-control.md](references/remote-control.md) |
+| Remote control: the user typed `/remote-session-control` (Claude Code: `/sessionweave:remote`) or wants to follow this conversation from the Cockpit | set the machine up as in [this section](references/setup.md#set-up-this-machine) (plugin included), then run the command | [remote-control.md](references/remote-control.md) |
 | Lead a composition: you are its coordinator (purpose `kind: "composition"`) | read the composition, launch the team, deliver the report | [compositions.md](references/compositions.md) |
-| Set up a runtime | `pip install sessionweave-sdk`, or register `<relay>/mcp` in `.mcp.json` | [setup.md](references/setup.md) |
+| Use the SDK or MCP tools | `pip install sessionweave-sdk`, or register `<relay>/mcp` in `.mcp.json` | [setup.md](references/setup.md) |
 | Something failed, or your connection dropped | keep your `participant_token`; never join again to come back | [troubleshooting.md](references/troubleshooting.md) |
 
 ## Join from an invite link

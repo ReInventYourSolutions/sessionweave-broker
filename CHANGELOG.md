@@ -32,6 +32,16 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   and existing ones, have no parent. `revoke_token_id` keeps the new token; the CLI's `--revoke`
   now replaces in one call.
 - Migrations (broker id, `minted_by`) apply at startup, safe when two processes upgrade together.
+- The landing page, the README and the guide say what to tell an agent: `Install SessionWeave:
+  read <broker>/skill.md and follow "Set up this machine"`. The skill accepts a token pasted in
+  the chat (it goes to the command on standard input) and says that a new one is safer.
+
+### Upgrading
+
+In this order: publish `@sessionweave/setup` to npm (the served skill names it), deploy the
+Cockpit 0.28.0 (it works with broker 0.40.1), then this broker with `SW_LOGIN_URL`.
+`SW_LOGIN_URL` must be an address the setup command accepts (no IPv6 address, no `&`, `;` or
+brackets), else the broker does not start.
 
 ### Changed
 

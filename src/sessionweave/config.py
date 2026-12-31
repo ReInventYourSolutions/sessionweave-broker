@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from ipaddress import IPv4Network, IPv6Network, ip_network
@@ -556,21 +557,27 @@ def _auto_networks(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:
     return tuple(networks)
 
 
+# The login link the setup command accepts is ``<login_url>#code=XXXX-XXXX&broker=<id>`` in
+# this shape and at most 1000 characters (43 of them follow the address). Both sides test the
+# same list of cases.
+_LOGIN_URL_RE = re.compile(r"https?://[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._~:/%+,=@-]*)?")
+_LOGIN_URL_MAX = 1000 - 43
+
+
 def _login_url(url: str) -> str | None:
     if not url:
         return None
     # The value is never echoed: it may carry a password.
     invalid = ToolError(
         ErrorCode.INVALID_CONFIG,
-        "SW_LOGIN_URL must be an http(s) URL with a host and no user, query or fragment",
+        "SW_LOGIN_URL must be an http(s) URL with a host name and no user, query or fragment, "
+        "made of letters, digits and . _ ~ : / % + , = @ - (no IPv6 address), at most "
+        f"{_LOGIN_URL_MAX} characters: the setup command refuses any other link",
     )
-    if not url.isprintable() or any(c.isspace() or c in "?#" for c in url):
+    if len(url) > _LOGIN_URL_MAX or not _LOGIN_URL_RE.fullmatch(url):
         raise invalid
     try:
-        parts = urlsplit(url)
-        _ = parts.port  # raises on a port that is not one
+        _ = urlsplit(url).port  # raises on a port that is not one
     except ValueError:
         raise invalid from None
-    if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
-        raise invalid
     return url

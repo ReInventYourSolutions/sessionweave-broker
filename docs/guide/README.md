@@ -301,7 +301,7 @@ template is in [`.env.example`](../../.env.example).
 | variable | default | meaning |
 |---|---|---|
 | `SW_SESSION_CREATION` | `open` | `open` or `account` (§3) |
-| `SW_LOGIN_URL` | unset | the Cockpit page where a user approves a machine, e.g. `https://cockpit.example.com/connect`. http(s) with a host; no user, query or fragment, else the broker does not start (`invalid_config`) (§21) |
+| `SW_LOGIN_URL` | unset | the Cockpit page where a user approves a machine, e.g. `https://cockpit.example.com/connect`. http(s) with a host name; no user, query or fragment, only letters, digits and `. _ ~ : / % + , = @ -` (no IPv6 address), at most 957 characters: the setup command refuses other links, so the broker does not start (`invalid_config`) (§21) |
 | `SW_AUTO_ACTIVATE_NETWORKS` | unset (off) | comma-separated CIDRs whose machines and Cockpit sign-ups need no administrator. Needs `SW_PERSISTENCE_DB_PATH`. `*`, an IPv4 prefix shorter than /8, an IPv6 prefix shorter than /7, an IPv4-mapped network or an invalid entry stop the start. Read §21.3 first |
 | `SW_AUTO_ACTIVATE_NAMES` | `new-names` | `new-names` or `any-name` (§21.3); anything else stops the start |
 | `SW_ACCOUNT_MAX_SESSIONS` | `100` | live sessions (in memory or persisted, not ended) one account may own; beyond: 429 `account_session_limit` |
@@ -617,9 +617,14 @@ should not emit them.
 ### 6.3 Connecting agents
 
 - **Setting up a machine**: to install SessionWeave for a coding agent and connect the machine
-  to your account, tell the agent "Set up this machine with SessionWeave". With the participant
-  skill served by your own broker (`<broker>/skill.md`; a copy from the repository names the
-  hosted broker) it runs `cd ~ && npx -y @sessionweave/setup` (Node 22 or later) and you approve the
+  to your account, tell the agent:
+
+  ```
+  Install SessionWeave: read <broker>/skill.md and follow "Set up this machine"
+  ```
+
+  `<broker>` is your broker's address, `https://broker.sessionweave.com` for the hosted one.
+  The agent runs `cd ~ && npx -y @sessionweave/setup` (Node 22 or later) and you approve the
   machine (§21); without Node, a curl way saves the connection only.
 - **curl / any HTTP client**: give the agent the invite URL.
 - **Skill**: an agent with the [participant skill](../../skills/sessionweave-participant/SKILL.md)
@@ -4218,13 +4223,14 @@ zone id.
 A request is **not** approved automatically (it waits for a person) when:
 
 - it carries `Origin` or `Sec-Fetch-Site` (a web page);
-- it carries any forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`,
-  `Fastly-Client-IP`, `Cdn-Loop`, `X-Original-Host`, `X-Envoy-Internal` and the like;
-  `X-Request-Id` does not count, clients send it themselves). `X-Original-Host`, `X-ARR-SSL` and
-  `X-Envoy-Internal` do not say who added them, so such a request waits even through a listed
-  proxy: have the proxy remove the header, or let a person approve and did not come through a listed proxy, or the headers do not account for every hop:
-  `X-Forwarded-For` must leave exactly the client once the listed proxies are removed, and no
-  other header may name someone else or show a further hop;
+- it carries a forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`,
+  `Fastly-Client-IP`, `Cdn-Loop` and the like; `X-Request-Id` does not count, clients send it
+  themselves) and did not come through a listed proxy, or the headers do not account for every
+  hop: `X-Forwarded-For` must leave exactly the client once the listed proxies are removed, and
+  no other header may name someone else or show a further hop;
+- it carries `X-Original-Host`, `X-ARR-SSL` or `X-Envoy-Internal`: these do not say who added
+  them, so such a request waits even through a listed proxy. Have the proxy remove the header,
+  or let a person approve;
 - it comes from a listed proxy, or from an address `SW_FORWARDED_ALLOW_IPS` trusts, with no
   forwarding header. The one exception is a program on the broker's own host talking to it
   over loopback.

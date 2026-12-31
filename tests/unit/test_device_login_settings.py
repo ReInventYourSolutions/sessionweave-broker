@@ -36,7 +36,6 @@ def test_values() -> None:
     assert got.auto_networks == (
         ip_network("10.0.0.0/8"), ip_network("192.168.1.5/32"), ip_network("fc00::/7"))
     assert got.auto_names == "any-name"
-    assert device_login_settings({URL: "http://[::1]:8080"}).login_url == "http://[::1]:8080"
 
 
 @pytest.mark.parametrize(
@@ -56,6 +55,36 @@ def test_refused_login_url(url: str) -> None:
         device_login_settings({URL: url})
     assert e.value.code == ErrorCode.INVALID_CONFIG
     assert "pw" not in str(e.value)
+
+
+# What the setup command accepts in a login link: the same list is in the tests of
+# @sessionweave/setup (hostile.test.ts). A broker must not start with an address every
+# machine would then refuse.
+ACCEPTED_BY_SETUP = [
+    "https://cockpit.example.com/connect", "http://cockpit:8080/connect", "http://127.0.0.1:9",
+    "https://c.example.com:8443/a/b-c_d.e~f", "https://c.example.com/a%20b/+,=@x",
+    "https://c.example.com/" + "a" * 935,
+]
+REFUSED_BY_SETUP = [
+    "http://[::1]:8080", "https://[2001:db8::1]/connect", "https://c.example.com/a&b",
+    "https://c.example.com/a;b", "https://c.example.com/a(b)", "https://c.example.com/$x",
+    "https://c.example.com/a'b", "https://c.example.com/a*b", "https://c.example.com/a!b",
+    "https://b\u00fccher.example/connect", "https://c.example.com/\u00e9",
+    "HTTPS://c.example.com/connect", "https://c.example.com!/connect",
+    "https://c.example.com/" + "a" * 936,
+]
+
+
+@pytest.mark.parametrize("url", ACCEPTED_BY_SETUP)
+def test_a_login_url_that_setup_accepts(url: str) -> None:
+    assert device_login_settings({URL: url}).login_url == url
+
+
+@pytest.mark.parametrize("url", REFUSED_BY_SETUP)
+def test_a_login_url_that_setup_refuses_stops_the_start_with_the_reason(url: str) -> None:
+    with pytest.raises(ToolError, match=r"SW_LOGIN_URL.*IPv6.*957") as e:
+        device_login_settings({URL: url})
+    assert e.value.code == ErrorCode.INVALID_CONFIG
 
 
 @pytest.mark.parametrize(

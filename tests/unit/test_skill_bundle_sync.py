@@ -9,6 +9,7 @@ canonical source is absent (e.g. an sdist built without ``skills/``).
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 import re
 from pathlib import Path
@@ -224,6 +225,7 @@ def test_set_up_commands_are_the_setup_commands() -> None:
         f'login {broker} --name "<account name>"',
         f"login {broker} --replace",
         f"login {broker} --token-stdin",
+        f"login {broker} --token-stdin <<'TOKEN'",
         "login --wait",
         "login --confirm",
         "login --confirm --replace",
@@ -253,7 +255,6 @@ def test_set_up_leaves_the_decisions_to_the_user() -> None:
     )
     assert "Never ask the user to paste a token into the chat" in text
     assert "do not open it yourself" in text
-    assert "revoke the pasted token" in text
     assert "Node 22" in text
 
 
@@ -335,3 +336,49 @@ def test_the_skill_description_covers_setting_up_a_machine() -> None:
     assert description is not None
     assert re.search(r"install or set up SessionWeave on (a|this) machine", description.group(1))
     assert len(description.group(1)) <= 1024
+
+
+INSTALL = 'Install SessionWeave: read {}/skill.md and follow "Set up this machine"'
+
+
+def test_a_token_the_user_pasted_is_accepted_on_standard_input() -> None:
+    section = _set_up_section()
+    part = section[section.index("### With a token"):]
+    assert (
+        f"```bash\n{SETUP_CMD} login --broker {PUBLIC_BROKER} --token-stdin <<'TOKEN'\n"
+        "<the pasted token>\nTOKEN\n```"
+    ) in part
+    text = " ".join(part.split())
+    assert "stays in this conversation's history" in text
+    assert "is safer" in text
+    assert "never repeat it" in text.lower()
+    assert "an argument, an environment variable or a file" in text
+    assert "Tell them to get a new token" not in text
+    assert "(setup-without-node.md#a-token-the-user-pasted)" in part
+    rules = section[section.index("**Rules**"):section.index("### 1.")]
+    assert "only on standard input" in " ".join(rules.split())
+
+
+def test_the_start_page_sends_every_set_up_to_one_row() -> None:
+    rows = [line for line in _start_page().splitlines() if line.startswith("|")]
+    remote = next(r for r in rows if r.startswith("| Remote control"))
+    assert "connect it in the Cockpit" not in remote
+    assert "(references/setup.md#set-up-this-machine)" in remote
+    assert any(r.startswith("| Use the SDK or MCP tools |") for r in rows)
+    assert not any(r.startswith("| Set up a runtime") for r in rows)
+
+
+def test_every_python_example_of_the_references_is_python() -> None:
+    for ref in (_broker_root() / "skills" / "sessionweave-participant" / "references").glob("*.md"):
+        text = ref.read_text(encoding="utf-8")
+        for block in re.findall(r"^```python\n(.*?)^```", text, flags=re.M | re.S):
+            compile(block, ref.name, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+
+@pytest.mark.parametrize("name", ["README.md", "docs/guide/README.md"])
+def test_the_public_pages_say_what_to_tell_the_agent(name: str) -> None:
+    path = _broker_root() / name
+    if not path.is_file():
+        pytest.skip("not in an isolated build")
+    text = path.read_text(encoding="utf-8")
+    assert INSTALL.format(PUBLIC_BROKER) in text or INSTALL.format("<broker>") in text

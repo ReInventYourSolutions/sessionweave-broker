@@ -38,12 +38,12 @@ NO_NODE = "setup-without-node.md"
 
 
 def blocks(no_node_md: str, base: str) -> list[str]:
-    """The four blocks, their broker checked: nothing else may be contacted."""
+    """The five blocks, their broker checked: nothing else may be contacted."""
     found = [
         b for b in re.findall(r"^```bash\n(.*?)^```", no_node_md, flags=re.M | re.S)
         if not b.startswith("cd ~ && npx ")
     ]
-    assert len(found) == 4
+    assert len(found) == 5
     for block in found:
         assert re.findall(r"https?://[A-Za-z0-9.:-]+", block) == [base] * block.count("B=http")
         assert block.startswith(f"export LC_ALL=C\nB={base}; ")
@@ -113,7 +113,7 @@ async def approve(admin: httpx.AsyncClient, printed: str, account_id: str) -> No
 
 @pytest.mark.parametrize("shell", SHELLS)
 async def test_curl_blocks_connect_the_machine(tmp_path: Path, shell: str) -> None:
-    async with broker(tmp_path) as (admin, base, aid, (ask, poll, save, _)):
+    async with broker(tmp_path) as (admin, base, aid, (ask, poll, save, *_)):
         m = Machine(tmp_path, shell)
         printed = await m.run(ask)
         assert "already has a connection" not in printed
@@ -136,7 +136,7 @@ async def test_curl_blocks_connect_the_machine(tmp_path: Path, shell: str) -> No
 
 @pytest.mark.parametrize("shell", SHELLS)
 async def test_curl_block_revokes_a_rejected_token(tmp_path: Path, shell: str) -> None:
-    async with broker(tmp_path) as (admin, _, aid, (ask, poll, _save, reject)):
+    async with broker(tmp_path) as (admin, _, aid, (ask, poll, _save, reject, _)):
         m = Machine(tmp_path, shell)
         await approve(admin, await m.run(ask), aid)
         await m.run(poll)
@@ -147,6 +147,38 @@ async def test_curl_block_revokes_a_rejected_token(tmp_path: Path, shell: str) -
         assert r.status_code == 401
         assert m.left() == []
         assert "Nothing to revoke" in await m.run(reject)
+        m.assert_no_secret_printed()
+
+
+# ----- a token the user pasted -----
+
+
+def pasted_block(paste: str, token: str) -> str:
+    assert paste.count("\nPASTE_THE_TOKEN_HERE\n") == 1
+    return paste.replace("PASTE_THE_TOKEN_HERE", token)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+async def test_a_pasted_token_is_checked_and_saved(tmp_path: Path, shell: str) -> None:
+    async with broker(tmp_path) as (admin, base, aid, (*_, paste)):
+        tokens = f"/v1/accounts/{aid}/tokens"
+        ordinary = (await admin.post(tokens, json={"label": '"remote_owner":true'})).json()
+        owner = (await admin.post(tokens, json={"label": "c", "remote_owner": True})).json()
+        m = Machine(tmp_path, shell)
+        printed = await m.run(pasted_block(paste, owner["token"]))
+        assert "Nothing saved" in printed and "Cockpit token" in printed, printed
+        assert "HTTP 401" in await m.run(pasted_block(paste, TOKEN))
+        for bad in ("not a token", "swa_$(touch pwned)", "$(touch pwned)"):
+            assert "Nothing saved" in await m.run(pasted_block(paste, bad)), bad
+        assert not (tmp_path / "pwned").exists()
+        assert not (m.remote / "config.json").exists()
+
+        assert "Saved" in await m.run(pasted_block(paste, ordinary["token"]))
+        assert m.config() == {"broker_url": base, "account_token": ordinary["token"]}
+        assert m.left() == ["config.json"]
+        again = pasted_block(paste, ordinary["token"])
+        assert "Not saved" in await m.run(again)
+        assert "Saved" in await m.run(again.replace("REPLACE=no", "REPLACE=yes"))
         m.assert_no_secret_printed()
 
 
@@ -216,7 +248,7 @@ async def test_hostile_answers_run_nothing_and_print_no_token(tmp_path: Path, sh
         "POST token": approved(account_name=evil, label='x","token":"swa_fake', token_id="tok_1"),
     }
     with stand_in(answers) as base:
-        ask, poll, save, _ = bundled_blocks(base)
+        ask, poll, save, *_ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
         await m.run(poll)
@@ -235,7 +267,7 @@ async def test_an_error_answer_is_named_and_nothing_is_saved(
 ) -> None:
     answers = {"POST device-logins": STARTED, "POST token": (200, compact({"status": "pending"}))}
     with stand_in(answers) as base:
-        ask, poll, save, reject = bundled_blocks(base)
+        ask, poll, save, reject, _ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
         await m.run(poll)
@@ -256,7 +288,7 @@ async def test_a_saved_connection_is_named_and_replaced_only_on_request(
     tmp_path: Path, shell: str
 ) -> None:
     with stand_in({"POST device-logins": STARTED, "POST token": approved()}) as base:
-        ask, poll, save, _ = bundled_blocks(base)
+        ask, poll, save, *_ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         m.remote.mkdir(parents=True)
         old = '{\n  "broker_url": "https://old.example",\n  "account_token": "swa_old"\n}\n'
@@ -276,7 +308,7 @@ async def test_a_token_that_could_not_be_revoked_is_kept(tmp_path: Path, shell: 
     answers = {"POST device-logins": STARTED, "POST token": approved(),
                "DELETE tok_1": error(503, "accounts_unavailable")}
     with stand_in(answers) as base:
-        ask, poll, _, reject = bundled_blocks(base)
+        ask, poll, _, reject, _ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
         await m.run(poll)
@@ -292,11 +324,11 @@ async def test_an_approved_token_is_never_taken_to_another_broker(
     answers = {"POST device-logins": STARTED, "POST token": approved()}
     m = Machine(tmp_path, shell)
     with stand_in(answers) as first:
-        ask, poll, _, _ = bundled_blocks(first)
+        ask, poll, *_ = bundled_blocks(first)
         await m.run(ask)
         await m.run(poll)
     with stand_in(answers) as second:
-        ask, _, save, _ = bundled_blocks(second)
+        ask, _, save, *_ = bundled_blocks(second)
         assert "another broker is dropped" in await m.run(ask)
         assert "Nothing to save" in await m.run(save)
         assert "config.json" not in m.left()
@@ -321,7 +353,7 @@ async def test_an_invalid_byte_neither_prints_the_token_nor_breaks_the_config(
         "POST device-logins": link_started(),
         "POST token": (status, body.encode().replace(b"MARK", b"a\xff"))}
     with stand_in(answers) as base:
-        ask, poll, save, _ = bundled_blocks(base)
+        ask, poll, save, *_ = bundled_blocks(base)
         m = Machine(tmp_path, shell, locale)
         await m.run(ask)
         await m.run(poll)
@@ -340,7 +372,7 @@ async def test_a_token_that_is_not_one_is_never_saved(
         "POST device-logins": link_started(),
         "POST token": (status, body.encode().replace(b"MARK", b"\xff"))}
     with stand_in(answers) as base:
-        ask, poll, save, _ = bundled_blocks(base)
+        ask, poll, save, *_ = bundled_blocks(base)
         m = Machine(tmp_path, shell, locale)
         await m.run(ask)
         assert "not be read" in await m.run(poll)
@@ -354,7 +386,7 @@ async def test_only_a_plain_link_and_a_plain_name_are_printed(tmp_path: Path, sh
     answers: dict[str, tuple[int, str | bytes]] = {
         "POST device-logins": link_started(), "POST token": approved()}
     with stand_in(answers) as base:
-        ask, poll, _, _ = bundled_blocks(base)
+        ask, poll, *_ = bundled_blocks(base)
         m = Machine(tmp_path, shell, "C.UTF-8")
         assert "Open: https://c.example/connect#code=BBBB-BBBB&broker=brk_1" in await m.run(ask)
         for link in ("https://c.example/$(x)", "https://c.example/a b", "javascript:alert(1)",
@@ -378,7 +410,7 @@ async def test_a_pending_request_is_shown_again_until_it_ends(tmp_path: Path, sh
                "POST token": (200, compact({"status": "pending"}))}
     asked: list[str] = []
     with stand_in(answers, asked) as base:
-        ask, poll, _, _ = bundled_blocks(base)
+        ask, poll, *_ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         first = await m.run(ask)
         again = await m.run(ask)
@@ -410,7 +442,7 @@ async def test_an_answer_that_is_not_understood_is_kept(
     answers = {"POST device-logins": link_started(), "POST token": (200, body)}
     asked: list[str] = []
     with stand_in(answers, asked) as base:
-        ask, poll, save, _ = bundled_blocks(base)
+        ask, poll, save, *_ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
         assert "not be read" in await m.run(poll)
@@ -427,7 +459,7 @@ async def test_a_token_without_an_id_is_said_not_to_be_revoked(tmp_path: Path, s
     answers = {"POST device-logins": link_started(), "POST token": approved(token_id="a b/../c")}
     asked: list[str] = []
     with stand_in(answers, asked) as base:
-        ask, poll, _, reject = bundled_blocks(base)
+        ask, poll, _, reject, _ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
         await m.run(poll)
@@ -443,7 +475,7 @@ async def test_a_401_counts_only_with_the_brokers_error_code(tmp_path: Path, she
     answers = {"POST device-logins": link_started(), "POST token": approved(),
                "DELETE tok_1": (401, "<html>sign in</html>")}
     with stand_in(answers) as base:
-        ask, poll, _, reject = bundled_blocks(base)
+        ask, poll, _, reject, _ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
         await m.run(poll)
@@ -472,7 +504,7 @@ async def test_an_unreadable_answer_is_never_dropped_or_called_nothing(
     answers = {"POST device-logins": link_started(), "POST token": (200, body)}
     asked: list[str] = []
     with stand_in(answers, asked) as base:
-        ask, poll, save, reject = bundled_blocks(base)
+        ask, poll, save, reject, _ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
         kept = m.remote / "curl-answer.json"
@@ -499,7 +531,7 @@ async def test_pending_says_what_to_do(tmp_path: Path, shell: str) -> None:
     answers = {"POST device-logins": link_started(),
                "POST token": (200, compact({"status": "pending"}))}
     with stand_in(answers) as base:
-        ask, poll, _, _ = bundled_blocks(base)
+        ask, poll, *_ = bundled_blocks(base)
         m = Machine(tmp_path, shell)
         await m.run(ask)
         assert "ask the user to approve, then run this block again" in await m.run(poll)
