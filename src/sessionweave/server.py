@@ -3114,6 +3114,7 @@ def build_app() -> Starlette:
                         *tool_deps.compositions.cancel_timers(),
                         *tool_deps.approvals.cancel_timers(),
                         *tool_deps.remote_sessions.cancel_timers(),
+                        *tool_deps.device_logins.collections(),  # awaited, not cancelled
                     ]
                     if sweep_task is not None:
                         sweep_task.cancel()

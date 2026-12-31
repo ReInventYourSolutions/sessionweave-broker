@@ -16,8 +16,9 @@ from typing import Any
 
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-# Only a browser sends these; the setup on a machine does not.
-_BROWSER_HEADERS = frozenset({b"origin", b"sec-fetch-site", b"sec-fetch-mode"})
+# Only a browser sends these; the setup on a machine does not. Not
+# sec-fetch-mode: Node's own fetch, which the setup uses, sends it too.
+_BROWSER_HEADERS = frozenset({b"origin", b"sec-fetch-site"})
 # Headers in which a proxy names the client with one address.
 _CLIENT_HEADERS = frozenset({b"x-real-ip", b"true-client-ip", b"cf-connecting-ip"})
 _PROXY_HEADERS = _CLIENT_HEADERS | {b"forwarded", b"via"}

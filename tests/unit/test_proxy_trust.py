@@ -78,9 +78,20 @@ def test_no_networks() -> None:
     assert not may_auto_approve(scope(), ())
 
 
-@pytest.mark.parametrize("header", ["origin", "sec-fetch-site", "sec-fetch-mode"])
+@pytest.mark.parametrize("header", ["origin", "sec-fetch-site"])
 def test_a_browser_is_not_the_setup(header: str) -> None:
     assert not may_auto_approve(scope(headers={header: "x"}), NETS)
+
+
+def test_the_headers_of_nodes_own_fetch_are_accepted() -> None:
+    """What the setup command really sends (Node 20, captured from a socket)."""
+    headers = {
+        "host": "broker.example:8765", "connection": "keep-alive",
+        "content-type": "application/json", "accept": "*/*", "accept-language": "*",
+        "sec-fetch-mode": "cors", "user-agent": "node",
+        "accept-encoding": "gzip, deflate", "content-length": "16",
+    }
+    assert may_auto_approve(scope(headers=headers), NETS)
 
 
 FORWARDING = [

@@ -1,10 +1,10 @@
 """REST routes of the device login (see ``device_logins.py``).
 
-The machine's two routes take no credential; lookup, approve and deny take an
-approver's (the relay admin token or a ``remote_owner`` account token); the list
-is the admin's. Codes travel in bodies only. Every answer is ``no-store`` and
-every error carries a broker code: the setup command takes one without a code as
-coming from something else.
+The machine's two routes take no credential and refuse web pages; lookup,
+approve and deny take an approver's (the relay admin token or a ``remote_owner``
+account token); the list is the admin's. Codes travel in bodies only. Every
+answer is ``no-store`` and every error carries a broker code: the setup command
+takes one without a code as coming from something else.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
@@ -81,12 +81,23 @@ async def approver_of(deps: ToolDeps, token: str | None, origin: Origin) -> Appr
         raise ToolError(
             ErrorCode.PERMISSION_FORBIDDEN,
             "only the Cockpit's token (remote_owner) or the relay admin can approve a machine")
-    return Approver("owner", auth.account.account_id)
+    return Approver("owner", auth.account.account_id, auth.token_id)
 
 
-async def _approver(request: Request, deps: ToolDeps) -> Approver:
+async def _decision(request: Request, deps: ToolDeps) -> tuple[Approver, dict[str, Any]]:
+    """The approver and the body. The whole body first: a token revoked while
+    it was arriving must decide nothing."""
     _require_accounts(deps)
-    return await approver_of(deps, _bearer(request), origin_from_request(request))
+    body = await _body(request)
+    return await approver_of(deps, _bearer(request), origin_from_request(request)), body
+
+
+def _refuse_web_pages(request: Request) -> None:
+    """Else any site could have its visitor's browser start a login and read the code."""
+    if "origin" in request.headers or "sec-fetch-site" in request.headers:
+        raise ToolError(
+            ErrorCode.PERMISSION_FORBIDDEN,
+            "this call is for a program on the machine, not for a web page")
 
 
 def _require_accounts(deps: ToolDeps) -> None:
@@ -95,6 +106,7 @@ def _require_accounts(deps: ToolDeps) -> None:
 
 
 async def _start(request: Request, deps: ToolDeps) -> Response:
+    _refuse_web_pages(request)
     _require_accounts(deps)
     allowed = may_auto_approve(request.scope, deps.device_login_settings.auto_networks)
     out = await deps.device_logins.start(
@@ -103,6 +115,7 @@ async def _start(request: Request, deps: ToolDeps) -> Response:
 
 
 async def _collect(request: Request, deps: ToolDeps) -> Response:
+    _refuse_web_pages(request)
     _require_accounts(deps)
     device_code = _str(await _body(request), "device_code")
     return JSONResponse(
@@ -110,22 +123,19 @@ async def _collect(request: Request, deps: ToolDeps) -> Response:
 
 
 async def _lookup(request: Request, deps: ToolDeps) -> Response:
-    approver = await _approver(request, deps)
-    body = await _body(request)
+    approver, body = await _decision(request, deps)
     return JSONResponse(deps.device_logins.lookup(_str(body, "user_code"), approver))
 
 
 async def _approve(request: Request, deps: ToolDeps) -> Response:
-    approver = await _approver(request, deps)
-    body = await _body(request)
+    approver, body = await _decision(request, deps)
     return JSONResponse(await deps.device_logins.approve(
         _str(body, "user_code"), approver, account_id=_opt_str(body, "account_id"),
         label=_opt_str(body, "label"), ip=_request_source_ip(request)))
 
 
 async def _deny(request: Request, deps: ToolDeps) -> Response:
-    approver = await _approver(request, deps)
-    body = await _body(request)
+    approver, body = await _decision(request, deps)
     return JSONResponse(deps.device_logins.deny(_str(body, "user_code"), approver))
 
 
@@ -142,6 +152,9 @@ def _handler(fn: Callable[[Request, ToolDeps], Awaitable[Response]]) -> Any:
             response = await fn(request, _deps(request))
         except ToolError as exc:
             response = _error_response(exc)
+        except ClientDisconnect:
+            logger.debug("device login: the client went away while sending")
+            response = _error_response(_invalid("the body was not received"))
         except Exception:
             logger.exception("device login request failed")
             response = _error_response(ToolError(

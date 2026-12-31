@@ -3,10 +3,13 @@
 The requests live in memory only, so a restart forgets them. Of the device code
 only the hash is kept; codes and tokens never reach a log, an event, an error
 text or the database. Entries go ``pending`` -> ``approved`` -> ``collecting``
-and are then removed, or ``pending`` -> ``denied``.
+and are then removed, or ``pending`` -> ``denied``. An owner's approval lasts
+only as long as the token that gave it.
 """
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import logging
 import re
 import secrets
@@ -33,7 +36,11 @@ POLL_INTERVAL_S = 5
 LINK_LIFETIME_S = 900
 CODE_LIFETIME_S = 86_400
 APPROVED_LIFETIME_S = 600
+DENIED_LIFETIME_S = 600
 MAX_OPEN_PER_ADDRESS = 10
+MAX_OPEN_PER_SITE = 50  # an IPv6 /48
+MAX_APPROVED_PER_ACCOUNT = 10  # approved, not yet collected
+MAX_ADDRESS_KEYS = 10_000
 MAX_OPEN = 1000
 CREATIONS_PER_MINUTE = 10
 POLLS_PER_MINUTE = 120
@@ -47,6 +54,8 @@ class Approver:
 
     kind: Literal["admin", "owner"]
     account_id: str | None
+    # The owner's token; the admin has none.
+    token_id: str | None = None
 
 
 @dataclass(eq=False)
@@ -60,10 +69,13 @@ class _Request:
     account_name: str | None
     ip: str
     address: str
+    site: str | None
     created_at: int
     expires_at: int
     state: Literal["pending", "approved", "collecting", "denied"] = "pending"
     account_id: str = ""
+    # The token of an owner's approval, checked again at collection.
+    owner_token_id: str | None = None
 
     def public(self) -> dict[str, Any]:
         return {
@@ -112,6 +124,17 @@ def _address(ip: str) -> str:
         return ip
 
 
+def _site(ip: str) -> str | None:
+    """The /48 of an IPv6 address, else None."""
+    try:
+        address = parse_ip(ip)
+    except ValueError:
+        return None
+    if address.version != 6:
+        return None
+    return str(ipaddress.IPv6Network((int(address), 48), strict=False))
+
+
 class DeviceLoginManager:
     def __init__(
         self, deps: ToolDeps, settings: DeviceLoginSettings, clock_ms: Callable[[], int]
@@ -122,13 +145,22 @@ class DeviceLoginManager:
         # Oldest first (the insertion order).
         self._requests: dict[bytes, _Request] = {}
         self._by_code: dict[str, _Request] = {}
+        # Collections under way: they finish even if their request is cancelled.
+        self._minting: set[asyncio.Task[dict[str, Any]]] = set()
 
-        def limiter(max_hits: int, window_s: float) -> AuthFailureLimiter:
-            return AuthFailureLimiter(max_hits, window_s, lambda: self.clock_ms() / 1000)
+        def limiter(
+            max_hits: int, window_s: float, max_keys: int | None = None
+        ) -> AuthFailureLimiter:
+            return AuthFailureLimiter(
+                max_hits, window_s, lambda: self.clock_ms() / 1000, max_keys)
 
-        self._creations = limiter(CREATIONS_PER_MINUTE, 60)
-        self._polls = limiter(POLLS_PER_MINUTE, 60)
+        self._creations = limiter(CREATIONS_PER_MINUTE, 60, MAX_ADDRESS_KEYS)
+        self._polls = limiter(POLLS_PER_MINUTE, 60, MAX_ADDRESS_KEYS)
         self._wrong_codes = limiter(WRONG_CODES, WRONG_CODES_WINDOW_S)
+
+    def collections(self) -> list[asyncio.Task[dict[str, Any]]]:
+        """The collections under way, for the shutdown to await before the store closes."""
+        return list(self._minting)
 
     # ----- the machine -----
 
@@ -148,6 +180,10 @@ class DeviceLoginManager:
         if sum(r.address == address for r in self._requests.values()) >= MAX_OPEN_PER_ADDRESS:
             raise ToolError(
                 ErrorCode.DEVICE_LOGIN_LIMIT, "too many open login requests from this address")
+        site = _site(ip)
+        if site and sum(r.site == site for r in self._requests.values()) >= MAX_OPEN_PER_SITE:
+            raise ToolError(
+                ErrorCode.DEVICE_LOGIN_LIMIT, "too many open login requests from this network")
         full = len(self._requests) >= MAX_OPEN
         victim = self._victim() if full else None
         if full and victim is None:
@@ -166,7 +202,7 @@ class DeviceLoginManager:
         request = _Request(
             digest=hash_token(device_code), user_code=user_code, label=label,
             hostname=hostname, os=os_name, runtime=runtime, account_name=account_name,
-            ip=ip, address=address, created_at=now, expires_at=now + lifetime * 1000,
+            ip=ip, address=address, site=site, created_at=now, expires_at=now + lifetime * 1000,
         )
         self._requests[request.digest] = self._by_code[user_code] = request
         logger.info("device login created: address=%s", ip)
@@ -194,12 +230,31 @@ class DeviceLoginManager:
             return {"status": "pending", "interval": POLL_INTERVAL_S}
         # Before the first await: a second poll must not mint a second token.
         request.state = "collecting"
+        # Shielded: a cancelled request must not leave a token nobody was told of.
+        task = asyncio.ensure_future(self._mint(store, request, ip))
+        self._minting.add(task)
+        task.add_done_callback(self._minted)
+        return await asyncio.shield(task)
+
+    async def _mint(self, store: AccountStore, request: _Request, ip: str) -> dict[str, Any]:
+        """Create the token of a ``collecting`` request and record it."""
         try:
             account = await store.get(request.account_id)
             if account.status != "active":
                 raise _not_active()
+            if request.owner_token_id is not None and not await store.token_usable(
+                account.account_id, request.owner_token_id, int(time.time() * 1000)
+            ):
+                logger.info(
+                    "device login dropped (the approving token is no longer valid): address=%s",
+                    request.ip)
+                return {"status": "expired"}
             token, meta = await store.create_token(
                 account.account_id, request.label, max_tokens=self._deps.account_max_tokens)
+            await self._emit(account.account_id, "token.created", {
+                "token": {"id": meta.token_id, "label": meta.label}, "by": "device_login",
+                "ip": ip, "hostname": request.hostname,
+            })
         except ToolError:
             raise
         except Exception as exc:
@@ -210,15 +265,16 @@ class DeviceLoginManager:
         finally:
             # Handed over or failed, the request is over.
             self._remove(request)
-        await self._emit(account.account_id, "token.created", {
-            "token": {"id": meta.token_id, "label": meta.label}, "by": "device_login",
-            "ip": ip, "hostname": request.hostname,
-        })
         return {
             "status": "approved", "token": token, "token_id": meta.token_id,
             "account_id": account.account_id, "account_name": account.name,
             "label": meta.label,
         }
+
+    def _minted(self, task: asyncio.Task[dict[str, Any]]) -> None:
+        self._minting.discard(task)
+        if not task.cancelled():
+            task.exception()  # the caller reports it, if it is still there
 
     # ----- the approver -----
 
@@ -256,12 +312,6 @@ class DeviceLoginManager:
             t.revoked_at is None and (t.expires_at is None or t.expires_at > now_real)
             for t in await store.list_tokens(account_id)
         )
-        limit = self._deps.account_max_tokens
-        if active >= limit:
-            raise ToolError(
-                ErrorCode.ACCOUNT_TOKEN_LIMIT,
-                f"this account already has {active} active tokens (limit {limit}); "
-                "revoke one before approving a machine")
 
         # It may have been decided, or have expired, while the database answered.
         self._purge()
@@ -269,8 +319,26 @@ class DeviceLoginManager:
             raise _not_found()
         if request.state != "pending":
             raise _decided()
+        # Counted with no await before the change: concurrent approvals see each other.
+        waiting = sum(
+            r.account_id == account_id and r.state in ("approved", "collecting")
+            for r in self._requests.values()
+        )
+        if waiting >= MAX_APPROVED_PER_ACCOUNT:
+            raise ToolError(
+                ErrorCode.ACCOUNT_TOKEN_LIMIT,
+                f"this account already has {waiting} approved machines that have not "
+                "collected their token")
+        limit = self._deps.account_max_tokens
+        if active + waiting >= limit:
+            raise ToolError(
+                ErrorCode.ACCOUNT_TOKEN_LIMIT,
+                f"this account already has {active} active tokens and {waiting} approved "
+                f"machines (limit {limit}); revoke one before approving a machine")
         request.state = "approved"
         request.account_id = account_id
+        if approver.kind == "owner":
+            request.owner_token_id = approver.token_id or ""  # none: never usable
         request.label = chosen or request.label
         request.expires_at = max(
             request.expires_at, self.clock_ms() + APPROVED_LIFETIME_S * 1000)
@@ -288,6 +356,8 @@ class DeviceLoginManager:
         self._purge()
         request = self._find(user_code, approver)
         request.state = "denied"
+        request.expires_at = min(
+            request.expires_at, self.clock_ms() + DENIED_LIFETIME_S * 1000)
         logger.info("device login denied: address=%s", request.ip)
         return {"status": "denied"}
 
@@ -347,9 +417,12 @@ class DeviceLoginManager:
                 logger.info("device login expired: address=%s", request.ip)
 
     def _victim(self) -> _Request | None:
-        """The oldest pending request of the address with the most open ones (tie:
-        the address whose oldest request is oldest)."""
+        """The oldest denied request; else the oldest pending one of the address
+        with the most open ones (tie: the address whose oldest request is oldest)."""
         requests = self._requests.values()
+        denied = next((r for r in requests if r.state == "denied"), None)
+        if denied is not None:
+            return denied
         open_of = Counter(r.address for r in requests)
         # A Counter keeps first-seen order and max() the first of equals.
         waiting = {r.address for r in requests if r.state == "pending"}

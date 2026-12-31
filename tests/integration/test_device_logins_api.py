@@ -1,10 +1,12 @@
 """``/v1/device-logins``: who may call what, the answers, and what is never written."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ import httpx2
 import pytest
 
 from tests.integration.client import bearer
+from tests.integration.harness import relay_subprocess
 from tests.integration.inproc import BASE, InProc, inproc_relay
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -33,11 +36,13 @@ class Relay:
 
     async def call(
         self, method: str, path: str, *, token: str | None = None, ip: str = "203.0.113.7",
-        **kw: Any,
+        headers: dict[str, str] | None = None, **kw: Any,
     ) -> Any:
         transport = httpx2.ASGITransport(app=self.inproc.app, client=(ip, 5555))
         async with httpx2.AsyncClient(transport=transport, base_url=BASE) as http:
-            r = await http.request(method, path, headers=bearer(token) if token else {}, **kw)
+            r = await http.request(
+                method, path, headers={**(bearer(token) if token else {}), **(headers or {})},
+                **kw)
         assert r.headers.get("cache-control") == "no-store", (path, r.status_code)
         return r
 
@@ -246,3 +251,134 @@ async def test_without_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
             for token in (None, ADMIN):
                 r = await relay.call(method, path, token=token, json={})
                 assert error(r) == (503, "accounts_unavailable"), path
+
+
+@pytest.mark.parametrize("end", ["revoked", "expired"])
+async def test_an_approval_does_not_outlive_the_token_that_gave_it(
+    relay: Relay, end: str
+) -> None:
+    aid, _, _ = await relay.account("alice")
+    store = relay.inproc.deps.accounts
+    expires = int(time.time() * 1000) + 1000 if end == "expired" else None
+    owner, meta = await store.create_token(
+        aid, "short", remote_owner=True, expires_at_ms=expires)
+    made = (await relay.post(ROOT, {})).json()
+    r = await relay.post(f"{ROOT}/approve", {"user_code": made["user_code"]}, token=owner)
+    assert r.status_code == 200, r.text
+    if end == "revoked":
+        await store.revoke_token(aid, meta.token_id)
+    else:
+        await asyncio.sleep(1.1)
+    before = len(await store.list_tokens(aid))
+    for _ in range(2):
+        r = await relay.post(f"{ROOT}/token", {"device_code": made["device_code"]})
+        assert (r.status_code, r.json()) == (200, {"status": "expired"})
+    assert len(await store.list_tokens(aid)) == before
+
+
+@pytest.mark.parametrize("web", [
+    {"Origin": "https://evil.example"}, {"Origin": "null"},
+    {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-origin"},
+])
+async def test_a_web_page_cannot_start_or_collect(relay: Relay, web: dict[str, str]) -> None:
+    made = (await relay.post(ROOT, {})).json()
+    await relay.post(f"{ROOT}/approve", {"user_code": made["user_code"]}, token=ADMIN)
+    aid, _, _ = await relay.account("alice")
+    await relay.post(
+        f"{ROOT}/approve", {"user_code": made["user_code"], "account_id": aid}, token=ADMIN)
+    manager = relay.inproc.deps.device_logins
+    counted = (len(manager._creations._buckets), len(manager._polls._buckets))
+    for path, body in ((ROOT, {}), (f"{ROOT}/token", {"device_code": made["device_code"]})):
+        r = await relay.post(path, body, headers=web, ip="198.51.100.200")
+        assert error(r) == (403, "permission_forbidden")
+        assert r.json()["error"]["message"] == (
+            "this call is for a program on the machine, not for a web page")
+    assert (len(manager._creations._buckets), len(manager._polls._buckets)) == counted
+    assert manager.list_pending() == []
+    r = await relay.post(f"{ROOT}/token", {"device_code": made["device_code"]})
+    assert r.json()["status"] == "approved"
+
+
+async def test_the_preflight_promises_nothing_to_web_pages(relay: Relay) -> None:
+    ask = {"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"}
+    for path in (ROOT, f"{ROOT}/token"):
+        r = await relay.inproc.http.options(path, headers=ask)
+        assert "access-control-allow-origin" not in r.headers, path
+    r = await relay.inproc.http.options(f"{ROOT}/lookup", headers=ask)
+    assert r.headers["access-control-allow-origin"] == "*"
+
+
+@pytest.mark.parametrize("path", ["", "/token", "/lookup", "/approve", "/deny"])
+async def test_a_client_gone_while_sending_is_not_an_error(
+    relay: Relay, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    messages: list[dict[str, Any]] = [
+        {"type": "http.request", "body": b"{", "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        return messages.pop(0)
+
+    async def send(message: Any) -> None:
+        return None
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": ROOT + path, "raw_path": (ROOT + path).encode(),
+        "query_string": b"", "root_path": "", "client": ("203.0.113.7", 1),
+        "server": ("127.0.0.1", 8765),
+        "headers": [(b"host", b"127.0.0.1:8765"), (b"authorization", f"Bearer {ADMIN}".encode())],
+    }
+    await relay.inproc.app(scope, receive, send)
+    loud = [r for r in caplog.records
+            if r.name.startswith("sessionweave") and (r.levelno > logging.DEBUG or r.exc_info)]
+    assert loud == []
+
+
+async def _revoke_mid_body(
+    base: str, path: str, token: str, body: bytes, revoke: str
+) -> tuple[int, bytes]:
+    """Send the headers and part of ``body``, revoke the token, send the rest."""
+    host, port = base.removeprefix("http://").split(":")
+    reader, writer = await asyncio.open_connection(host, int(port))
+    head = (
+        f"POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    )
+    writer.write(head.encode() + body[:5])
+    await writer.drain()
+    await asyncio.sleep(0.5)
+    async with httpx2.AsyncClient(base_url=base) as http:
+        assert (await http.delete(revoke, headers=bearer(ADMIN))).status_code == 204
+    writer.write(body[5:])
+    await writer.drain()
+    answer = await asyncio.wait_for(reader.read(), 10)
+    writer.close()
+    return int(answer.split()[1]), answer
+
+
+@pytest.mark.parametrize("action", ["lookup", "approve", "deny"])
+async def test_a_token_revoked_while_the_body_arrives_decides_nothing(
+    tmp_path: Path, action: str
+) -> None:
+    env = {"SW_ADMIN_TOKEN": ADMIN, "SW_LOGIN_URL": URL}
+    async with relay_subprocess(
+        env_overrides=env, persistence_db_path=str(tmp_path / "slow.db")
+    ) as base:
+        async with httpx2.AsyncClient(base_url=base) as http:
+            acc = (await http.post(
+                "/v1/accounts", json={"name": "alice"}, headers=bearer(ADMIN))).json()
+            tokens = f"/v1/accounts/{acc['account_id']}/tokens"
+            owner = (await http.post(
+                tokens, json={"label": "c", "remote_owner": True}, headers=bearer(ADMIN))).json()
+            made = (await http.post(ROOT, json={})).json()
+            status, answer = await _revoke_mid_body(
+                base, f"{ROOT}/{action}", owner["token"],
+                json.dumps({"user_code": made["user_code"]}).encode(),
+                f"{tokens}/{owner['token_id']}")
+            assert status == 401 and b"invalid_account_token" in answer, answer
+            pending = (await http.get(ROOT, headers=bearer(ADMIN))).json()["requests"]
+            assert [p["user_code"] for p in pending] == [made["user_code"]]

@@ -62,6 +62,11 @@ class Env:
     async def collect(self, device_code: str, ip: str = "203.0.113.7") -> dict[str, Any]:
         return await self.mgr.collect(device_code, ip=ip)
 
+    async def minted(self) -> list[str]:
+        """Token ids of the account, without the Cockpit's."""
+        tokens = await self.accounts.list_tokens(self.acc.account_id)
+        return [t.token_id for t in tokens if not t.remote_owner]
+
     async def kinds(self) -> list[str]:
         events, _, _ = await self.events.list_events(0, account_id=None, limit=100)
         return [e["kind"] for e in events]
@@ -74,11 +79,14 @@ async def env(tmp_path: Path) -> AsyncIterator[Env]:
     events = EventLog(store)
     accounts = AccountStore(store, events=events)
     deps = SimpleNamespace(
-        accounts=accounts, events=events, account_max_tokens=3, broker_id=BROKER_ID)
+        accounts=accounts, events=events, account_max_tokens=4, broker_id=BROKER_ID)
     clock = Clock()
     acc = await accounts.create("Alice")
     mgr = DeviceLoginManager(cast(ToolDeps, deps), DeviceLoginSettings(login_url=URL), clock)
-    yield Env(deps, accounts, events, clock, mgr, acc, Approver("owner", acc.account_id))
+    # The Cockpit's token: one of the four the account may hold.
+    _, cockpit = await accounts.create_token(acc.account_id, "cockpit", remote_owner=True)
+    owner = Approver("owner", acc.account_id, cockpit.token_id)
+    yield Env(deps, accounts, events, clock, mgr, acc, owner)
     await store.close()
 
 
@@ -299,7 +307,7 @@ async def test_disabled_between_approval_and_collection(env: Env) -> None:
     with fails(ErrorCode.ACCOUNT_NOT_ACTIVE):
         await env.collect(out["device_code"])
     assert await env.collect(out["device_code"]) == {"status": "expired"}
-    assert await env.accounts.list_tokens(env.acc.account_id) == []
+    assert await env.minted() == []
 
 
 async def test_token_limit_at_approval(env: Env) -> None:
@@ -310,7 +318,7 @@ async def test_token_limit_at_approval(env: Env) -> None:
         await env.approve(out["user_code"])
     # revoked and expired ones do not count
     tokens = await env.accounts.list_tokens(env.acc.account_id)
-    await env.accounts.revoke_token(env.acc.account_id, tokens[0].token_id)
+    await env.accounts.revoke_token(env.acc.account_id, tokens[-1].token_id)
     assert (await env.approve(out["user_code"]))["status"] == "approved"
 
 
@@ -347,7 +355,7 @@ async def test_concurrent_collects_mint_one_token(env: Env) -> None:
     got = await asyncio.gather(*(env.collect(out["device_code"]) for _ in range(50)))
     assert [g["status"] for g in got].count("approved") == 1
     assert [g["status"] for g in got].count("pending") == 49
-    assert len(await env.accounts.list_tokens(env.acc.account_id)) == 1
+    assert len(await env.minted()) == 1
 
 
 async def test_collecting_is_never_purged_or_evicted(env: Env) -> None:
@@ -435,7 +443,7 @@ async def test_total_limit_with_nothing_to_evict(
     monkeypatch.setattr("sessionweave.device_logins.MAX_OPEN", 2)
     for i in range(2):
         out = await env.start(ip=_ip(i))
-        env.mgr.deny(out["user_code"], ADMIN)
+        await env.approve(out["user_code"], ADMIN, account_id=env.acc.account_id)
     with fails(ErrorCode.DEVICE_LOGIN_LIMIT):
         await env.start(ip=_ip(5))
 
@@ -494,3 +502,131 @@ async def test_no_database(env: Env) -> None:
         env.mgr.deny("BBBB-BBBB", ADMIN)
     with fails(ErrorCode.ACCOUNTS_UNAVAILABLE):
         env.mgr.list_pending()
+
+
+# ----- denied and approved entries do not fill the table -----
+
+
+async def _approve_admin(env: Env, out: dict[str, Any]) -> None:
+    await env.approve(out["user_code"], ADMIN, account_id=env.acc.account_id)
+
+
+@pytest.mark.parametrize(("before", "left"), [(0, 600), (86_000, 400)])
+async def test_a_denied_entry_lives_at_most_ten_minutes(
+    env: Env, before: int, left: int
+) -> None:
+    env.mgr = env.manager()
+    out = await env.start()
+    env.clock.advance(before)
+    env.mgr.deny(out["user_code"], ADMIN)
+    env.clock.advance(left)
+    assert await env.collect(out["device_code"]) == {"status": "expired"}
+
+
+async def test_denied_entries_are_evicted_first(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sessionweave.device_logins.MAX_OPEN", 3)
+    a, b, c = [await env.start(ip=_ip(i)) for i in range(3)]
+    env.mgr.deny(c["user_code"], ADMIN)
+    d = await env.start(ip=_ip(3))
+    assert await env.collect(c["device_code"]) == {"status": "expired"}
+    for kept in (a, b, d):
+        assert (await env.collect(kept["device_code"]))["status"] == "pending"
+
+
+async def test_ten_approved_and_uncollected_per_account(env: Env) -> None:
+    env.deps.account_max_tokens = 100
+    made = [await env.start(ip=_ip(i)) for i in range(11)]
+    for out in made[:10]:
+        await _approve_admin(env, out)
+    with fails(ErrorCode.ACCOUNT_TOKEN_LIMIT):
+        await _approve_admin(env, made[10])
+    other = await env.accounts.create("Bob")
+    spare = await env.start(ip=_ip(20))
+    await env.approve(spare["user_code"], ADMIN, account_id=other.account_id)
+    assert (await env.collect(made[0]["device_code"]))["status"] == "approved"
+    await _approve_admin(env, made[10])
+
+
+async def test_approved_requests_count_towards_the_token_limit(env: Env) -> None:
+    await env.accounts.create_token(env.acc.account_id, "t")
+    made = [await env.start(ip=_ip(i)) for i in range(5)]
+    got = await asyncio.gather(
+        *(_approve_admin(env, out) for out in made), return_exceptions=True)
+    errors = [g.code for g in got if isinstance(g, ToolError)]
+    assert errors == [ErrorCode.ACCOUNT_TOKEN_LIMIT] * (len(made) + 1 - 3)
+
+
+async def test_a_cancelled_collect_never_leaves_an_unreported_token(env: Env) -> None:
+    out = await env.start()
+    await _approve_admin(env, out)
+    minted, release = asyncio.Event(), asyncio.Event()
+    real = env.accounts.create_token
+
+    async def slow(*a: Any, **k: Any) -> Any:
+        result = await real(*a, **k)
+        minted.set()
+        await release.wait()
+        return result
+
+    env.accounts.create_token = slow  # type: ignore[method-assign]
+    task = asyncio.create_task(env.collect(out["device_code"]))
+    await minted.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    await asyncio.sleep(0.1)
+    assert len(await env.minted()) == 1
+    assert await env.kinds() == ["device_login.approved", "token.created"]
+    assert await env.collect(out["device_code"]) == {"status": "expired"}
+
+
+async def test_open_requests_per_ipv6_site(env: Env) -> None:
+    for net in range(5):
+        for _ in range(10):
+            await env.start(ip=f"2001:db8:1:{net}::1")
+        env.clock.advance(1)
+    with fails(ErrorCode.DEVICE_LOGIN_LIMIT):
+        await env.start(ip="2001:db8:1:99::1")
+    await env.start(ip="2001:db8:2::1")
+    await env.start(ip="203.0.113.7")
+
+
+async def test_address_limiters_are_bounded(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sessionweave.device_logins.MAX_ADDRESS_KEYS", 5)
+    env.mgr = env.manager()
+    for i in range(20):
+        await env.collect("swd_nope", ip=_ip(i))
+        await env.start(ip=_ip(i))
+    assert len(env.mgr._polls._buckets) == 5
+    assert len(env.mgr._creations._buckets) == 5
+
+
+async def test_a_collecting_entry_is_not_evicted(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sessionweave.device_logins.MAX_OPEN", 2)
+    first = await env.start(ip=_ip(0))
+    await _approve_admin(env, first)
+    release = asyncio.Event()
+    real = env.accounts.create_token
+
+    async def slow(*a: Any, **k: Any) -> Any:
+        await release.wait()
+        return await real(*a, **k)
+
+    env.accounts.create_token = slow  # type: ignore[method-assign]
+    task = asyncio.create_task(env.collect(first["device_code"]))
+    await asyncio.sleep(0.05)
+    second = await env.start(ip=_ip(1))
+    third = await env.start(ip=_ip(2))  # evicts the pending one, not the collecting one
+    assert await env.collect(second["device_code"]) == {"status": "expired"}
+    await _approve_admin(env, third)
+    with fails(ErrorCode.DEVICE_LOGIN_LIMIT):
+        await env.start(ip=_ip(3))
+    release.set()
+    assert (await task)["status"] == "approved"
