@@ -35,6 +35,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
   machines, browse and process requests (without their paths), and a launcher key refused as
   in use (at most once a minute per key) are INFO. A login's address that is not an IP address
   is logged as `unknown`.
+- The access log hides the folder path, the cursor and the process query of the browse and
+  process routes.
 - `sessionweave-accounts`: a success answer that is not the broker's JSON is an error (exit 1),
   no longer printed as it came; `composition-report` accepts only `text/markdown`. `device-login-approve` shows the request on stderr before
   approving.

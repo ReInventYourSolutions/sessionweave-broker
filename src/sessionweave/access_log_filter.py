@@ -9,23 +9,43 @@ from __future__ import annotations
 
 import logging
 import re
+from urllib.parse import unquote_plus
 
 _REAL_API_PREFIXES = ("/v1", "/mcp", "/invite")
 _DROP_PATHS = frozenset({"/healthz", "/metrics"})
 # Secrets that travel in the query string (join token, WebSocket token).
 _SECRET_QUERY = re.compile(r"([?&](?:jt|token)=)[^&#\s\"]*")
+# Folder names and process queries of the remote browse and process routes, which
+# the broker does not log either.
+_RELAY_PATH = re.compile(r"/v1/(?:me/)?launchers/[^/]+/(browse|processes)/?")
+_RELAY_PARAMS = {"browse": frozenset({"path", "cursor"}), "processes": frozenset({"q"})}
+
+
+def _redact_relay(value: str) -> str:
+    path, mark, query = value.partition("?")
+    route = _RELAY_PATH.fullmatch(path) if mark else None
+    if route is None:
+        return value
+    hidden = _RELAY_PARAMS[route[1]]
+    pairs = []
+    for pair in query.split("&"):
+        name, eq, _ = pair.partition("=")
+        # Compared decoded, as the server reads it.
+        pairs.append(f"{name}=[REDACTED]" if eq and unquote_plus(name) in hidden else pair)
+    return f"{path}?{'&'.join(pairs)}"
 
 
 def _redact(value: object) -> object:
     if isinstance(value, str):
-        return _SECRET_QUERY.sub(r"\1[REDACTED]", value)
+        return _redact_relay(_SECRET_QUERY.sub(r"\1[REDACTED]", value))
     return value
 
 
 class AccessLogNoiseFilter(logging.Filter):
     """Drop health-ping, metrics-scrape, and scanner-404 access records.
 
-    Redacts the values of ``jt`` and ``token`` query parameters. Keeps every
+    Redacts the values of ``jt`` and ``token`` query parameters, and of the browse
+    and process routes' ``path``, ``cursor`` and ``q``. Keeps every
     non-access record and all real traffic (``/v1`` / ``/mcp`` /
     ``/invite`` at any status, plus WebSocket access lines). Never raises: on
     any unexpected record shape it keeps the record.

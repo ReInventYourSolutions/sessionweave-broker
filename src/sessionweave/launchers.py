@@ -523,6 +523,15 @@ class LauncherRegistry:
         # Set by ToolDeps: told when a launcher goes away.
         self.launches: LaunchManager | None = None
 
+    def refusal_due(self, key: tuple[str, str], now: float) -> bool:
+        """Whether to log a connection refused for this (owner, launcher key):
+        once a minute each. Older entries are dropped as one is added."""
+        if now - self.key_refusals.get(key, -60.0) < 60:
+            return False
+        self.key_refusals = {k: t for k, t in self.key_refusals.items() if now - t < 60}
+        self.key_refusals[key] = now
+        return True
+
     def register(
         self,
         conn: LauncherConn,
@@ -1140,11 +1149,7 @@ async def launcher_ws(websocket: WebSocket) -> None:
                 issued_secret = registry.claim_key(lnc, presented_secret)
         except LauncherKeyInUseError:
             # Once a minute per machine key (the launcher id is new at every try).
-            # Only a key that is in use gets here, so the table stays small.
-            now = time.monotonic()
-            last = registry.key_refusals.get((owner, v2.launcher_key))
-            if last is None or now - last >= 60:
-                registry.key_refusals[(owner, v2.launcher_key)] = now
+            if registry.refusal_due((owner, v2.launcher_key), time.monotonic()):
                 log.info(
                     "launcher key in use: refused a connection without its secret"
                     " (if its secret was lost, forget the machine in the Cockpit)"

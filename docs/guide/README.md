@@ -1274,7 +1274,7 @@ open mode any LAN client can forget an offline machine and so reclaim its key (L
 The Cockpit's folder and process pickers ask the broker, which relays the request to
 the machine's connected launcher and returns its answer. Nothing is stored, and the
 broker logs these requests at INFO without paths or process data (they are not account
-events). Account mode: the owner's account token only; open mode with a persistence DB:
+events); its access log hides the `path`, `cursor` and `q` query values of these two routes. Account mode: the owner's account token only; open mode with a persistence DB:
 any client (§10.4).
 
 ```bash
@@ -4176,7 +4176,8 @@ a request comes from, and the broker cannot detect a proxy that adds no forwardi
   client. List every proxy by its exact address.
 - Never list a network in `SW_AUTO_ACTIVATE_NETWORKS` that contains a proxy, a load balancer or
   a tunnel endpoint. Never list loopback if anything on the broker's host forwards to it.
-- **The broker's own port must be reachable only through the proxy**, when there is one
+- **The broker's own port must not be reachable by clients except through the proxy**, when
+  there is one (a Cockpit on the private Docker network may still call the broker directly)
   ([§2.4](#24-compose-recipe-account-mode-behind-caddy)).
 - **Never list a Docker network, bridge or gateway**, neither in `SW_AUTO_ACTIVATE_NETWORKS`
   nor in `SW_FORWARDED_ALLOW_IPS`. Docker's published ports can make every outside client
@@ -4205,10 +4206,12 @@ A request is **not** approved automatically (it waits for a person) when:
   over loopback.
 
 **Test it from outside** (without `SW_LOGIN_URL`), from a machine outside the listed networks,
-with names no account has.
+with names no account has. Use a machine that has both IPv4 and IPv6.
 
-**Step 1, behind a proxy: the broker's own port is closed.** With `HOST` the broker host's
-public name or address, neither of these may connect:
+**Step 1, behind a proxy: the broker's own port is closed.** With `HOST` the broker host's own
+address (not the proxy's name, if that is another host) and `8765` the published port, neither
+of these may connect. A name that does not resolve and a wrong port look the same as a closed
+port, so check both:
 
 ```bash
 curl -4 -sS -m 10 http://HOST:8765/v1/info
@@ -4217,8 +4220,11 @@ curl -6 -sS -m 10 http://HOST:8765/v1/info
 
 If one answers, close the port before you go on.
 
+Without a proxy, skip step 1, use `http://HOST:PORT` in place of `https://broker.example.com`
+in the next steps, and read "fix the network first" where they say to fix the proxy.
+
 **Step 2, with the feature still off** (`SW_AUTO_ACTIVATE_NETWORKS` empty). Over IPv4 and
-IPv6, from a machine that has both: `curl -6` also fails when the test machine has no IPv6,
+IPv6: `curl -6` also fails when the test machine has no IPv6,
 which proves nothing (only a broker without an IPv6 address has nothing to check there).
 
 ```bash

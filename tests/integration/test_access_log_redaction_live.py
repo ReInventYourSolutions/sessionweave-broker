@@ -75,3 +75,49 @@ async def test_ws_handshake_logs_redact_token() -> None:
     assert secret not in joined
     assert made["join_token"] not in joined
     assert "[REDACTED]" in joined
+
+
+@pytest.mark.asyncio
+async def test_browse_and_processes_query_values_are_not_logged() -> None:
+    """Folder names and process queries stay out of the access log."""
+    with contextlib.closing(socket.socket()) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    cap = _Capture()
+    lg = logging.getLogger("uvicorn.access")
+    saved, level = list(lg.filters), lg.level
+    lg.setLevel(logging.INFO)
+    lg.addHandler(cap)
+    install_uvicorn_log_filters()
+    server = uvicorn.Server(
+        uvicorn.Config(build_app(), host="127.0.0.1", port=port, log_config=None,
+                       log_level="info")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as c:
+            for _ in range(100):
+                try:
+                    if (await c.get("/healthz")).status_code == 200:
+                        break
+                except Exception:
+                    await asyncio.sleep(0.1)
+            # The answers do not matter: every request gets an access line.
+            for prefix in ("/v1/launchers/lk_1", "/v1/me/launchers/lk_1"):
+                await c.get(f"{prefix}/browse?path=%2Fsecret-dir&cursor=secret-entry&limit=7")
+                await c.get(f"{prefix}/browse/?p%61th=secret-encoded")
+                await c.get(f"{prefix}/processes?q=secret-query&limit=8")
+            await c.get("/v1/sessions?q=kept-q&path=kept-path")
+        await asyncio.sleep(0.3)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        lg.removeHandler(cap)
+        lg.setLevel(level)
+        lg.filters[:] = saved
+    joined = "\n".join(cap.lines)
+    assert "secret" not in joined, joined
+    assert joined.count("/browse") >= 4 and joined.count("/processes") >= 2
+    assert "limit=7" in joined and "limit=8" in joined
+    assert "q=kept-q&path=kept-path" in joined
