@@ -32,7 +32,8 @@ def _available_roles(purpose: dict[str, Any]) -> list[tuple[str, list[Any]]]:
         item = entry if isinstance(entry, dict) else {"role": entry}
         role, caps = item.get("role"), item.get("capabilities")
         if isinstance(role, str) and role:
-            out.append((role, caps if isinstance(caps, list) else []))
+            caps = caps if isinstance(caps, list) else []
+            out.append((role, [c for c in caps if isinstance(c, str)]))
     return out
 
 
@@ -79,9 +80,11 @@ def _join_body(purpose: dict[str, Any] | None) -> str:
         available = _available_roles(purpose)
         if len(available) == 1:
             role, role_caps = available[0]
+            role_caps = role_caps or ["respond"]
     caps = purpose.get("your_capabilities")
     if not isinstance(caps, list):
-        # With no role to take either, advertise "respond", as the skill does.
+        # With no role to take either, advertise "respond", as the skill does
+        # (and as a single available role without capabilities does).
         caps = role_caps if role else ["respond"]
     body = {"role": role or "<role the purpose asks for>", "capabilities": list(caps)}
     return json.dumps(body, ensure_ascii=False)

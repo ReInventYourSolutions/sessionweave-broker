@@ -94,6 +94,11 @@ def test_join_is_possible_from_the_start_page() -> None:
     assert undo is not None and "outcome" in undo.group(0)
 
 
+def test_start_page_keeps_the_halt_check_between_steps() -> None:
+    text = " ".join(_start_page().split())
+    assert "During a long task, check for notes between its steps" in text
+
+
 def test_start_page_lists_every_reference() -> None:
     text = _start_page()
     refs = _broker_root() / "src" / "sessionweave" / "_data" / "skill_references"

@@ -14,8 +14,8 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 
 - Skill (0.31.0): a short start page (enough on its own to join a session with curl) plus one
   reference file per topic under `references/`. Section numbers are unchanged.
-- Invite brief: says what to do with `command.cancelled`; with no role or capabilities in the
-  purpose, its join example advertises `["respond"]`.
+- Invite brief: says what to do with `command.cancelled`; with no role in the purpose, or a single
+  available role without capabilities, its join example advertises `["respond"]`.
 
 ## [0.40.1] - 2026-12-29
 
