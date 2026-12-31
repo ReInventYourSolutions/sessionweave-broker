@@ -447,7 +447,9 @@ def device_login_settings(env: Mapping[str, str]) -> DeviceLoginSettings:
     ``SW_AUTO_ACTIVATE_NETWORKS`` (comma-separated CIDRs whose machines need no
     administrator; empty = off) and ``SW_AUTO_ACTIVATE_NAMES`` (``new-names``,
     the default, or ``any-name``). Unlike the other settings, an invalid value
-    raises: a mistyped network must not turn into a silent default."""
+    raises: a mistyped network must not turn into a silent default. With
+    automatic activation on, ``SW_FORWARDED_ALLOW_IPS`` may not trust everyone:
+    any client could then write its own address."""
     raw_names = env.get("SW_AUTO_ACTIVATE_NAMES", "").strip() or "new-names"
     names: Literal["new-names", "any-name"] = "new-names"
     if raw_names == "any-name":
@@ -462,7 +464,27 @@ def device_login_settings(env: Mapping[str, str]) -> DeviceLoginSettings:
             ErrorCode.INVALID_CONFIG,
             "SW_AUTO_ACTIVATE_NETWORKS needs SW_PERSISTENCE_DB_PATH",
         )
+    if networks and _trusts_everyone(env.get("SW_FORWARDED_ALLOW_IPS", "")):
+        raise ToolError(
+            ErrorCode.INVALID_CONFIG,
+            "SW_AUTO_ACTIVATE_NETWORKS cannot be used while SW_FORWARDED_ALLOW_IPS holds "
+            "'*' or a /0 network: any client could then write its own address. List every "
+            "proxy by its address",
+        )
     return DeviceLoginSettings(_login_url(env.get("SW_LOGIN_URL", "").strip()), networks, names)
+
+
+def _trusts_everyone(forwarded_allow_ips: str) -> bool:
+    for entry in (e.strip() for e in forwarded_allow_ips.split(",")):
+        if entry == "*":
+            return True
+        if "/" in entry:
+            try:
+                if ip_network(entry, strict=False).prefixlen == 0:
+                    return True
+            except ValueError:
+                pass  # uvicorn matches it as a name, not as a network
+    return False
 
 
 def _auto_networks(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:
@@ -477,6 +499,12 @@ def _auto_networks(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:
                 ErrorCode.INVALID_CONFIG,
                 f"SW_AUTO_ACTIVATE_NETWORKS: {entry!r} is not a network: {e}",
             ) from e
+        # Clients are compared as IPv4: a mapped network would never match.
+        if isinstance(net, IPv6Network) and net.network_address.ipv4_mapped is not None:
+            raise ToolError(
+                ErrorCode.INVALID_CONFIG,
+                f"SW_AUTO_ACTIVATE_NETWORKS: {entry!r} is IPv4-mapped: write it as IPv4",
+            )
         # Wider than any private range: a mistake, not a choice.
         if net.prefixlen < (8 if net.version == 4 else 7):
             raise ToolError(

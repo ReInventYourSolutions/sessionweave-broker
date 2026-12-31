@@ -3032,67 +3032,72 @@ def build_app() -> Starlette:
         if db_path:
             store = PersistenceStore(db_path)
             await store.init(pool_size=deps_cfg.defaults.persistence_db_pool_size)
-            # Integrity check
-            assert store._write_conn is not None
-            async with store._write_conn.execute("PRAGMA integrity_check") as cur:
-                row = await cur.fetchone()
-            val = row[0] if row else "unknown"
-            if val != "ok":
-                _log.critical("persistence integrity check failed: %r", val)
-                raise SystemExit(2)
-            # Stranded recovery
-            stranded = await store.find_stranded(
-                now_ms=int(time.time() * 1000),
-                idle_threshold_hours=24,
-            )
-            for sid in stranded:
-                await store.mark_session_ended(
-                    sid, "startup_stranded", int(time.time() * 1000)
+            try:
+                # Integrity check
+                assert store._write_conn is not None
+                async with store._write_conn.execute("PRAGMA integrity_check") as cur:
+                    row = await cur.fetchone()
+                val = row[0] if row else "unknown"
+                if val != "ok":
+                    _log.critical("persistence integrity check failed: %r", val)
+                    raise SystemExit(2)
+                # Stranded recovery
+                stranded = await store.find_stranded(
+                    now_ms=int(time.time() * 1000),
+                    idle_threshold_hours=24,
                 )
-                if metrics is not None:
-                    metrics.session_stranded_recovered_total.inc()
-            # Hand store to registry
-            registry._store = store
-            tool_deps.broker_id = await store.meta_get_or_create(
-                "broker_id", lambda: f"brk_{secrets.token_hex(8)}"
-            )
-            events = EventLog(store)
-            tool_deps.accounts = AccountStore(store, events=events)
-            tool_deps.events = events
-            machines = MachineStore(store)
-            tool_deps.machines = machines
-            tool_deps.deploys.store = machines
-            tool_deps.compositions.store = CompositionStore(store)
-            # Composed sessions are ephemeral: the restart ended them.
-            await tool_deps.compositions.recover_on_startup()
-            registry.events = events
-            retention_days = account_events_retention_days()
-            machines_retention_days = open_machines_retention_days()
-
-            last_composition_prune = [0]
-
-            async def _prune_events(now_ms: int) -> None:
-                await events.prune(now_ms, retention_days)
-                if now_ms - last_composition_prune[0] >= COMPOSITION_PRUNE_INTERVAL_MS:
-                    last_composition_prune[0] = now_ms
-                    await tool_deps.compositions.prune()
-                online = {
-                    lnc.v2.launcher_key
-                    for lnc in tool_deps.launchers.for_account(OPEN_OWNER)
-                    if lnc.v2.launcher_key is not None
-                }
-                await machines.prune_open(
-                    now_ms, machines_retention_days, online_keys=online
+                for sid in stranded:
+                    await store.mark_session_ended(
+                        sid, "startup_stranded", int(time.time() * 1000)
+                    )
+                    if metrics is not None:
+                        metrics.session_stranded_recovered_total.inc()
+                # Hand store to registry
+                registry._store = store
+                tool_deps.broker_id = await store.meta_get_or_create(
+                    "broker_id", lambda: f"brk_{secrets.token_hex(8)}"
                 )
+                events = EventLog(store)
+                tool_deps.accounts = AccountStore(store, events=events)
+                tool_deps.events = events
+                machines = MachineStore(store)
+                tool_deps.machines = machines
+                tool_deps.deploys.store = machines
+                tool_deps.compositions.store = CompositionStore(store)
+                # Composed sessions are ephemeral: the restart ended them.
+                await tool_deps.compositions.recover_on_startup()
+                registry.events = events
+                retention_days = account_events_retention_days()
+                machines_retention_days = open_machines_retention_days()
 
-            # Sweep loop
-            sweep_task = asyncio.create_task(
-                registry.sweep_expired_loop(
-                    interval_seconds=deps_cfg.defaults.persistence_sweep_interval_seconds,
-                    safety_seconds=deps_cfg.defaults.persistence_until_deleted_safety_seconds,
-                    on_tick=_prune_events,
+                last_composition_prune = [0]
+
+                async def _prune_events(now_ms: int) -> None:
+                    await events.prune(now_ms, retention_days)
+                    if now_ms - last_composition_prune[0] >= COMPOSITION_PRUNE_INTERVAL_MS:
+                        last_composition_prune[0] = now_ms
+                        await tool_deps.compositions.prune()
+                    online = {
+                        lnc.v2.launcher_key
+                        for lnc in tool_deps.launchers.for_account(OPEN_OWNER)
+                        if lnc.v2.launcher_key is not None
+                    }
+                    await machines.prune_open(
+                        now_ms, machines_retention_days, online_keys=online
+                    )
+
+                # Sweep loop
+                sweep_task = asyncio.create_task(
+                    registry.sweep_expired_loop(
+                        interval_seconds=deps_cfg.defaults.persistence_sweep_interval_seconds,
+                        safety_seconds=deps_cfg.defaults.persistence_until_deleted_safety_seconds,
+                        on_tick=_prune_events,
+                    )
                 )
-            )
+            except BaseException:
+                # An open connection's thread would keep a failed process alive.
+                await store.close()
+                raise
         app.state.persistence_store = store
         try:
             async with AsyncExitStack() as stack:
@@ -3160,7 +3165,7 @@ def build_app() -> Starlette:
         )
     if admin_token is None:
         logging.getLogger(__name__).info("admin access disabled")
-    _warn_auto_activation(login_cfg, os.environ.get("SW_FORWARDED_ALLOW_IPS", ""))
+    _warn_auto_activation(login_cfg)
     app.state.supervisor_rate = note_limiter
     app.state.public_base_url = os.environ.get("SW_PUBLIC_BASE_URL", "").rstrip("/") or None
     app.state.brief_upgrades = BriefUpgrades(
@@ -3171,7 +3176,7 @@ def build_app() -> Starlette:
     return app
 
 
-def _warn_auto_activation(cfg: DeviceLoginSettings, forwarded_allow_ips: str) -> None:
+def _warn_auto_activation(cfg: DeviceLoginSettings) -> None:
     """Say at startup who gets an account without an administrator."""
     if not cfg.auto_networks:
         return
@@ -3196,11 +3201,14 @@ def _warn_auto_activation(cfg: DeviceLoginSettings, forwarded_allow_ips: str) ->
             "ordinary token of that account",
             networks,
         )
-    if forwarded_allow_ips == "*":
-        log.warning(
-            "automatic activation will never apply to requests that came through a proxy, "
-            "because SW_FORWARDED_ALLOW_IPS is *"
-        )
+    log.warning(
+        "automatic activation believes the client address. Never list a network that "
+        "contains a proxy, a Docker bridge or gateway, a load balancer or a tunnel "
+        "endpoint; never list loopback if anything on this host forwards to the broker; "
+        "list every proxy in SW_FORWARDED_ALLOW_IPS by its exact address, and each must "
+        "set X-Forwarded-For. Before relying on it, make one request from outside and "
+        "check that it is NOT approved"
+    )
 
 
 def _env_int(name: str, default: int, *, lo: int, hi: int) -> int:

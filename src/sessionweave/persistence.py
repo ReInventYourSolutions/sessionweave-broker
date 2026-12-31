@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib.resources as ir
+import sqlite3
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -125,6 +126,17 @@ async def write_tx(
         raise
 
 
+def _statements(script: str) -> Iterator[str]:
+    """The statements of a migration, one by one: ``executescript`` would commit
+    the transaction they must run in."""
+    buffer = ""
+    for part in script.split(";"):
+        buffer += part + ";"
+        if sqlite3.complete_statement(buffer):
+            yield buffer
+            buffer = ""
+
+
 def _in_transaction(conn: aiosqlite.Connection) -> bool:
     try:
         return conn.in_transaction
@@ -152,13 +164,21 @@ class PersistenceStore:
         self._write_tx_lock: asyncio.Lock = asyncio.Lock()
 
     async def init(self, pool_size: int = 4) -> None:
+        try:
+            await self._open(pool_size)
+        except BaseException:
+            # An open connection's thread would keep a failed process alive.
+            await self.close()
+            raise
+
+    async def _open(self, pool_size: int) -> None:
         self._write_conn = await aiosqlite.connect(self._path, isolation_level=None)
         await self._apply_pragmas(self._write_conn)
         await self._apply_migrations(self._write_conn)
         for _ in range(pool_size):
             conn = await aiosqlite.connect(self._path)
-            await self._apply_pragmas(conn)
             self._read_pool.append(conn)
+            await self._apply_pragmas(conn)
 
     async def close(self) -> None:
         # Under the write lock: a transaction in flight finishes (COMMIT or
@@ -183,30 +203,33 @@ class PersistenceStore:
         await conn.execute("PRAGMA foreign_keys = ON")
 
     async def _apply_migrations(self, conn: aiosqlite.Connection) -> None:
-        await conn.execute(
-            "CREATE TABLE IF NOT EXISTS _migrations ("
-            "  version    INTEGER PRIMARY KEY,"
-            "  applied_at INTEGER NOT NULL"
-            ") STRICT"
-        )
-        async with conn.execute("SELECT version FROM _migrations") as cur:
-            applied = {row[0] async for row in cur}
-
         pkg = ir.files("sessionweave.persistence_migrations")
         files = sorted(
             f.name for f in pkg.iterdir()
             if f.name.endswith(".sql") and f.name[0].isdigit()
         )
-        for fname in files:
-            version = int(fname.split("_", 1)[0])
-            if version in applied:
-                continue
-            sql = (pkg / fname).read_text(encoding="utf-8")
-            await conn.executescript(sql)
+        # One write transaction from reading what is applied to recording it: a
+        # second process starting now waits here, then finds nothing to do, and
+        # a failure leaves no migration half done.
+        async with self._write_tx_lock, write_tx(conn):
             await conn.execute(
-                "INSERT INTO _migrations(version, applied_at) VALUES (?, ?)",
-                (version, int(time.time() * 1000)),
+                "CREATE TABLE IF NOT EXISTS _migrations ("
+                "  version    INTEGER PRIMARY KEY,"
+                "  applied_at INTEGER NOT NULL"
+                ") STRICT"
             )
+            async with conn.execute("SELECT version FROM _migrations") as cur:
+                applied = {row[0] async for row in cur}
+            for fname in files:
+                version = int(fname.split("_", 1)[0])
+                if version in applied:
+                    continue
+                for statement in _statements((pkg / fname).read_text(encoding="utf-8")):
+                    await conn.execute(statement)
+                await conn.execute(
+                    "INSERT INTO _migrations(version, applied_at) VALUES (?, ?)",
+                    (version, int(time.time() * 1000)),
+                )
 
     # ----- broker values -----
 

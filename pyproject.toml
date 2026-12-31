@@ -29,7 +29,9 @@ dependencies = [
     # the private ServerSession._connection against.
     "mcp>=2.2,<3",
     "starlette>=0.37,<1.0",
-    "uvicorn>=0.30",
+    # 0.31: the first whose ProxyHeadersMiddleware has the _TrustedHosts matcher
+    # (with always_trust and networks) that proxy_trust.py uses.
+    "uvicorn>=0.31.0",
     "websockets>=12.0",
     "pydantic>=2.6",
     "prometheus-client>=0.20",

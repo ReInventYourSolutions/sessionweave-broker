@@ -71,6 +71,25 @@ def test_refused_networks(value: str) -> None:
     assert e.value.code == ErrorCode.INVALID_CONFIG
 
 
+@pytest.mark.parametrize("value", ["::ffff:10.0.0.0/104", "::ffff:192.168.1.5"])
+def test_mapped_network_is_refused(value: str) -> None:
+    with pytest.raises(ToolError, match="write it as IPv4") as e:
+        device_login_settings({**DB, NETS: value})
+    assert e.value.code == ErrorCode.INVALID_CONFIG
+
+
+ALLOW = "SW_FORWARDED_ALLOW_IPS"
+TRUST_ALL = ["*", "127.0.0.1, *", "0.0.0.0/0", "127.0.0.1,::/0"]
+
+
+@pytest.mark.parametrize("value", TRUST_ALL)
+def test_trusting_everyone_is_refused_with_automatic_activation(value: str) -> None:
+    with pytest.raises(ToolError, match=ALLOW) as e:
+        device_login_settings({**DB, NETS: "10.0.0.0/8", ALLOW: value})
+    assert e.value.code == ErrorCode.INVALID_CONFIG
+    assert device_login_settings({**DB, ALLOW: value}).auto_networks == ()
+
+
 def test_networks_need_a_database() -> None:
     with pytest.raises(ToolError) as e:
         device_login_settings({NETS: "10.0.0.0/8"})
@@ -151,9 +170,12 @@ WITH_URL = (
     "automatic activation is ON for 10.0.0.0/8, fd00::/8: accounts requested by a Cockpit "
     "at these addresses are active at once; names are not used because SW_LOGIN_URL is set"
 )
-WILDCARD = (
-    "automatic activation will never apply to requests that came through a proxy, "
-    "because SW_FORWARDED_ALLOW_IPS is *"
+ADVICE = (
+    "automatic activation believes the client address. Never list a network that contains "
+    "a proxy, a Docker bridge or gateway, a load balancer or a tunnel endpoint; never list "
+    "loopback if anything on this host forwards to the broker; list every proxy in "
+    "SW_FORWARDED_ALLOW_IPS by its exact address, and each must set X-Forwarded-For. Before "
+    "relying on it, make one request from outside and check that it is NOT approved"
 )
 
 
@@ -167,10 +189,9 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 @pytest.mark.parametrize(
     "env,expected",
     [
-        ({}, [NEW_NAMES]),
-        ({NAMES: "any-name"}, [ANY_NAME]),
-        ({NAMES: "any-name", URL: "https://c.example.com"}, [WITH_URL]),
-        ({"SW_FORWARDED_ALLOW_IPS": "*"}, [NEW_NAMES, WILDCARD]),
+        ({}, [NEW_NAMES, ADVICE]),
+        ({NAMES: "any-name"}, [ANY_NAME, ADVICE]),
+        ({NAMES: "any-name", URL: "https://c.example.com"}, [WITH_URL, ADVICE]),
         ({NETS: "", "SW_FORWARDED_ALLOW_IPS": "*"}, []),
     ],
 )

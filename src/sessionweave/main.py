@@ -56,7 +56,7 @@ def cli() -> None:
     install_uvicorn_log_filters()
     if args.persistence_db_path is not None:
         os.environ["SW_PERSISTENCE_DB_PATH"] = args.persistence_db_path
-    # build_app() reads it too (its startup warnings).
+    # build_app() reads it too: it refuses some values.
     allow = os.environ["SW_FORWARDED_ALLOW_IPS"] = args.forwarded_allow_ips
     # uvicorn's proxy_headers, installed by hand so that the direct peer is
     # recorded before the forwarded headers replace it.

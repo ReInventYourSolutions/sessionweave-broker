@@ -28,17 +28,21 @@ def scope(
     trusted: bool = False,
 ) -> dict[str, Any]:
     """A hand-made scope, as ``PeerTrustMiddleware`` leaves it."""
+    direct = client if peer is None else peer
+    listed = direct if trusted and direct else "192.0.2.255"
     return {
         "type": "http",
         "client": None if client is None else (client, 1234),
         "headers": [(k.encode(), v.encode()) for k, v in (headers or {}).items()],
-        "sw_peer": client if peer is None else peer,
+        "sw_peer": direct,
         "sw_peer_trusted": trusted,
+        "sw_trust": PeerTrustMiddleware(None, listed).is_trusted,
     }
 
 
 def run_through(
-    *, trusted: str, peer: str, headers: dict[str, str] | None = None, type_: str = "http"
+    *, trusted: str, peer: str, headers: dict[str, str] | list[tuple[str, str]] | None = None,
+    type_: str = "http",
 ) -> dict[str, Any]:
     """The scope the app sees behind the two middlewares ``main`` installs."""
     seen: dict[str, Any] = {}
@@ -53,9 +57,12 @@ def run_through(
         ProxyHeadersMiddleware(app, trusted_hosts=trusted),
         trusted,
     )
-    s = scope(client=peer, headers=headers)
-    del s["sw_peer"], s["sw_peer_trusted"]
-    s["type"] = type_
+    pairs = headers.items() if isinstance(headers, dict) else headers or []
+    s = {
+        "type": type_,
+        "client": (peer, 1234),
+        "headers": [(k.encode(), v.encode()) for k, v in pairs],
+    }
     asyncio.run(stack(s, nothing, nothing))
     return seen
 
@@ -147,6 +154,92 @@ def test_trusted_proxy_uses_the_real_client() -> None:
 def test_wildcard_trust_never_auto_approves() -> None:
     assert not may_auto_approve(run_through(trusted="*", peer="203.0.113.5",
         headers={"x-forwarded-for": "10.1.2.3"}), nets("10.0.0.0/8"))
+
+
+def test_a_scope_without_our_middleware_is_refused() -> None:
+    s = scope()
+    del s["sw_peer"]
+    assert not may_auto_approve(s, NETS)
+
+
+PROXY = "172.28.0.10"
+INNER = "172.28.0.11"
+ONE = PROXY
+TWO = f"{PROXY},{INNER}"
+LAN = ("10.0.0.0/8", "fd00::/8")
+LOOP = ("127.0.0.0/8",)
+
+
+def xff(*values: str) -> list[tuple[str, str]]:
+    return [("x-forwarded-for", v) for v in values]
+
+
+def via(name: str, value: str, client: str = "10.1.2.3") -> list[tuple[str, str]]:
+    return [*xff(client), (name, value)]
+
+
+# trusted (SW_FORWARDED_ALLOW_IPS), direct peer, headers, listed networks, approved
+CASES: dict[str, tuple[str, str, list[tuple[str, str]], tuple[str, ...], bool]] = {
+    "one listed proxy": (ONE, PROXY, xff("10.1.2.3"), LAN, True),
+    "two listed proxies": (TWO, PROXY, xff(f"10.1.2.3, {INNER}"), LAN, True),
+    "two proxies, repeated headers": (TWO, PROXY, xff("10.1.2.3", INNER), LAN, True),
+    "outside client, one proxy": (ONE, PROXY, xff("203.0.113.5"), LAN, False),
+    "forged left entry": (ONE, PROXY, xff("10.9.9.9, 203.0.113.5"), LAN, False),
+    "forged left, both listed": (ONE, PROXY, xff("10.9.9.9, 10.1.2.3"), LAN, False),
+    "forged left, repeated headers": (ONE, PROXY, xff("10.9.9.9", "203.0.113.5"), LAN, False),
+    "outer proxy not listed": (ONE, PROXY, xff("203.0.113.5, 10.0.0.9"), LAN, False),
+    "every hop is a proxy": (TWO, PROXY, xff(INNER), ("172.16.0.0/12",), False),
+    "direct client, no headers": (ONE, "10.1.2.3", [], LAN, True),
+    "direct client writes its own": (ONE, "10.1.2.3", xff("10.1.2.3"), LAN, False),
+    "mapped direct client": (ONE, "::ffff:10.1.2.3", [], LAN, True),
+    "mapped hop": (ONE, PROXY, xff("::ffff:10.1.2.3"), LAN, True),
+    "mapped outside hop": (ONE, PROXY, xff("::ffff:203.0.113.5"), LAN, False),
+    # uvicorn does not match a mapped address with a listed IPv4 one, so the
+    # client stays the proxy: refused.
+    "mapped proxy peer": (ONE, f"::ffff:{PROXY}", xff("10.1.2.3"), LAN, False),
+    "mapped inner hop": (TWO, PROXY, xff(f"10.1.2.3, ::ffff:{INNER}"), LAN, False),
+    "hop with a port": (ONE, PROXY, xff("10.1.2.3:5555"), LAN, False),
+    "hop unknown": (ONE, PROXY, xff("unknown, 10.1.2.3"), LAN, False),
+    "empty hop": (ONE, PROXY, xff("10.1.2.3,"), LAN, False),
+    "bracketed hop": (ONE, PROXY, xff("[fd00::7]"), LAN, False),
+    "hop with a zone": (ONE, PROXY, xff("fd00::7%eth0"), LAN, False),
+    "x-real-ip is the client": (ONE, PROXY, via("x-real-ip", "10.1.2.3"), LAN, True),
+    "x-real-ip is a proxy": (TWO, PROXY, via("x-real-ip", INNER), LAN, True),
+    "x-real-ip is another": (ONE, PROXY, via("x-real-ip", "203.0.113.5"), LAN, False),
+    "x-real-ip is junk": (ONE, PROXY, via("x-real-ip", "junk"), LAN, False),
+    "second x-real-ip is another": (
+        ONE, PROXY, [*via("x-real-ip", "10.1.2.3"), ("x-real-ip", "203.0.113.5")], LAN, False),
+    "cf-connecting-ip is another": (
+        ONE, PROXY, via("cf-connecting-ip", "203.0.113.5"), LAN, False),
+    "cf-connecting-ip is the client": (ONE, PROXY, via("cf-connecting-ip", "10.1.2.3"), LAN, True),
+    "true-client-ip is another": (ONE, PROXY, via("true-client-ip", "203.0.113.5"), LAN, False),
+    "forwarded names the client": (
+        ONE, PROXY, via("forwarded", f'for=10.1.2.3;proto=https, For="{PROXY}"'), LAN, True),
+    "forwarded ipv6 with a port": (
+        ONE, PROXY, via("forwarded", 'for="[fd00::7]:4711"', "fd00::7"), LAN, True),
+    "forwarded without for": (ONE, PROXY, via("forwarded", "proto=https"), LAN, True),
+    "forwarded names another": (
+        ONE, PROXY, via("forwarded", "for=203.0.113.5, for=10.1.2.3"), LAN, False),
+    "forwarded hides the client": (ONE, PROXY, via("forwarded", "for=unknown"), LAN, False),
+    "trust 0.0.0.0/0": ("0.0.0.0/0", "203.0.113.5", xff("10.1.2.3"), LAN, False),
+    "trust two halves": ("0.0.0.0/1,128.0.0.0/1", "203.0.113.5", xff("10.1.2.3"), LAN, False),
+    "trust star": ("*", "203.0.113.5", xff("10.1.2.3"), LAN, False),
+    "trust star, no headers": ("*", "10.1.2.3", [], LAN, False),
+    "client is in the trusted set": ("10.0.0.0/8", "10.1.2.3", [], LAN, False),
+    "local client, loopback listed": ("127.0.0.1", "127.0.0.1", [], LOOP, True),
+    "mapped local client": ("127.0.0.1", "::ffff:127.0.0.1", [], LOOP, True),
+    "local client, loopback not listed": ("127.0.0.1", "127.0.0.1", [], LAN, False),
+    "loopback through a local proxy": ("127.0.0.1", "127.0.0.1", xff("127.0.0.1"), LOOP, False),
+}
+
+
+@pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
+def test_through_the_middlewares(
+    case: tuple[str, str, list[tuple[str, str]], tuple[str, ...], bool],
+) -> None:
+    trusted, peer, headers, networks, approved = case
+    got = run_through(trusted=trusted, peer=peer, headers=headers)
+    assert may_auto_approve(got, nets(*networks)) is approved
 
 
 def test_middleware_records_the_direct_peer() -> None:

@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -131,3 +132,18 @@ async def test_meta_get_or_create_keeps_the_first_value(tmp_path: Path) -> None:
     await s2.init(pool_size=1)
     assert await s2.meta_get_or_create("broker_id", lambda: "three") == "one"
     await s2.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_migration_leaves_nothing_half_done(tmp_path: Path) -> None:
+    p = str(tmp_path / "half.db")
+    s1 = PersistenceStore(p)
+    await s1.init(pool_size=1)
+    assert s1._write_conn is not None
+    # As a version-10 database on which 011 cannot apply.
+    await s1._write_conn.execute("DELETE FROM _migrations WHERE version = 11")
+    await s1.close()
+    s2 = PersistenceStore(p)
+    with pytest.raises(sqlite3.OperationalError, match="already exists"):
+        await s2.init(pool_size=1)
+    assert s2._write_conn is None and s2._read_pool == []

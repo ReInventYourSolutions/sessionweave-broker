@@ -282,8 +282,9 @@ def _public_base_url(request: Request) -> str:
     configured = getattr(request.app.state, "public_base_url", None)
     if configured:
         return str(configured).rstrip("/")
-    # uvicorn runs with proxy_headers=True, so request.base_url reflects
-    # X-Forwarded-Proto/Host behind the configured reverse proxy.
+    # main.py installs uvicorn's ProxyHeadersMiddleware, so behind a trusted
+    # reverse proxy request.base_url has its X-Forwarded-Proto (and the Host
+    # header it passed on).
     return str(request.base_url).rstrip("/")
 
 
