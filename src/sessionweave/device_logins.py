@@ -56,7 +56,7 @@ CREATIONS_PER_MINUTE = 10
 POLLS_PER_MINUTE = 120
 AUTO_ATTEMPTS, AUTO_ATTEMPTS_WINDOW_S = 10, 600  # approved or not
 WRONG_CODES, WRONG_CODES_WINDOW_S = 30, 600
-_ACCOUNT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,63}")
+ACCOUNT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -114,7 +114,7 @@ def _account_name(value: Any) -> str | None:
         return None
     # Runs of whitespace are one space: "Bob  Smith" must not pass for another name.
     name = " ".join(value.split()) if isinstance(value, str) else ""
-    if not _ACCOUNT_NAME_RE.fullmatch(name):
+    if not ACCOUNT_NAME_RE.fullmatch(name):
         raise ToolError(
             ErrorCode.INVALID_REQUEST,
             "account_name must be 1-64 letters, digits, spaces or ._@- and start with a "
@@ -266,6 +266,10 @@ class DeviceLoginManager:
             if not made:
                 account = await store.find_by_name(name)
                 if alike != [account]:
+                    if alike:
+                        logger.info(
+                            "device login not approved automatically: address=%s "
+                            "reason=a similar account name exists", request.ip)
                     return False
             if account is None or account.status != "active":
                 return False

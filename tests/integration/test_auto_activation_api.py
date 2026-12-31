@@ -262,3 +262,17 @@ async def test_status_auto_for_a_look_alike_is_pending(
         # the administrator's own accounts are made as asked
         r = await relay.post("/v1/accounts", {"name": "B\u200bob Smith"}, token=ADMIN)
         assert r.json()["status"] == "active", r.text
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Bob\ufe0f", "Bob\u3164", "B\u043eb", "Jos\u00e9", "_bob", "b" * 65],
+    ids=["variation selector", "hangul filler", "cyrillic o", "accent", "underscore", "long"],
+)
+async def test_status_auto_activates_plain_names_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    async with relay_at(monkeypatch, tmp_path) as relay:
+        r = await relay.post("/v1/accounts", {"name": name, "status": "auto"}, token=ADMIN)
+        assert (r.status_code, r.json()["status"]) == (201, "pending"), r.text
+        assert await relay.events(r.json()["account_id"]) == []

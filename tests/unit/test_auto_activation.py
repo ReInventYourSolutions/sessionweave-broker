@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from ipaddress import ip_network
@@ -297,3 +299,50 @@ async def test_two_look_alikes_created_together(env: Env) -> None:
         return_exceptions=True)
     assert [g.code for g in got if isinstance(g, ToolError)] == [ErrorCode.ACCOUNT_NAME_TAKEN]
     assert len(await env.accounts.list_accounts()) == 1
+
+
+@contextlib.asynccontextmanager
+async def busy_reader(env: Env) -> AsyncIterator[None]:
+    """A read left half done: its connection keeps seeing the database as it was."""
+    for name in ("one", "two"):
+        await env.accounts.create(name)
+    async with env.accounts._read().execute("SELECT name FROM accounts") as cur:
+        await cur.fetchone()
+        yield
+
+
+async def test_a_look_alike_committed_a_moment_ago_is_seen(env: Env) -> None:
+    async with busy_reader(env):
+        await env.accounts.create("bob")
+        with pytest.raises(ToolError) as e:
+            await env.accounts.create("\uff42\uff4f\uff42", distinct=True)
+    assert e.value.code is ErrorCode.ACCOUNT_NAME_TAKEN
+
+
+async def test_a_second_look_alike_just_committed_keeps_the_request_waiting(env: Env) -> None:
+    await env.accounts.create("bob")
+    async with busy_reader(env):
+        await env.accounts.create("bo\u200bb")
+        assert_pending(await start(env.manager("any-name"), "bob"))
+
+
+async def test_invisible_characters_do_not_hide_a_composed_letter(env: Env) -> None:
+    account = await env.accounts.create("Jose\u200b\u0301")
+    assert await env.accounts.look_alikes("jos\u00e9") == [account]
+
+
+@pytest.mark.parametrize("level", LEVELS)
+async def test_the_log_says_that_a_similar_name_exists(
+    env: Env, level: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    await env.accounts.create("Bo\u200bb")
+    with caplog.at_level(logging.INFO, logger="sessionweave.device_logins"):
+        out = await start(env.manager(level), "bob")
+    assert_pending(out)
+    lines = [r for r in caplog.records if "similar" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in lines] == [(
+        logging.INFO,
+        "device login not approved automatically: address=10.0.0.5 reason=a similar "
+        "account name exists")]
+    for secret in ("bob", out["user_code"], out["device_code"]):
+        assert secret not in caplog.text.lower() and secret not in caplog.text

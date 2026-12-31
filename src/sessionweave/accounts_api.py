@@ -18,6 +18,7 @@ from starlette.routing import Route
 from sessionweave.access import admin_matches
 from sessionweave.account_events import EventLog, Origin
 from sessionweave.accounts import Account, AccountStore, AccountToken, AuthResult
+from sessionweave.device_logins import ACCOUNT_NAME_RE
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.http_api import (
     _bearer,
@@ -501,12 +502,14 @@ async def create_account(request: Request) -> Response:
         created_by = body.get("created_by", "admin")
         if not isinstance(status, str) or not isinstance(created_by, str):
             raise _bad("status and created_by must be strings")
-        # "auto": active for a caller (the Cockpit) on a listed network, unless the
-        # name only looks like one already there.
+        # "auto": active for a caller (the Cockpit) on a listed network, for a plain
+        # name (as a device login's) that does not only look like one already there.
+        # Any script has too many ways to pass one name for another.
         auto = status == "auto"
         if auto:
             networks = deps.device_login_settings.auto_networks
-            status = "active" if may_auto_approve(request.scope, networks) else "pending"
+            listed = may_auto_approve(request.scope, networks)
+            status = "active" if listed and ACCOUNT_NAME_RE.fullmatch(name) else "pending"
         create = functools.partial(
             store.create, name, contact=_opt_str(body, "contact"), created_by=created_by)
         try:

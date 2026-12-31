@@ -229,7 +229,9 @@ def _looks_like(name: str) -> str:
     """``name`` as a person reads it: two names that are equal here can be taken
     for one another."""
     plain = unicodedata.normalize("NFKC", name).casefold()
-    return " ".join("".join(c for c in plain if unicodedata.category(c) != "Cf").split())
+    visible = "".join(c for c in plain if unicodedata.category(c) != "Cf")
+    # Again: what an invisible character kept apart now composes.
+    return " ".join(unicodedata.normalize("NFKC", visible).split())
 
 
 def _name_taken(name: str) -> ToolError:
@@ -282,8 +284,12 @@ class AccountStore:
         conn = self._write_conn()
         async with self._store._write_tx_lock:
             # Under the lock: of two look-alikes created together, one sees the other.
-            if distinct and await self.look_alikes(name):
-                raise _name_taken(name)
+            # On the write connection: a read connection may still see the past.
+            if distinct:
+                form = _looks_like(name)
+                async with conn.execute("SELECT name FROM accounts") as cur:
+                    if any([_looks_like(other) == form async for (other,) in cur]):
+                        raise _name_taken(name)
             try:
                 await conn.execute(
                     f"INSERT INTO accounts ({_ACCOUNT_COLS}) VALUES (?, ?, ?, ?, ?, ?)",
@@ -314,7 +320,12 @@ class AccountStore:
     async def look_alikes(self, name: str) -> list[Account]:
         """The accounts whose name reads like ``name``, the equal one included."""
         form = _looks_like(name)
-        return [a for a in await self.list_accounts() if _looks_like(a.name) == form]
+        # On the write connection, as in ``create``: nothing committed is missed.
+        async with self._store._write_tx_lock:
+            async with self._write_conn().execute(
+                f"SELECT {_ACCOUNT_COLS} FROM accounts ORDER BY created_at, account_id"
+            ) as cur:
+                return [Account(*row) async for row in cur if _looks_like(row[1]) == form]
 
     async def list_accounts(self) -> list[Account]:
         async with self._read().execute(

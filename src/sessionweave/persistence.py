@@ -128,7 +128,9 @@ async def write_tx(
 
 
 # One pass, without backtracking: a comment starts in one way and ends in one way.
-_COMMENT = re.compile(r"--[^\n]*|/\*.*?(?:\*/|\Z)", re.DOTALL)
+# An unclosed comment is matched too (to the end, group 1 empty): searching for
+# its end again from every "/*" inside it would take quadratic time.
+_COMMENT = re.compile(r"--[^\n]*|/\*.*?(?:(\*/)|\Z)", re.DOTALL)
 
 
 def _statements(script: str) -> Iterator[str]:
@@ -143,7 +145,9 @@ def _statements(script: str) -> Iterator[str]:
             yield buffer
             buffer = ""
     # A trailing comment's semicolons leave it unfinished in the buffer.
-    if _COMMENT.sub(" ", buffer + tail).replace(";", " ").strip():
+    rest = _COMMENT.sub(
+        lambda m: " " if m[1] or m[0].startswith("--") else "unclosed", buffer + tail)
+    if rest.replace(";", " ").strip():
         raise ValueError("a migration ends with a statement that has no semicolon")
 
 
