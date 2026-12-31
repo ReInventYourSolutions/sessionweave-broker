@@ -139,6 +139,17 @@ def _address(ip: str) -> str:
         return ip
 
 
+def _logged(ip: str) -> str:
+    """``ip`` for a log line. Behind a trusted proxy it is a header's text, so only
+    a plain address is written (no zone: that may hold anything)."""
+    if "%" not in ip:
+        try:
+            return str(parse_ip(ip))
+        except ValueError:
+            pass
+    return "unknown"
+
+
 def _site(ip: str) -> str | None:
     """The /48 of an IPv6 address, else None."""
     try:
@@ -214,7 +225,8 @@ class DeviceLoginManager:
             self._attempts.record_failure("", address)
         if victim is not None:
             self._remove(victim)
-            logger.info("device login evicted (too many open requests): address=%s", victim.ip)
+            logger.info("device login evicted (too many open requests): address=%s",
+                        _logged(victim.ip))
 
         device_code = "swd_" + secrets.token_urlsafe(32)
         user_code = ""
@@ -228,7 +240,7 @@ class DeviceLoginManager:
             ip=ip, address=address, site=site, created_at=now, expires_at=now + lifetime * 1000,
         )
         self._requests[request.digest] = self._by_code[user_code] = request
-        logger.info("device login created: address=%s", ip)
+        logger.info("device login created: address=%s", _logged(ip))
         out = {
             "device_code": device_code, "user_code": _shown(user_code),
             "verification_url": (
@@ -269,7 +281,7 @@ class DeviceLoginManager:
                     if alike:
                         logger.info(
                             "device login not approved automatically: address=%s "
-                            "reason=a similar account name exists", request.ip)
+                            "reason=a similar account name exists", _logged(request.ip))
                     return False
             if account is None or account.status != "active":
                 return False
@@ -281,7 +293,7 @@ class DeviceLoginManager:
         except ToolError as exc:
             logger.info(
                 "device login not approved automatically: address=%s reason=%s",
-                request.ip, exc.code.value)
+                _logged(request.ip), exc.code.value)
             return False
         except Exception:
             logger.exception(
@@ -443,7 +455,7 @@ class DeviceLoginManager:
         request.state = "denied"
         request.expires_at = min(
             request.expires_at, self.clock_ms() + DENIED_LIFETIME_S * 1000)
-        logger.info("device login denied: address=%s", request.ip)
+        logger.info("device login denied: address=%s", _logged(request.ip))
         return {"status": "denied"}
 
     def list_pending(self) -> list[dict[str, Any]]:
@@ -528,7 +540,7 @@ class DeviceLoginManager:
                         if now >= r.expires_at and r.state != "collecting"]:
             self._remove(request)
             if request.state == "pending":
-                logger.info("device login expired: address=%s", request.ip)
+                logger.info("device login expired: address=%s", _logged(request.ip))
 
     def _victim(self) -> _Request | None:
         """The oldest denied request; else the oldest pending one of the address
@@ -549,7 +561,7 @@ class DeviceLoginManager:
 def _log_orphaned(request: _Request) -> None:
     logger.info(
         "device login dropped (the approving token is no longer valid): address=%s",
-        request.ip)
+        _logged(request.ip))
 
 
 def _not_found() -> ToolError:

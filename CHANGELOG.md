@@ -31,9 +31,12 @@ All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions
 ### Changed
 
 - The broker writes its own INFO log lines (other libraries keep their level); the lines that
-  came once per request or event are DEBUG.
+  came once per request or event are DEBUG. Open-mode deploys, removals and forgotten
+  machines, browse and process requests (without their paths), and a launcher key refused as
+  in use (at most once a minute per key) are INFO. A login's address that is not an IP address
+  is logged as `unknown`.
 - `sessionweave-accounts`: a success answer that is not the broker's JSON is an error (exit 1),
-  no longer printed as it came. `device-login-approve` shows the request on stderr before
+  no longer printed as it came; `composition-report` accepts only `text/markdown`. `device-login-approve` shows the request on stderr before
   approving.
 - With automatic activation on, the broker does not start when `SW_FORWARDED_ALLOW_IPS` trusts
   everyone, a wide network, an IPv4-mapped entry or one with a zone id. An invalid

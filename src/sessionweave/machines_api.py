@@ -351,7 +351,7 @@ async def browse(
     lnc = await _relay_target(deps, owner, key, "browse")
     if path is None:
         path = lnc.v2.ceiling or "/"
-    log.debug("browse relayed to machine %s (client %s)", key, client)
+    log.info("browse relayed to machine %s (client %r)", key, client)
     reply = await deps.launchers.request(
         lnc.launcher_id, "browse",
         {"path": path, "cursor": cursor, "limit": limit, "hidden": hidden == "1"},
@@ -381,7 +381,7 @@ async def processes(
     limit = _query_limit(params, PROCESSES_MAX_LIMIT)
     query = _query_text(params, "q", _MAX_QUERY)
     lnc = await _relay_target(deps, owner, key, "processes")
-    log.debug("process list relayed to machine %s (client %s)", key, client)
+    log.info("process list relayed to machine %s (client %r)", key, client)
     reply = await deps.launchers.request(
         lnc.launcher_id, "processes", {"cursor": cursor, "limit": limit, "query": query},
         timeout=deps.launchers.relay_timeout,

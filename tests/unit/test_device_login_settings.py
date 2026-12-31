@@ -222,9 +222,8 @@ ADVICE = (
     "a proxy, a Docker bridge or gateway, a load balancer or a tunnel endpoint; never list "
     "loopback if anything on this host forwards to the broker; list every proxy in "
     "SW_FORWARDED_ALLOW_IPS by its exact address, and each must overwrite X-Forwarded-For or "
-    "append to it, never pass the client's through. Before relying on it, make one request "
-    "from outside and check that it is NOT approved, then repeat it with a forged header "
-    '(curl -H "X-Forwarded-For: <an address of the listed network>"): neither may be approved'
+    "append to it, never pass the client's through. Before relying on it, test it from outside "
+    "as the broker guide says (docs/guide/README.md, section 21.3)"
 )
 
 
@@ -262,8 +261,7 @@ def test_the_example_env_gives_the_same_advice() -> None:
     comments = " ".join(comments.split())
     for part in (
         "overwrite X-Forwarded-For or append to it, never pass the client's through",
-        "repeat it with a forged header",
-        'curl -H "X-Forwarded-For: <an address of the listed network>"',
-        "neither may be approved",
+        "test it from outside as the broker guide says (docs/guide/README.md, section 21.3)",
+        "Never a Docker network or bridge",
     ):
         assert part in comments, part

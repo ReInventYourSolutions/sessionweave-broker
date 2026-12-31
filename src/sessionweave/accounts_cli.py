@@ -713,6 +713,8 @@ def _run(args: argparse.Namespace) -> int:
         print(json.dumps({"tokens": _items(resp, "tokens")}, indent=2))
         return 0
     if args.command == "composition-report":
+        if resp.headers.get("content-type", "").split(";")[0].strip() != "text/markdown":
+            raise _NotTheBrokerError(resp)
         return _write_report(resp, args.out)
     if args.command in APPROVAL_COMMANDS or args.command in REMOTE_COMMANDS:
         print(terminal_safe(json.dumps(_json(resp), indent=2)))

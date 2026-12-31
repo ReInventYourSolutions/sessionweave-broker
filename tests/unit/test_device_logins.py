@@ -726,3 +726,23 @@ async def test_a_revocation_queued_before_the_insert_wins(env: Env) -> None:
     await revoke
     assert await collect == {"status": "expired"}
     assert await env.minted() == []
+
+
+@pytest.mark.parametrize("ip", [
+    "evil\nERROR forged line", "fe80::1%eth0\nERROR forged line", "203.0.113.7:5555", "",
+])
+async def test_only_an_ip_address_is_logged(
+    env: Env, caplog: pytest.LogCaptureFixture, ip: str
+) -> None:
+    """The address comes from a header when a proxy is trusted."""
+    caplog.set_level(logging.INFO, logger="sessionweave.device_logins")
+    out = await env.start(ip=ip)
+    env.mgr.deny(out["user_code"], ADMIN)
+    await env.start(ip=ip)
+    env.clock.advance(90_000)
+    env.mgr.list_pending()
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines == [
+        "device login created: address=unknown", "device login denied: address=unknown",
+        "device login created: address=unknown", "device login expired: address=unknown",
+    ]

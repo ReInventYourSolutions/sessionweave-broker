@@ -283,3 +283,19 @@ def test_approve_shows_a_strangers_text_safely(
     assert "box" in err and "asked for the account none" in err
     assert not {"\x1b", "\x7f", "\x9b"} & set(err)
     assert err.count("\n") == 1
+
+
+@pytest.mark.parametrize("content_type", ["text/html", "application/json", "text/plain", ""])
+def test_a_report_that_is_not_markdown_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path,
+    content_type: str,
+) -> None:
+    headers = {"content-type": content_type} if content_type else {}
+    _answering(monkeypatch, content=b"<html>sign in</html>", headers=headers)
+    target = tmp_path / "report.md"
+    for extra in ([], ["--out", str(target)]):
+        argv = ["--url", "http://web.test", "--token=swa_x", "composition-report", "cmp_1", *extra]
+        assert accounts_cli.main(argv) == 1
+        cap = capsys.readouterr()
+        assert cap.out == "" and "is SW_URL the broker?" in cap.err
+    assert not target.exists()

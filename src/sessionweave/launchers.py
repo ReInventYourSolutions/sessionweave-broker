@@ -518,6 +518,8 @@ class LauncherRegistry:
         # request_id -> (reply frame type, future).
         self._pending: dict[str, dict[str, tuple[str, asyncio.Future[dict[str, Any]]]]] = {}
         self.relay_timeout = relay_timeout_from_env()
+        # When a connection was last logged as refused, per (owner, launcher key).
+        self.key_refusals: dict[tuple[str, str], float] = {}
         # Set by ToolDeps: told when a launcher goes away.
         self.launches: LaunchManager | None = None
 
@@ -1137,10 +1139,16 @@ async def launcher_ws(websocket: WebSocket) -> None:
             else:
                 issued_secret = registry.claim_key(lnc, presented_secret)
         except LauncherKeyInUseError:
-            log.debug(
-                "launcher key in use: refused a connection without its secret"
-                " (if its secret was lost, forget the machine in the Cockpit)"
-            )
+            # Once a minute per machine key (the launcher id is new at every try).
+            # Only a key that is in use gets here, so the table stays small.
+            now = time.monotonic()
+            last = registry.key_refusals.get((owner, v2.launcher_key))
+            if last is None or now - last >= 60:
+                registry.key_refusals[(owner, v2.launcher_key)] = now
+                log.info(
+                    "launcher key in use: refused a connection without its secret"
+                    " (if its secret was lost, forget the machine in the Cockpit)"
+                )
             await websocket.close(code=_CLOSE_REPLACED, reason=KEY_IN_USE_REASON)
             return
         except MachineLimitError:

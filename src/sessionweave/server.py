@@ -3282,9 +3282,8 @@ def _warn_auto_activation(cfg: DeviceLoginSettings) -> None:
         "endpoint; never list loopback if anything on this host forwards to the broker; "
         "list every proxy in SW_FORWARDED_ALLOW_IPS by its exact address, and each must "
         "overwrite X-Forwarded-For or append to it, never pass the client's through. "
-        "Before relying on it, make one request from outside and check that it is NOT "
-        "approved, then repeat it with a forged header (curl -H \"X-Forwarded-For: <an "
-        "address of the listed network>\"): neither may be approved"
+        "Before relying on it, test it from outside as the broker guide says "
+        "(docs/guide/README.md, section 21.3)"
     )
 
 

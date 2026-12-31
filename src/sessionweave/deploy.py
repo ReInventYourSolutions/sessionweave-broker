@@ -139,8 +139,9 @@ class DeployManager:
         *, client: str = "", **extra: Any,
     ) -> None:
         if owner == OPEN_OWNER:
-            log.debug("%s %s on %s (%s) rev %d%s", kind, def_id, key, machine, revision,
-                     f" from {client}" if client else "")
+            # %r: the machine's name is its launcher's text, the client may be a header's.
+            log.info("%s %s on %s (%r) rev %d%s", kind, def_id, key, machine, revision,
+                     f" from {client!r}" if client else "")
             return
         from sessionweave.tools import emit_account_event
 
@@ -431,7 +432,7 @@ class DeployManager:
             if ready is not None:
                 await self._send(ready, self._delete_frame(gone))
             if owner == OPEN_OWNER:
-                log.debug("definition %s removal asked on %s from %s", def_id, launcher_key,
+                log.info("definition %s removal asked on %s from %r", def_id, launcher_key,
                          client)
         return {"definition_id": def_id, "revision": gone.revision, "state": gone.state}
 
@@ -448,8 +449,8 @@ class DeployManager:
                     "the machine's launcher is connected; stop it before forgetting it",
                 )
             await store.forget_machine(owner, launcher_key)
-        log.debug("machine %s forgotten%s", launcher_key,
-                 f" from {client}" if owner == OPEN_OWNER and client else "")
+        log.info("machine %s forgotten%s", launcher_key,
+                 f" from {client!r}" if owner == OPEN_OWNER and client else "")
 
     async def machines(self, owner: str) -> list[dict[str, Any]]:
         """Every machine of ``owner``: stored ones (online or not), then live

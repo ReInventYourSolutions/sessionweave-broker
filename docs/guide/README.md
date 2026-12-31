@@ -4176,9 +4176,14 @@ a request comes from, and the broker cannot detect a proxy that adds no forwardi
   client. List every proxy by its exact address.
 - Never list a network in `SW_AUTO_ACTIVATE_NETWORKS` that contains a proxy, a load balancer or
   a tunnel endpoint. Never list loopback if anything on the broker's host forwards to it.
-- **Never list a Docker network, bridge or gateway.** Docker's published ports can make every
-  outside client appear as the bridge gateway (e.g. `172.17.0.1`). The address check below
-  only tells whether the feature can be used at all.
+- **The broker's own port must be reachable only through the proxy**, when there is one
+  ([§2.4](#24-compose-recipe-account-mode-behind-caddy)).
+- **Never list a Docker network, bridge or gateway**, neither in `SW_AUTO_ACTIVATE_NETWORKS`
+  nor in `SW_FORWARDED_ALLOW_IPS`. Docker's published ports can make every outside client
+  appear as the bridge gateway (e.g. `172.17.0.1`). With a proxy on the Docker host and a
+  published Docker port, publish on 127.0.0.1 only (`-p 127.0.0.1:8765:8765`); without this,
+  activation must stay off. If the gateway is then the address the proxy has, it may be
+  trusted in `SW_FORWARDED_ALLOW_IPS` only because nobody else can reach the port.
 - Every proxy must overwrite `X-Forwarded-For` or append to it, never pass the client's
   through, and write plain addresses (no port). With two proxies in a row the inner one must
   trust the outer one, or it hides the client and nothing is approved automatically.
@@ -4202,8 +4207,19 @@ A request is **not** approved automatically (it waits for a person) when:
 **Test it from outside** (without `SW_LOGIN_URL`), from a machine outside the listed networks,
 with names no account has.
 
-**Step 1, with the feature still off** (`SW_AUTO_ACTIVATE_NETWORKS` empty). Over IPv4 and
-IPv6 (if the broker has no IPv6 address, `curl -6` just fails):
+**Step 1, behind a proxy: the broker's own port is closed.** With `HOST` the broker host's
+public name or address, neither of these may connect:
+
+```bash
+curl -4 -sS -m 10 http://HOST:8765/v1/info
+curl -6 -sS -m 10 http://HOST:8765/v1/info
+```
+
+If one answers, close the port before you go on.
+
+**Step 2, with the feature still off** (`SW_AUTO_ACTIVATE_NETWORKS` empty). Over IPv4 and
+IPv6, from a machine that has both: `curl -6` also fails when the test machine has no IPv6,
+which proves nothing (only a broker without an IPv6 address has nothing to check there).
 
 ```bash
 curl -4 -sS -X POST https://broker.example.com/v1/device-logins \
@@ -4223,7 +4239,7 @@ not turn the feature on: fix the proxy first.** Clean up, with each `user_code` 
 sessionweave-accounts device-login-deny BCDF-GHJK
 ```
 
-**Step 2.** Turn the feature on, restart the broker, run the two commands of step 1 again, then
+**Step 3.** Turn the feature on, restart the broker, run the two commands of step 2 again, then
 again with a forged header:
 
 ```bash
