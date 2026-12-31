@@ -186,11 +186,16 @@ async def test_coordinator_launch_failure_ends_and_deletes_session(tmp_path: Pat
         comp = await wait_state(c, out["composition_id"], "ended", s.token)
         assert comp["ended_reason"] == "coordinator_failed"
         assert comp["coordinator"]["status"] == "failed"
-        r = await c.get(f"/v1/sessions/{out['session_id']}",
-                        headers=bearer(out["creator_token"]))
-        assert r.status_code == 404
-        r = await c.get("/v1/me/events", headers=bearer(s.token))
-        ended = [e for e in r.json()["events"] if e["kind"] == "composition.ended"]
+        # `ended` shows before the session is deleted and the event recorded.
+        async with asyncio.timeout(5):
+            while True:
+                r = await c.get(f"/v1/sessions/{out['session_id']}",
+                                headers=bearer(out["creator_token"]))
+                events = await c.get("/v1/me/events", headers=bearer(s.token))
+                ended = [e for e in events.json()["events"] if e["kind"] == "composition.ended"]
+                if r.status_code == 404 and ended:
+                    break
+                await asyncio.sleep(0.05)
         assert [e["data"]["reason"] for e in ended] == ["coordinator_failed"]
 
 
