@@ -93,6 +93,7 @@ class ToolDeps:
         "compositions",
         "deploys",
         "device_login_settings",
+        "device_logins",
         "events",
         "launchers",
         "launches",
@@ -176,6 +177,10 @@ class ToolDeps:
             return await self.accounts.token_usable(account_id, token_id, now_ms())
 
         self.remote_sessions.token_check = _token_usable
+        from sessionweave.device_logins import DeviceLoginManager
+
+        # Machines asking to be connected (RAM only).
+        self.device_logins = DeviceLoginManager(self, self.device_login_settings, now_ms)
         self.session_creation: Literal["open", "account"] = "open"
         # Per-account caps (SW_ACCOUNT_MAX_SESSIONS / SW_ACCOUNT_MAX_TOKENS).
         self.account_max_sessions: int = 100

@@ -48,6 +48,7 @@ from sessionweave.config import (
 )
 from sessionweave.connections import ConnectionManager
 from sessionweave.cors import CORSConfig
+from sessionweave.device_logins_api import routes as device_logins_routes
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.events_ws import routes as events_ws_routes
 from sessionweave.firehose import FirehoseRegistry
@@ -2900,6 +2901,7 @@ def build_app() -> Starlette:
     )
     tool_deps.session_creation = creation_mode
     tool_deps.device_login_settings = login_cfg
+    tool_deps.device_logins.settings = login_cfg
     tool_deps.account_max_sessions = account_max_sessions()
     tool_deps.account_max_tokens = account_max_tokens()
 
@@ -3138,6 +3140,7 @@ def build_app() -> Starlette:
             *compositions_routes(),
             *approvals_routes(),
             *remote_sessions_routes(),
+            *device_logins_routes(),
             Mount("/", app=McpNewSessionLimitMiddleware(mcp_app)),
         ],
         middleware=[

@@ -141,7 +141,7 @@ class AuthResult:
     remote_owner: bool = False
 
 
-def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+def parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     ip = ipaddress.ip_address(raw.strip())
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return ip.ipv4_mapped
@@ -160,7 +160,7 @@ def _normalize_cidr(raw: Any) -> str:
         and net.prefixlen >= 96
         and net.network_address.ipv4_mapped is not None
     ):
-        # ::ffff:a.b.c.d/N is the IPv4 network a.b.c.d/(N-96): _parse_ip maps
+        # ::ffff:a.b.c.d/N is the IPv4 network a.b.c.d/(N-96): parse_ip maps
         # client addresses the same way, so store the IPv4 form.
         net = ipaddress.IPv4Network(
             (net.network_address.ipv4_mapped, net.prefixlen - 96), strict=False
@@ -179,8 +179,9 @@ def _normalize_networks(raw: Any) -> list[str]:
     return out
 
 
-def _pending_key(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
-    """Pending approvals are one per address (IPv4) or per /64 (IPv6)."""
+def address_key(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    """What counts as one address (IPv4) or one /64 (IPv6): pending approvals and
+    open device logins are limited per such key."""
     if isinstance(ip, ipaddress.IPv6Address):
         return str(ipaddress.ip_network(f"{ip}/64", strict=False))
     return str(ip)
@@ -477,7 +478,7 @@ class AccountStore:
         if token.network_policy == "any":
             return True
         try:
-            return _ip_in(_parse_ip(ip), list(token.approved_networks))
+            return _ip_in(parse_ip(ip), list(token.approved_networks))
         except ValueError:
             return False
 
@@ -626,7 +627,7 @@ class AccountStore:
         without ``refusal`` but with ``first_use_bound`` when this call allowed
         it by binding a fresh first_use token to the origin's network."""
         try:
-            ip = _parse_ip(origin.ip)
+            ip = parse_ip(origin.ip)
         except ValueError:
             ip = None
         if ip is not None:
@@ -705,7 +706,7 @@ class AccountStore:
         ) as cur:
             for approval_id, ip_text in await cur.fetchall():
                 try:
-                    if _pending_key(_parse_ip(ip_text)) == key:
+                    if address_key(parse_ip(ip_text)) == key:
                         return str(approval_id)
                 except ValueError:
                     continue
@@ -719,7 +720,7 @@ class AccountStore:
         client: str | None,
         now_ms: int,
     ) -> tuple[str, bool]:
-        key = _pending_key(ip)
+        key = address_key(ip)
         # Repeats (the common case under attack) are answered from a read
         # connection: no write transaction per refused request.
         found = await self._find_pending(self._read(), token_id, key, now_ms)
@@ -822,7 +823,7 @@ class AccountStore:
                 account_id, approval_id, int(time.time() * 1000)
             )
             try:
-                ip = _parse_ip(ip_text)
+                ip = parse_ip(ip_text)
             except ValueError as exc:
                 raise ToolError(
                     ErrorCode.INVALID_REQUEST, "approval has an invalid address"

@@ -92,6 +92,7 @@ class RequestSizeLimitMiddleware:
                 "headers": [
                     (b"content-type", b"application/json"),
                     (b"content-length", str(len(body)).encode()),
+                    (b"cache-control", b"no-store"),
                     (b"connection", b"close"),
                 ],
             }
