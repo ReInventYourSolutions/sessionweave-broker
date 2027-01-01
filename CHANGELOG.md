@@ -3,7 +3,7 @@
 All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions follow
 [Semantic Versioning](https://semver.org/); releases are tagged `vX.Y.Z`.
 
-## [0.42.0] - unreleased
+## [0.42.0] - 2027-01-01
 
 ### Added
 
@@ -78,7 +78,7 @@ brackets), else the broker does not start.
 - `POST` and `PUT` on the `/v1/me` token routes read the body before authenticating, so a token
   revoked while it was arriving does nothing.
 
-## [0.41.0] - unreleased
+## [0.41.0] - not released on its own, included in 0.42.0
 
 ### Added
 
