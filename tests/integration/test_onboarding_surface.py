@@ -60,9 +60,37 @@ async def test_skill_md_fallback_downgrades_scheme_for_plain_http() -> None:
             body = r.text
             assert "broker.sessionweave.com" not in body
             assert f"http://{netloc}" in body
-            assert f"ws://{netloc}" in body
             # the canonical skill's one wss:// host literal must downgrade
-            assert f"wss://{netloc}" not in body
+            ref = (await c.get("/skill/references/transports.md")).text
+            assert f"ws://{netloc}" in ref
+            assert f"wss://{netloc}" not in ref
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_skill_reference_served_for_this_broker() -> None:
+    async with relay_subprocess({"SW_PUBLIC_BASE_URL": PUBLIC}) as base:
+        async with httpx.AsyncClient(base_url=base, timeout=5) as c:
+            r = await c.get("/skill/references/remote-control.md")
+            assert r.status_code == 200
+            assert r.headers["content-type"] == "text/markdown; charset=utf-8"
+            assert f"]({PUBLIC}/skill.md)" in r.text  # back-link names this broker
+            assert "broker.sessionweave.com" not in r.text
+            r = await c.get("/skill.md", params={"download": "1"})
+            link = f"]({PUBLIC}/skill/references/remote-control.md)"
+            assert link in r.text
+            assert "](references/" not in r.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_unknown_skill_reference_is_404() -> None:
+    async with relay_subprocess() as base:
+        async with httpx.AsyncClient(base_url=base, timeout=5) as c:
+            r = await c.get("/skill/references/nope.md")
+            assert r.status_code == 404
+            assert r.headers["content-type"].startswith("text/plain")
+            assert r.text == "not found"
 
 
 @pytest.mark.integration

@@ -12,10 +12,26 @@ from dataclasses import dataclass
 
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.types import Receive, Scope, Send
 
 _DEFAULT_ORIGINS = ["*"]
 _ALLOW_METHODS = ["GET", "POST", "DELETE", "PATCH", "OPTIONS"]
 _ALLOW_HEADERS = ["authorization", "content-type"]
+# Routes that refuse web pages: their POST is never allowed by a preflight.
+_PROGRAM_ONLY = frozenset({"/v1/device-logins", "/v1/device-logins/token"})
+
+
+class _CORS(CORSMiddleware):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "OPTIONS"
+            and scope["path"] in _PROGRAM_ONLY
+            and (b"access-control-request-method", b"GET") not in scope["headers"]
+        ):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 @dataclass(frozen=True)
@@ -35,7 +51,7 @@ class CORSConfig:
 
     def as_middleware(self) -> Middleware:
         return Middleware(
-            CORSMiddleware,
+            _CORS,
             allow_origins=self.allow_origins,
             allow_credentials=self.allow_credentials,
             allow_methods=_ALLOW_METHODS,

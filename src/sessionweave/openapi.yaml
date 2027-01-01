@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: SessionWeave Relay
-  version: "0.40.1"
+  version: "0.42.0"
   description: |
     SessionWeave is a transport-agnostic rendezvous for multi-agent
     collaboration. The relay brokers messages between participants
@@ -85,6 +85,12 @@ tags:
       session. Foreign, ended and never-used IDs all answer the same 404
       `remote_session_not_found`. Live state is in broker RAM (a restart forgets it; plugins
       re-register).
+  - name: device-logins
+    description: |
+      A machine asks for a login, an approver decides, the machine collects an ordinary account
+      token once. Approver: the relay admin token, or an account token with `remote_owner` (own
+      account only). Requests live in broker RAM. Needs the persistence DB. Every answer is
+      `Cache-Control: no-store`.
   - name: machines
     description: |
       Machines (protocol v2 launchers), their deployed agent definitions, remote
@@ -516,6 +522,11 @@ components:
               type: string
               enum:
                 - session_not_found
+                - device_login_not_found
+                - device_login_decided
+                - device_login_limit
+                - device_login_failed
+                - account_not_active
                 - participant_not_found
                 - command_not_found
                 - not_in_session
@@ -977,6 +988,10 @@ components:
         last_used_at: { type: integer, format: int64, nullable: true, description: Unix epoch milliseconds }
         last_used_ip: { type: string, nullable: true }
         remote_owner: { type: boolean, description: The Cockpit's token - controls every remote session of the account and may answer permission prompts }
+        minted_by:
+          type: string
+          nullable: true
+          description: token_id of the ordinary token that made this one; revoking it revokes this one too. Null for tokens made by the administrator, a device login or a remote_owner token.
     NetworkPolicy:
       type: string
       enum: [any, first_use, approved_only]
@@ -1030,6 +1045,8 @@ components:
             - token.network_denied
             - token.rejected
             - account.status_changed
+            - account.auto_activated
+            - device_login.approved
             - agent.launched
             - agent.stopped
             - definition.deployed
@@ -1075,7 +1092,15 @@ components:
       properties:
         name: { type: string, minLength: 1, maxLength: 128, description: Unique across accounts }
         contact: { type: string }
-        status: { type: string, enum: [pending, active, disabled], default: active }
+        status:
+          type: string
+          enum: [pending, active, disabled, auto]
+          default: active
+          description: |
+            `auto`: `active` when the calling address (the Cockpit's) is on a network of
+            `SW_AUTO_ACTIVATE_NETWORKS`, the name is a plain one (ASCII letters, digits,
+            spaces and `. _ @ -`, starting with a letter or digit, at most 64; `José` is
+            not) and does not only look like an existing one, else `pending`.
         created_by: { type: string, default: admin }
     PatchAccountRequest:
       type: object
@@ -1198,6 +1223,30 @@ paths:
         '429':
           description: Too many invalid tokens from this source IP for this session.
 
+  /skill/references/{name}:
+    get:
+      summary: One reference file of the participant skill (Markdown)
+      description: >
+        A part of the participant skill that `/skill.md` links to. Served with
+        this broker's address and with absolute links. No authentication.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+          description: File name of a bundled reference, e.g. `remote-control.md`.
+      responses:
+        '200':
+          description: The reference.
+          content:
+            text/markdown:
+              schema: { type: string }
+        '404':
+          description: No reference with that name.
+          content:
+            text/plain:
+              schema: { type: string }
+
   /v1/info:
     get:
       tags: [meta]
@@ -1250,6 +1299,19 @@ paths:
                       open_deploy: { type: boolean, description: "Open mode with a persistence DB: /v1/launchers... deploy, browse and process routes need no credential" }
                       launcher_protocol: { type: integer, description: "The launcher protocol version the broker speaks (2)" }
                       compositions: { type: boolean, description: "Composed sessions are available (/v1/compositions...; they need the persistence DB)" }
+                      device_login: { type: boolean, description: "A machine can ask for a login that is approved in a browser or automatically (a persistence DB, and an admin token or automatic activation)" }
+                  login_url:
+                    type: string
+                    nullable: true
+                    description: |
+                      `SW_LOGIN_URL`, the Cockpit page where a user approves a
+                      machine; null when unset or `device_login` is false.
+                  broker_id:
+                    type: string
+                    nullable: true
+                    description: |
+                      `brk_` and 16 hex characters, created once and kept in
+                      the database; null without a persistence DB.
                   session_creation:
                     type: string
                     enum: [open, account]
@@ -3648,6 +3710,7 @@ paths:
     delete:
       tags: [accounts]
       summary: Revoke an account token
+      description: Every token made with it (`minted_by`), at any depth, is revoked with it.
       security: [{ adminAuth: [] }]
       responses:
         '204':
@@ -3721,7 +3784,7 @@ paths:
     post:
       tags: [me]
       summary: Mint another token for the calling account
-      description: With `revoke_token_id` it also replaces a token; replacing a `remote_owner` token needs the admin or a `remote_owner` token (403 `permission_forbidden`, nothing is minted). Minting a token with `remote_owner` needs the same.
+      description: With `revoke_token_id` it also replaces a token; replacing a `remote_owner` token needs the admin or a `remote_owner` token (403 `permission_forbidden`, nothing is minted). Minting a token with `remote_owner` needs the same. A token made with an ordinary token records it (`minted_by`) and is revoked with it; `revoke_token_id` keeps the new token even when it replaces the caller or a token the caller hangs under.
       security: [{ accountAuth: [] }]
       requestBody:
         required: true
@@ -3761,7 +3824,7 @@ paths:
     delete:
       tags: [me]
       summary: Revoke one of the calling account's tokens
-      description: A token id of another account answers 404 `token_not_found`. Revoking the token that registered a remote session ends that remote session. A token with `remote_owner` (the Cockpit's) can be revoked only by the admin or another `remote_owner` token (403 `permission_forbidden`).
+      description: A token id of another account answers 404 `token_not_found`. Revoking the token that registered a remote session ends that remote session. A token with `remote_owner` (the Cockpit's) can be revoked only by the admin or another `remote_owner` token (403 `permission_forbidden`). Every token made with the revoked one (`minted_by`), at any depth, is revoked with it.
       security: [{ accountAuth: [] }]
       responses:
         '204':
@@ -4171,6 +4234,185 @@ paths:
         '503':
           description: accounts_unavailable (relay has no persistence DB)
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /v1/device-logins:
+    post:
+      tags: [device-logins]
+      summary: Ask for a login (the machine)
+      description: "No credential; a request with Origin or Sec-Fetch-Site is refused. Unknown keys are ignored. status is approved (user_code and verification_url null) when automatic activation approved at once. account_name is ignored when SW_LOGIN_URL is set."
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, properties: { label: { type: string }, hostname: { type: string }, os: { type: string }, runtime: { type: string }, account_name: { type: string } } } } }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  device_code: { type: string }
+                  user_code: { type: string, nullable: true }
+                  verification_url: { type: string, nullable: true }
+                  expires_in: { type: integer }
+                  interval: { type: integer }
+                  status: { type: string, enum: [pending, approved] }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (a web page)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: "payload_too_large (over 4 KiB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "device_login_limit or rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "accounts_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      tags: [device-logins]
+      summary: List the pending requests (admin)
+      description: "Oldest first."
+      security: [{ adminAuth: [] }]
+      responses:
+        '200':
+          description: Pending requests
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        user_code: { type: string }
+                        label: { type: string }
+                        hostname: { type: string }
+                        os: { type: string }
+                        runtime: { type: string }
+                        ip: { type: string }
+                        account_name: { type: string, nullable: true }
+                        created_at: { type: integer, description: ms }
+                        expires_at: { type: integer, description: ms }
+        '401': { description: "unauthorized (no Bearer header)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_denied", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "accounts_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/device-logins/token:
+    post:
+      tags: [device-logins]
+      summary: Collect the token (the machine)
+      description: "No credential; a request with Origin or Sec-Fetch-Site is refused. Poll every interval seconds. The token is handed over once; an unknown, collected or forgotten device_code answers expired."
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [device_code], properties: { device_code: { type: string } } } } }
+      responses:
+        '200':
+          description: Where the request stands
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [pending, approved, denied, expired] }
+                  interval: { type: integer }
+                  token: { type: string }
+                  token_id: { type: string }
+                  account_id: { type: string }
+                  account_name: { type: string }
+                  label: { type: string }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (a web page)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "account_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "account_not_active or account_token_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: "payload_too_large (over 4 KiB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "device_login_failed or accounts_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/device-logins/lookup:
+    post:
+      tags: [device-logins]
+      summary: Show a pending request (approver)
+      description: "What the machine sent is the text of a stranger."
+      security: [{ adminAuth: [] }, { accountAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [user_code], properties: { user_code: { type: string } } } } }
+      responses:
+        '200':
+          description: The request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  label: { type: string }
+                  hostname: { type: string }
+                  os: { type: string }
+                  runtime: { type: string }
+                  ip: { type: string }
+                  account_name: { type: string, nullable: true }
+                  created_at: { type: integer, description: ms }
+                  expires_at: { type: integer, description: ms }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "invalid_account_token (no Bearer header, or a refused one)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (not remote_owner)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "device_login_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "device_login_decided", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: "payload_too_large (over 4 KiB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "accounts_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/device-logins/approve:
+    post:
+      tags: [device-logins]
+      summary: Approve a request (approver)
+      description: "The admin must give account_id; an owner approves for their own account only. The approval of an owner lasts only as long as the token that gave it."
+      security: [{ adminAuth: [] }, { accountAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [user_code], properties: { user_code: { type: string }, label: { type: string }, account_id: { type: string } } } } }
+      responses:
+        '200':
+          description: Approved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  account_id: { type: string }
+                  account_name: { type: string }
+                  label: { type: string }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "invalid_account_token (no Bearer header, or a refused one)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (not remote_owner, or another account)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "device_login_not_found or account_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "device_login_decided, account_not_active or account_token_limit", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: "payload_too_large (over 4 KiB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "accounts_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/device-logins/deny:
+    post:
+      tags: [device-logins]
+      summary: Refuse a request (approver)
+      description: "The machine is told denied."
+      security: [{ adminAuth: [] }, { accountAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [user_code], properties: { user_code: { type: string } } } } }
+      responses:
+        '200':
+          description: Denied
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+        '400': { description: "invalid_request", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: "invalid_account_token (no Bearer header, or a refused one)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: "permission_forbidden (not remote_owner)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: "device_login_not_found", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: "device_login_decided", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: "payload_too_large (over 4 KiB)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: "rate_limited", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: "accounts_unavailable", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/remote-sessions:
     post:

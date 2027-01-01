@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import pytest
+
 from sessionweave.skill_serve import (
+    absolute_links,
     load_canonical_skill,
+    load_skill_reference,
     render_mcp_snippet,
     render_skill,
+    skill_reference_names,
 )
 
 # A miniature stand-in for the canonical skill carrying every scheme family
@@ -88,3 +93,37 @@ def test_render_skill_rewrites_legacy_host() -> None:
     )
     assert "relay.sessionweave.com" not in out
     assert "http://10.0.0.5:9000/mcp" in out and "swv://10.0.0.5:9000/x" in out
+
+
+def test_bundled_references_are_listed_and_loadable() -> None:
+    names = skill_reference_names()
+    assert "remote-control.md" in names
+    assert names == sorted(names)
+    assert load_skill_reference("remote-control.md").startswith("### 4.11 ")
+
+
+def test_start_page_links_become_absolute() -> None:
+    assert absolute_links(
+        "[a](references/remote-control.md#x)", "https://b.example", reference=False
+    ) == ("[a](https://b.example/skill/references/remote-control.md#x)")
+
+
+def test_reference_links_become_absolute() -> None:
+    md = "[a](remote-control.md) [b](../SKILL.md#start-here) [c](https://x.example/remote-control.md)"
+    assert absolute_links(md, "https://b.example", reference=True) == (
+        "[a](https://b.example/skill/references/remote-control.md) "
+        "[b](https://b.example/skill.md#start-here) [c](https://x.example/remote-control.md)"
+    )
+
+
+def test_links_to_unknown_references_are_left_alone() -> None:
+    md = "[a](references/nope.md) [b](references/remote-control.mdx)"
+    assert absolute_links(md, "https://b.example", reference=False) == md
+
+
+@pytest.mark.parametrize(
+    "name", ["../skill.md", "nope.md", "", "remote-control.md/..", "%2e%2e/skill.md"]
+)
+def test_unknown_reference_is_refused(name: str) -> None:
+    with pytest.raises(FileNotFoundError):
+        load_skill_reference(name)

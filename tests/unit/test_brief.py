@@ -71,7 +71,7 @@ def test_join_example_uses_the_purpose_role_and_capabilities():
 
 def test_join_example_with_a_single_available_role():
     out = _render({"available_roles": ["solver"]})
-    assert '{"role": "solver", "capabilities": []}' in out
+    assert '{"role": "solver", "capabilities": ["respond"]}' in out
 
 
 def test_join_example_with_several_roles_names_no_fixed_role():
@@ -136,3 +136,59 @@ def test_brief_says_only_the_coordinator_requests_agents() -> None:
     out = _render({"kind": "demo"})
     assert "Only the session's coordinator" in out
     assert "ask it" in out
+
+
+def test_brief_says_what_to_do_with_a_cancelled_command() -> None:
+    out = _render({"kind": "demo"})
+    wait = out[out.index("**Wait for events"):out.index("**Respond to a command**")]
+    assert "`command.cancelled`" in wait
+    assert "stop that command and do not answer it" in wait
+
+
+def test_join_example_without_role_or_capabilities_offers_respond() -> None:
+    """Same default as the skill: an empty list matches no capability filter."""
+    for purpose in (None, {"kind": "demo"}, {"available_roles": ["a", "b"]}):
+        assert '"capabilities": ["respond"]' in _render(purpose)
+
+
+def test_join_example_keeps_what_the_purpose_gives() -> None:
+    assert '{"role": "O", "capabilities": []}' in _render({"your_role": "O"})
+    out = _render({"your_capabilities": ["review"]})
+    assert '"capabilities": ["review"]' in out
+
+
+def test_brief_reads_available_roles_given_as_objects() -> None:
+    """The form the skill documents (§6.4): {role, capabilities?, description?}."""
+    out = _render({"available_roles": [{"role": "solver", "capabilities": ["math"]}]})
+    assert '{"role": "solver", "capabilities": ["math"]}' in out
+    assert "available roles: `solver` — pick one." in out
+    out = _render({"available_roles": [{"role": "solver", "description": "solves"}]})
+    assert '{"role": "solver", "capabilities": ["respond"]}' in out
+    out = _render({"available_roles": [{"role": "a"}, "b"]})
+    assert "available roles: `a`, `b` — pick one." in out
+    assert '"role": "<role the purpose asks for>", "capabilities": ["respond"]' in out
+
+
+def test_brief_ignores_malformed_available_roles() -> None:
+    bad: list[Any] = [7, None, ["x"], {"name": "zzz"}, {"role": 7}, ""]
+    out = _render({"available_roles": [*bad, {"role": "solver", "capabilities": "nope"}]})
+    assert '{"role": "solver", "capabilities": ["respond"]}' in out
+    assert "available roles: `solver` — pick one." in out
+    mixed = [7, "math", None, {"zzz": 1}, ["x"]]
+    out = _render({"available_roles": [{"role": "solver", "capabilities": mixed}]})
+    assert '{"role": "solver", "capabilities": ["math"]}' in out
+    assert "zzz" not in out
+    out = _render({"available_roles": [{"role": "solver", "capabilities": [7]}]})
+    assert '{"role": "solver", "capabilities": ["respond"]}' in out
+    for roles in (bad, "solver"):
+        out = _render({"available_roles": roles})
+        assert "available roles" not in out
+        assert "zzz" not in out
+        assert '"role": "<role the purpose asks for>"' in out
+
+
+def test_brief_limits_private_note_replies_to_kind_note() -> None:
+    out = " ".join(_render({"kind": "demo"}).split())
+    assert "Always reply to a private note of kind `note`" in out
+    assert "and always to `undo`" in out
+    assert "they get no answer, even when addressed only to you" in out

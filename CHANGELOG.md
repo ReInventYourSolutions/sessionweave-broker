@@ -3,7 +3,94 @@
 All notable changes to the SessionWeave broker (`sessionweave-broker`). Versions follow
 [Semantic Versioning](https://semver.org/); releases are tagged `vX.Y.Z`.
 
-## [Unreleased]
+## [0.42.0] - 2027-01-01
+
+### Added
+
+- **Device login** (guide §21): a machine asks for a login, a user approves it in the Cockpit or
+  the administrator approves it, and the machine collects an ordinary account token once.
+  `POST /v1/device-logins`, `/token`, `/lookup`, `/approve`, `/deny`, `GET /v1/device-logins`;
+  errors `device_login_not_found`, `device_login_decided`, `device_login_limit`,
+  `device_login_failed`, `account_not_active`; account events `device_login.approved` and
+  `token.created` with `by: "device_login"`. Needs the persistence DB.
+- Administrator: CLI `sessionweave-accounts device-logins`, `device-login-approve CODE ACCOUNT
+  [--label]`, `device-login-deny CODE`; MCP tools `admin_device_logins`,
+  `admin_device_login_approve`, `admin_device_login_deny` (77 -> 80). No MCP tool starts or
+  collects a login.
+- `SW_LOGIN_URL`: the Cockpit page where a user approves a machine. `/v1/info` gains `login_url`,
+  `broker_id` and `capabilities.device_login`.
+- **Automatic activation**, off by default: `SW_AUTO_ACTIVATE_NETWORKS` and
+  `SW_AUTO_ACTIVATE_NAMES` (`new-names` or `any-name`); `POST /v1/accounts` takes
+  `status: "auto"` (event `account.auto_activated`). An automatic approval is collected within
+  600 s; a name that only looks like an existing one is never approved automatically, and
+  `status: "auto"` activates only a plain name (ASCII letters, digits, spaces and `. _ @ -`;
+  `José` waits for the administrator). Without `SW_LOGIN_URL`, machines that name an account
+  are approved on the listed networks, also on a broker that has a Cockpit.
+- Tokens remember the ordinary token that made them (`minted_by` in token listings).
+  **Revoking an ordinary token now revokes everything made with it**, at any depth, with one
+  `token.revoked` event each. Tokens made by a `remote_owner` token or by the administrator,
+  and existing ones, have no parent. `revoke_token_id` keeps the new token; the CLI's `--revoke`
+  now replaces in one call.
+- Migrations (broker id, `minted_by`) apply at startup, safe when two processes upgrade together.
+- The landing page, the README and the guide say what to tell an agent: `Install SessionWeave:
+  read <broker>/skill.md and follow "Set up this machine"`. The skill accepts a token pasted in
+  the chat (it goes to the command on standard input) and says that a new one is safer.
+
+### Upgrading
+
+In this order: publish `@sessionweave/setup` to npm (the served skill names it), deploy the
+Cockpit 0.28.0 (it works with broker 0.40.1), then this broker with `SW_LOGIN_URL`.
+`SW_LOGIN_URL` must be an address the setup command accepts (no IPv6 address, no `&`, `;` or
+brackets), else the broker does not start.
+
+### Changed
+
+- The broker writes its own INFO log lines (other libraries keep their level); the lines that
+  came once per request or event are DEBUG. Open-mode deploys, removals and forgotten
+  machines, browse and process requests (without their paths), and a launcher key refused as
+  in use (at most once a minute per key) are INFO. A login's address that is not an IP address
+  is logged as `unknown`.
+- The access log hides the folder path, the cursor and the process query of the browse and
+  process routes.
+- `sessionweave-accounts`: a success answer that is not the broker's JSON is an error (exit 1),
+  no longer printed as it came; `composition-report` accepts only `text/markdown`. `device-login-approve` shows the request on stderr before
+  approving.
+- With automatic activation on, the broker does not start when `SW_FORWARDED_ALLOW_IPS` trusts
+  everyone, a wide network, an IPv4-mapped entry or one with a zone id. An invalid
+  `SW_LOGIN_URL`, `SW_AUTO_ACTIVATE_NETWORKS` or `SW_AUTO_ACTIVATE_NAMES` stops the start.
+- A startup that fails after the database opened now exits instead of hanging.
+- Denied login requests no longer count towards an address's limit of open requests.
+- A token is not written for an account disabled while its device login is collected.
+- More proxy headers keep a request from being approved automatically (`Fastly-Client-IP`,
+  `Cdn-Loop`, `X-Original-Host`, `X-Envoy-Internal` and others).
+- The `--forwarded-allow-ips` help no longer suggests `*` or a Docker bridge.
+- `uvicorn>=0.31.0`.
+- Skill (0.32.0): "Set up this machine" (`npx -y @sessionweave/setup`, and a curl way without
+  Node); the skill's description says it is for installing and setting up too; the reference
+  lists the device login tools, error codes and `/v1/info` fields. The setup commands run from
+  the home directory, and the curl way tells the user the broker's address to compare.
+
+### Fixed
+
+- `sessionweave-accounts definition-template` works against a real server: it sent an empty
+  `Authorization` header, which is not legal.
+- A token is created with one statement, so a refusal (token limit) rolls back nothing else.
+- `POST` and `PUT` on the `/v1/me` token routes read the body before authenticating, so a token
+  revoked while it was arriving does nothing.
+
+## [0.41.0] - not released on its own, included in 0.42.0
+
+### Added
+
+- `GET /skill/references/{name}`: the participant skill's reference files, rewritten for this broker.
+  Links in the served skill point at this route.
+
+### Changed
+
+- Skill (0.31.0): a short start page (enough on its own to join a session with curl) plus one
+  reference file per topic under `references/`. Section numbers are unchanged.
+- Invite brief: says what to do with `command.cancelled`; with no role in the purpose, or a single
+  available role without capabilities, its join example advertises `["respond"]`.
 
 ## [0.40.1] - 2026-12-29
 

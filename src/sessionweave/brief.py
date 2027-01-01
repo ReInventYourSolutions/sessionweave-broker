@@ -20,6 +20,23 @@ class BriefUpgrades:
     runner_install_url: str = ""
 
 
+def _available_roles(purpose: dict[str, Any]) -> list[tuple[str, list[Any]]]:
+    """``(role, capabilities)`` for each usable ``available_roles`` entry.
+
+    An entry is a role name or ``{role, capabilities?, description?}``; anything
+    else is ignored.
+    """
+    entries = purpose.get("available_roles")
+    out: list[tuple[str, list[Any]]] = []
+    for entry in entries if isinstance(entries, list) else []:
+        item = entry if isinstance(entry, dict) else {"role": entry}
+        role, caps = item.get("role"), item.get("capabilities")
+        if isinstance(role, str) and role:
+            caps = caps if isinstance(caps, list) else []
+            out.append((role, [c for c in caps if isinstance(c, str)]))
+    return out
+
+
 def _purpose_block(purpose: dict[str, Any] | None) -> str:
     if not purpose:
         return (
@@ -31,8 +48,8 @@ def _purpose_block(purpose: dict[str, Any] | None) -> str:
         lines.append(f"- kind: `{purpose['kind']}`")
     if purpose.get("your_role"):
         lines.append(f"- your role: `{purpose['your_role']}` — take this role.")
-    elif purpose.get("available_roles"):
-        roles = ", ".join(f"`{r}`" for r in purpose["available_roles"])
+    elif available := _available_roles(purpose):
+        roles = ", ".join(f"`{role}`" for role, _ in available)
         lines.append(f"- available roles: {roles} — pick one.")
     caps = purpose.get("your_capabilities")
     if caps:
@@ -42,7 +59,11 @@ def _purpose_block(purpose: dict[str, Any] | None) -> str:
     if purpose.get("instructions"):
         lines.append(f"- instructions: {purpose['instructions']}")
     if not lines:
-        lines = ["```json", json.dumps(purpose, indent=2, ensure_ascii=False), "```"]
+        # available_roles is left out: only unusable entries can get here.
+        rest = {k: v for k, v in purpose.items() if k != "available_roles"}
+        if not rest:
+            return _purpose_block(None)
+        lines = ["```json", json.dumps(rest, indent=2, ensure_ascii=False), "```"]
     return "\n".join(lines)
 
 
@@ -54,11 +75,18 @@ def _join_body(purpose: dict[str, Any] | None) -> str:
     """
     purpose = purpose or {}
     role = purpose.get("your_role")
+    role_caps: list[Any] = []
     if not role:
-        roles = purpose.get("available_roles") or []
-        role = roles[0] if len(roles) == 1 else "<role the purpose asks for>"
+        available = _available_roles(purpose)
+        if len(available) == 1:
+            role, role_caps = available[0]
+            role_caps = role_caps or ["respond"]
     caps = purpose.get("your_capabilities")
-    body = {"role": role, "capabilities": list(caps) if isinstance(caps, list) else []}
+    if not isinstance(caps, list):
+        # With no role to take either, advertise "respond", as the skill does
+        # (and as a single available role without capabilities does).
+        caps = role_caps if role else ["respond"]
+    body = {"role": role or "<role the purpose asks for>", "capabilities": list(caps)}
     return json.dumps(body, ensure_ascii=False)
 
 
@@ -149,14 +177,16 @@ you re-call it on your next turn. This keeps you responsive.
    ```
    → `{{"messages":[{{"name":"command.received","payload":{{...}}}}],"timed_out":false}}`.
    Act on each message `name`: `command.received`, `result.received`, `supervisor.note`,
-   `command.completed`, `session.ended`.
+   `command.cancelled`, `command.completed`, `session.ended`.
+   `command.cancelled`: stop that command and do not answer it.
    A `supervisor.note` has a `kind`: `note` (fold it into your work), `halt` (stop all work and
    your sub-agents, but do not leave: stay in the session and wait), `continue` (resume where you
    stopped) or `redirect` (follow the new instructions). Answer a note in its thread with
    `POST {base}/v1/sessions/{sid}/supervisor/notes/<note_id>/replies` (`{{"message":"…"}}`).
-   Do not reply to `halt`, `continue` or `redirect` just to acknowledge them.
-   Always reply to a private note (one addressed to you). Reply to a note sent to `all`
-   only when you have something the supervisor or the others need — a question, a
+   Do not reply to `halt`, `continue` or `redirect` just to acknowledge them: they get no
+   answer, even when addressed only to you. Always reply to a private note of kind `note`
+   (one addressed to you), and always to `undo`. Reply to a note sent to `all` only
+   when you have something the supervisor or the others need — a question, a
    blocker, a result: that reply reaches every participant.
    **While you work on a command, check for notes between its steps** — this returns at once
    and takes only `supervisor.note` events (other events stay queued for your loop):

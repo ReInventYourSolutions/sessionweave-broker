@@ -24,6 +24,7 @@ from sessionweave.access import (
 )
 from sessionweave.account_events import EventLog, Origin, request_client
 from sessionweave.accounts import Account, AccountStore, AuthResult
+from sessionweave.config import DeviceLoginSettings
 from sessionweave.connections import ConnectionHandle
 from sessionweave.errors import NETWORK_NOT_APPROVED_MESSAGE, ErrorCode, ToolError
 from sessionweave.invite import create_link, http_invite_url
@@ -88,8 +89,11 @@ class ToolDeps:
         "approvals",
         "auth_limiter",
         "bounds",
+        "broker_id",
         "compositions",
         "deploys",
+        "device_login_settings",
+        "device_logins",
         "events",
         "launchers",
         "launches",
@@ -132,6 +136,10 @@ class ToolDeps:
         # Machines of v2 launchers (and their deployed definitions); set
         # whenever the persistence DB exists, in both modes.
         self.machines: MachineStore | None = None
+        # Browser login and automatic activation (set in build_app); the id
+        # exists only with a persistence DB.
+        self.device_login_settings = DeviceLoginSettings()
+        self.broker_id: str | None = None
         from sessionweave.launchers import LauncherRegistry
         from sessionweave.launches import LaunchManager
         self.launchers = LauncherRegistry()
@@ -169,6 +177,10 @@ class ToolDeps:
             return await self.accounts.token_usable(account_id, token_id, now_ms())
 
         self.remote_sessions.token_check = _token_usable
+        from sessionweave.device_logins import DeviceLoginManager
+
+        # Machines asking to be connected (RAM only).
+        self.device_logins = DeviceLoginManager(self, self.device_login_settings, now_ms)
         self.session_creation: Literal["open", "account"] = "open"
         # Per-account caps (SW_ACCOUNT_MAX_SESSIONS / SW_ACCOUNT_MAX_TOKENS).
         self.account_max_sessions: int = 100

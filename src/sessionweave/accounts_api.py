@@ -6,17 +6,27 @@ Self routes (``/v1/me...``) take an account token. Both answer 503
 """
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from sessionweave.access import admin_matches
 from sessionweave.account_events import EventLog, Origin
-from sessionweave.accounts import Account, AccountStore, AccountToken, AuthResult
+from sessionweave.accounts import (
+    Account,
+    AccountStore,
+    AccountToken,
+    ApproverGoneError,
+    AuthResult,
+)
+from sessionweave.device_logins import ACCOUNT_NAME_RE
 from sessionweave.errors import ErrorCode, ToolError
 from sessionweave.http_api import (
     _bearer,
@@ -26,6 +36,7 @@ from sessionweave.http_api import (
     _request_source_ip,
     origin_from_request,
 )
+from sessionweave.proxy_trust import may_auto_approve
 from sessionweave.tools import ToolDeps, authenticate_account, emit_account_event
 
 logger = logging.getLogger(__name__)
@@ -59,20 +70,32 @@ async def cut_streams(
     *, reason: str,
 ) -> None:
     """End live firehose streams and drop launchers opened with the account's
-    (revoked) token(s). Shared by the REST routes and the MCP tools."""
+    (revoked) token(s). Shared by the REST routes and the MCP tools. A cut that
+    fails is logged and does not skip the others."""
+
+    async def cut(what: str, call: Callable[[], Awaitable[object]]) -> None:
+        try:
+            await call()
+        except Exception:
+            logger.exception("accounts: could not end the %s of %s", what, account_id)
+
     if firehose is not None:
-        await firehose.close_for_account(account_id, token_id=token_id, reason=reason)
+        await cut("streams", lambda: firehose.close_for_account(
+            account_id, token_id=token_id, reason=reason))
     launchers = getattr(deps, "launchers", None)
     if launchers is not None:
-        await launchers.close_for_account(account_id, token_id, reason=reason)
+        await cut("launchers", lambda: launchers.close_for_account(
+            account_id, token_id, reason=reason))
     # The remote sessions the revoked token registered (or, with no token, all of the
     # account's: disabled or deleted) end at once; their plugin credentials die with them.
     remote = getattr(deps, "remote_sessions", None)
     if remote is not None:
         if token_id is not None:
-            await remote.end_for_token(account_id, token_id, "token_revoked")
+            await cut("remote sessions", lambda: remote.end_for_token(
+                account_id, token_id, "token_revoked"))
         else:
-            await remote.end_for_account(account_id, "account_disabled")
+            await cut("remote sessions", lambda: remote.end_for_account(
+                account_id, "account_disabled"))
 
 
 async def cut_unapproved_streams(
@@ -94,6 +117,11 @@ async def cut_unapproved_streams(
         await launchers.close_for_account(
             account_id, token_id, unapproved, reason="network not approved"
         )
+
+
+def _body_not_received() -> JSONResponse:
+    logger.debug("accounts: the client went away while sending")
+    return _error_response(_bad("the body was not received"))
 
 
 def _unauthorized() -> JSONResponse:
@@ -242,6 +270,7 @@ async def mint_token(
     origin: Origin,
     firehose: Any = None,
     caller_remote_owner: bool = False,
+    caller_token_id: str | None = None,
 ) -> dict[str, Any]:
     """Mint a token for ``account_id`` from a REST-shaped ``body`` (``label``,
     optional ``expires_at``, ``network_policy``, ``approved_networks``,
@@ -257,7 +286,11 @@ async def mint_token(
     ``revoke_token_id`` names a token of the same account to revoke once the
     new one exists (checked before minting, so an unknown id mints nothing);
     the answer then carries ``revoked_token_id`` (or ``revoke_error`` if that
-    revoke failed: the new token is never lost)."""
+    revoke failed: the new token is never lost).
+
+    A token made with an ordinary token (``caller_token_id``) remembers it and is
+    revoked with it; one made by the admin or a ``remote_owner`` token does not.
+    Replacing the caller, or one it hangs under, keeps the new token."""
     await store.get(account_id)  # account_not_found first
     replace = body.get("revoke_token_id")
     if replace is not None and (not isinstance(replace, str) or not replace):
@@ -281,12 +314,19 @@ async def mint_token(
             ErrorCode.PERMISSION_FORBIDDEN,
             "only the relay admin or a token that has the remote_owner capability "
             "can mint a token with remote_owner")
-    plaintext, meta = await store.create_token(
-        account_id, label, expires_at_ms=_expires_ms(body),
-        max_tokens=deps.account_max_tokens,
-        network_policy=policy, approved_networks=body.get("approved_networks"),
-        replacing=replace, remote_owner=owner,
-    )
+    try:
+        plaintext, meta = await store.create_token(
+            account_id, label, expires_at_ms=_expires_ms(body),
+            max_tokens=deps.account_max_tokens,
+            network_policy=policy, approved_networks=body.get("approved_networks"),
+            replacing=replace, remote_owner=owner,
+            # The calling token must still be usable as the new one is written.
+            approved_by=caller_token_id,
+            minted_by=None if caller_remote_owner else caller_token_id,
+        )
+    except ApproverGoneError as exc:
+        raise ToolError(
+            ErrorCode.INVALID_ACCOUNT_TOKEN, "the account token is no longer valid") from exc
     await emit_account_event(
         deps, account_id, "token.created",
         {"token": {"id": meta.token_id, "label": meta.label}, "by": by, "ip": origin.ip},
@@ -305,7 +345,7 @@ async def mint_token(
         try:
             await revoke_token(
                 deps, store, firehose, account_id, replace, by=by, origin=origin,
-                caller_remote_owner=caller_remote_owner,
+                caller_remote_owner=caller_remote_owner, keep=meta.token_id,
             )
         except ToolError as exc:
             # The new plaintext must never be lost: report, don't raise.
@@ -338,17 +378,50 @@ async def guard_remote_owner_token(
 async def revoke_token(
     deps: ToolDeps, store: AccountStore, firehose: Any, account_id: str,
     token_id: str, *, by: str, origin: Origin, caller_remote_owner: bool = False,
+    keep: str | None = None,
 ) -> None:
-    """Revoke a token (idempotent), cut what it opened, record the event once."""
+    """Revoke a token (idempotent) and every token made with it, cut what they
+    opened, record each revocation once. ``keep``: see ``revoke_token_tree``.
+    Once allowed it runs to the end, also when the caller goes away."""
     await guard_remote_owner_token(
         store, account_id, token_id, by=by, caller_remote_owner=caller_remote_owner,
         action="revoke")
-    after, changed = await store.revoke_token_changed(account_id, token_id)
-    await cut_streams(deps, firehose, account_id, token_id, reason="account token revoked")
-    if changed:
+    task = asyncio.ensure_future(_revoke_tree(
+        deps, store, firehose, account_id, token_id, by=by, origin=origin, keep=keep))
+    _revoking.add(task)
+    task.add_done_callback(_revoked)
+    await asyncio.shield(task)
+
+
+# Revocations under way: they finish even if their request is cancelled.
+_revoking: set[asyncio.Task[None]] = set()
+
+
+def revocations() -> list[asyncio.Task[None]]:
+    """For the shutdown to await before the store closes."""
+    return [t for t in _revoking if not t.done()]
+
+
+def _revoked(task: asyncio.Task[None]) -> None:
+    _revoking.discard(task)
+    if not task.cancelled():
+        task.exception()  # the caller reports it, if it is still there
+
+
+async def _revoke_tree(
+    deps: ToolDeps, store: AccountStore, firehose: Any, account_id: str,
+    token_id: str, *, by: str, origin: Origin, keep: str | None,
+) -> None:
+    _, changed = await store.revoke_token_tree(account_id, token_id, keep=keep)
+    # The whole tree, revoked already or not: repeating a revoke finishes the cuts
+    # of one that was interrupted.
+    for cut in await store.token_tree(account_id, token_id):
+        if cut != keep:
+            await cut_streams(deps, firehose, account_id, cut, reason="account token revoked")
+    for revoked_id, label in changed:
         await emit_account_event(
             deps, account_id, "token.revoked",
-            {"token": {"id": token_id, "label": after.label}, "by": by, "ip": origin.ip},
+            {"token": {"id": revoked_id, "label": label}, "by": by, "ip": origin.ip},
         )
 
 
@@ -362,12 +435,12 @@ async def admin_revoke_token(
 
 async def _mint_response(
     request: Request, deps: ToolDeps, store: AccountStore, account_id: str, *, by: str,
-    caller_remote_owner: bool = False,
+    caller_remote_owner: bool = False, caller_token_id: str | None = None,
 ) -> JSONResponse:
     out = await mint_token(
         deps, store, account_id, await _body(request), by=by,
         origin=origin_from_request(request), firehose=_firehose(request),
-        caller_remote_owner=caller_remote_owner,
+        caller_remote_owner=caller_remote_owner, caller_token_id=caller_token_id,
     )
     return JSONResponse(out, status_code=201)
 
@@ -494,9 +567,26 @@ async def create_account(request: Request) -> Response:
         created_by = body.get("created_by", "admin")
         if not isinstance(status, str) or not isinstance(created_by, str):
             raise _bad("status and created_by must be strings")
-        account = await store.create(
-            name, status=status, contact=_opt_str(body, "contact"), created_by=created_by
-        )
+        # "auto": active for a caller (the Cockpit) on a listed network, for a plain
+        # name (as a device login's) that does not only look like one already there.
+        # Any script has too many ways to pass one name for another.
+        auto = status == "auto"
+        if auto:
+            networks = deps.device_login_settings.auto_networks
+            listed = may_auto_approve(request.scope, networks)
+            status = "active" if listed and ACCOUNT_NAME_RE.fullmatch(name) else "pending"
+        create = functools.partial(
+            store.create, name, contact=_opt_str(body, "contact"), created_by=created_by)
+        try:
+            account = await create(status=status, distinct=auto and status == "active")
+        except ToolError as exc:
+            if not auto or exc.code is not ErrorCode.ACCOUNT_NAME_TAKEN:
+                raise
+            account = await create(status="pending")  # an equal name is refused again
+        if auto and account.status == "active":
+            await emit_account_event(
+                deps, account.account_id, "account.auto_activated",
+                {"ip": _request_source_ip(request)})
         return JSONResponse(account.to_public(), status_code=201)
     except ToolError as exc:
         return _error_response(exc)
@@ -655,13 +745,17 @@ async def create_my_token(request: Request) -> Response:
     deps = _deps(request)
     try:
         store = _store(deps)
+        # The whole body first: a token revoked while it was arriving must mint nothing.
+        await request.body()
         auth = await self_auth(deps, _bearer(request), origin_from_request(request))
         assert auth.account is not None
         return await _mint_response(
             request, deps, store, auth.account.account_id, by="self",
-            caller_remote_owner=auth.remote_owner)
+            caller_remote_owner=auth.remote_owner, caller_token_id=auth.token_id)
     except ToolError as exc:
         return _error_response(exc)
+    except ClientDisconnect:
+        return _body_not_received()
 
 
 async def revoke_my_token(request: Request) -> Response:
@@ -697,12 +791,16 @@ async def put_my_token_networks(request: Request) -> Response:
     deps = _deps(request)
     try:
         store = _store(deps)
+        # The whole body first: a token revoked while it was arriving must change nothing.
+        await request.body()
         auth = await self_auth(deps, _bearer(request), origin_from_request(request))
         assert auth.account is not None
         request.state.caller_remote_owner = auth.remote_owner
         return await _set_networks(request, deps, store, auth.account.account_id)
     except ToolError as exc:
         return _error_response(exc)
+    except ClientDisconnect:
+        return _body_not_received()
 
 
 def _admin_account(handler: Any) -> Any:

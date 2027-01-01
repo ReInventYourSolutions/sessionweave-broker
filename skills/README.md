@@ -39,10 +39,10 @@ Or fetch only the skill (no clone):
 
 ```bash
 mkdir -p ~/.claude/skills/sessionweave-participant
-curl -fsSL \
-  https://raw.githubusercontent.com/ReInventYourSolutions/sessionweave-broker/main/skills/sessionweave-participant/SKILL.md \
-  -o ~/.claude/skills/sessionweave-participant/SKILL.md
+curl -fsSL https://broker.sessionweave.com/skill.md -o ~/.claude/skills/sessionweave-participant/SKILL.md
 ```
+
+The links in this copy open the reference files on the broker.
 
 Restart Claude Code so both catalogues refresh.
 

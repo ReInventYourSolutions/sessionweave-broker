@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sessionweave-broker"
-version = "0.40.1"
+version = "0.42.0"
 description = "MCP-native session broker for multi-agent collaboration"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -29,7 +29,9 @@ dependencies = [
     # the private ServerSession._connection against.
     "mcp>=2.2,<3",
     "starlette>=0.37,<1.0",
-    "uvicorn>=0.30",
+    # 0.31: the first whose ProxyHeadersMiddleware has the _TrustedHosts matcher
+    # (with always_trust and networks) that proxy_trust.py uses.
+    "uvicorn>=0.31.0",
     "websockets>=12.0",
     "pydantic>=2.6",
     "prometheus-client>=0.20",
@@ -39,7 +41,7 @@ dependencies = [
     "httpx2>=2.16,<3",
     "aiosqlite>=0.20.0",
     # Python SDK: /sdk and /sdk.md render its README, /sdk shows its version.
-    "sessionweave-sdk>=0.13.0,<0.18",
+    "sessionweave-sdk>=0.13.0,<0.19",
 ]
 
 [project.optional-dependencies]

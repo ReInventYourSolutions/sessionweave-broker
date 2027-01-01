@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import socket
 import subprocess
 import sys
 import tempfile
 from collections.abc import AsyncIterator
+from typing import IO
 
 import httpx
 
@@ -18,15 +20,36 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
+_LISTENING = re.compile(rb"Uvicorn running on http://127\.0\.0\.1:(\d+)")
+
+
+def listening_port(log: IO[bytes]) -> int | None:
+    """The port a relay started with port 0 says it listens on, if it already has.
+
+    ``pread``: the relay shares the file's offset, so seeking would move where
+    it writes next."""
+    fd = log.fileno()
+    found = _LISTENING.search(os.pread(fd, os.fstat(fd).st_size, 0))
+    return None if found is None else int(found.group(1))
+
+
+def _read(log: IO[bytes]) -> bytes:
+    log.seek(0)
+    return log.read()
+
+
 @contextlib.asynccontextmanager
 async def relay_subprocess(
     env_overrides: dict[str, str] | None = None,
     persistence_db_path: str | None = None,
 ) -> AsyncIterator[str]:
-    """Spawn the relay as a subprocess on a free port and yield its base URL."""
-    port = _free_port()
+    """Spawn the relay as a subprocess on a free port and yield its base URL.
+
+    The relay binds port 0 and the port is read from its log: a port picked
+    here could be taken before the relay binds it, and then another process
+    would answer the health check."""
     # Keep the test relay's file logging off (tests don't read it).
-    env = {**os.environ, "SW_PORT": str(port), "SW_HOST": "127.0.0.1", "SW_LOG_FILE": ""}
+    env = {**os.environ, "SW_PORT": "0", "SW_HOST": "127.0.0.1", "SW_LOG_FILE": ""}
     if persistence_db_path is not None:
         env["SW_PERSISTENCE_DB_PATH"] = persistence_db_path
     if env_overrides:
@@ -46,13 +69,13 @@ async def relay_subprocess(
             "--host",
             "127.0.0.1",
             "--port",
-            str(port),
+            "0",
         ],
         env=env,
         stdout=out_f,
         stderr=err_f,
     )
-    base = f"http://127.0.0.1:{port}"
+    base = ""
     try:
         # Wait for /healthz to come up. Generous cap (~30s): the relay
         # subprocess imports a heavy dependency tree (starlette/uvicorn/mcp/
@@ -62,23 +85,26 @@ async def relay_subprocess(
         # instant /healthz answers 200, so a high cap costs nothing in the
         # common case — it only adds patience under load.
         for _ in range(150):
-            try:
-                async with httpx.AsyncClient(timeout=1) as c:
-                    r = await c.get(f"{base}/healthz")
-                    if r.status_code == 200:
-                        break
-            except Exception:
-                pass
+            port = listening_port(err_f)
+            if port is not None:
+                base = f"http://127.0.0.1:{port}"
+                try:
+                    async with httpx.AsyncClient(timeout=1) as c:
+                        r = await c.get(f"{base}/healthz")
+                        if r.status_code == 200:
+                            break
+                except Exception:
+                    pass
+            if proc.poll() is not None:
+                raise RuntimeError(f"relay exited. stderr={_read(err_f)!r}")
             await asyncio.sleep(0.2)
         else:
             proc.terminate()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
-            out_f.seek(0)
-            err_f.seek(0)
             raise RuntimeError(
                 f"relay did not become healthy. "
-                f"stdout={out_f.read()!r} stderr={err_f.read()!r}"
+                f"stdout={_read(out_f)!r} stderr={_read(err_f)!r}"
             )
         yield base
     finally:

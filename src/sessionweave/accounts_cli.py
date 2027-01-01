@@ -4,6 +4,9 @@ Two credentials, chosen by the command:
 
 * admin commands (``create``, ``list``, ``show``, ``tokens``, ``token-create``,
   ...) need the relay admin token (``--admin-token`` or ``SW_ADMIN_TOKEN``);
+  among them ``device-logins``, ``device-login-approve`` and ``device-login-deny``
+  decide the machines that ask to be connected (the text a machine sent is printed
+  with control characters escaped);
 * ``me`` and the ``my-*`` commands act on the caller's own account and need one
   of its account tokens (``--token`` or ``SW_ACCOUNT_TOKEN``);
 * the ``composition*`` commands drive composed sessions as their operator (the
@@ -23,8 +26,9 @@ Two credentials, chosen by the command:
   printed with control characters escaped.
 
 Prints the broker's JSON answer; a non-2xx answer prints its message on stderr
-and exits 1. A minted token's plaintext is printed once, on stdout; no
-credential is ever echoed in an error.
+and exits 1, and so does a success that is not the broker's JSON. A minted
+token's plaintext is printed once, on stdout; no credential is ever echoed in an
+error.
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -63,6 +68,11 @@ USER_COMMANDS = frozenset({
 }) | COMPOSITION_COMMANDS | REMOTE_COMMANDS
 # Commands that need no credential.
 PUBLIC_COMMANDS = frozenset({"definition-template"})
+# The administrator's side of a machine's login.
+DEVICE_LOGIN_COMMANDS = frozenset({
+    "device-logins", "device-login-approve", "device-login-deny",
+})
+_ACCOUNT_ID_RE = re.compile(r"acc_[0-9a-f]{16}")
 
 
 def _base_url(url: str) -> str:
@@ -74,9 +84,9 @@ def _base_url(url: str) -> str:
 
 
 def _client(url: str, token: str) -> httpx.Client:
-    return httpx.Client(
-        base_url=url, headers={"Authorization": f"Bearer {token}"}, timeout=30
-    )
+    # No token, no header: "Bearer " is not a legal value on the wire.
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return httpx.Client(base_url=url, headers=headers, timeout=30)
 
 
 def _token_create_args(tc: argparse.ArgumentParser) -> None:
@@ -159,6 +169,14 @@ def _parser() -> argparse.ArgumentParser:
     tr = sub.add_parser("token-revoke", help="[admin] revoke an API token")
     tr.add_argument("account_id")
     tr.add_argument("token_id")
+    sub.add_parser("device-logins", help="[admin] list the machines waiting to be approved")
+    da = sub.add_parser("device-login-approve",
+                        help="[admin] connect a waiting machine to an account")
+    da.add_argument("code", help="the code the machine shows, XXXX-XXXX")
+    da.add_argument("account", help="the account's id (acc_...) or its whole name")
+    da.add_argument("--label", help="name the machine's token (default: the machine's own)")
+    dd = sub.add_parser("device-login-deny", help="[admin] refuse a waiting machine")
+    dd.add_argument("code", help="the code the machine shows, XXXX-XXXX")
 
     # ---- self-service commands (account token) ----
     sub.add_parser("me", help="[account] show your account and its tokens")
@@ -369,6 +387,10 @@ def _request(args: argparse.Namespace) -> tuple[str, str, dict[str, Any] | None]
         if args.pending:
             body["status"] = "pending"
         return "POST", "/v1/accounts", body
+    if cmd == "device-logins":
+        return "GET", "/v1/device-logins", None
+    if cmd == "device-login-deny":
+        return "POST", "/v1/device-logins/deny", {"user_code": args.code}
     if cmd == "list":
         return "GET", "/v1/accounts", None
     if cmd == "events":
@@ -455,7 +477,10 @@ def _update_body(client: Any, args: argparse.Namespace) -> tuple[dict[str, Any] 
         resp = client.request("GET", f"/v1/compositions/{_q(args.composition_id)}")
         if not resp.is_success:
             return None, _error_message(resp)
-        end = dict(resp.json()["definition"]["end"])
+        try:
+            end = dict(_json(resp)["definition"]["end"])
+        except (KeyError, TypeError):
+            raise _NotTheBrokerError(resp) from None
         if args.end_mode:
             end["mode"] = args.end_mode
         if args.no_time_limit:
@@ -558,12 +583,36 @@ def _credential(args: argparse.Namespace) -> tuple[str | None, str | None]:
     return token, None
 
 
+class _NotTheBrokerError(Exception):
+    """A success whose answer is not what the broker sends."""
+
+    def __init__(self, resp: httpx.Response) -> None:
+        super().__init__(resp.status_code)
+        self.status = resp.status_code
+
+
+def _json(resp: httpx.Response) -> dict[str, Any]:
+    """The JSON object of a successful answer."""
+    try:
+        body = resp.json()
+    except ValueError:
+        raise _NotTheBrokerError(resp) from None
+    if not isinstance(body, dict):
+        raise _NotTheBrokerError(resp)
+    return body
+
+
+def _items(resp: httpx.Response, key: str) -> list[dict[str, Any]]:
+    """The list of objects ``key`` of a successful answer."""
+    items = _json(resp).get(key)
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise _NotTheBrokerError(resp)
+    return items
+
+
 def _print_json(resp: httpx.Response) -> None:
-    if resp.content:
-        try:
-            print(json.dumps(resp.json(), indent=2))
-        except ValueError:
-            print(resp.text)
+    if resp.status_code != 204:
+        print(json.dumps(_json(resp), indent=2))
 
 
 def _check_revocable(client: Any, args: argparse.Namespace) -> str | None:
@@ -574,33 +623,44 @@ def _check_revocable(client: Any, args: argparse.Namespace) -> str | None:
     resp = client.request("GET", listing)
     if not resp.is_success:
         return _error_message(resp)
-    tokens = resp.json().get("tokens", [])
+    tokens = _items(resp, "tokens")
     if not any(t.get("token_id") == args.revoke for t in tokens):
         return "--revoke names no token of this account; nothing minted (token_not_found)"
     return None
 
 
 def _create_and_replace(client: Any, args: argparse.Namespace) -> int:
-    """Mint a token, then revoke ``--revoke``. The minted plaintext is
-    always printed, even when the revoke step fails."""
+    """Mint a token that replaces ``--revoke``. The minted plaintext is
+    always printed, even when the revoke step fails.
+
+    One call, so that a broker which revokes a token's descendants keeps the new
+    one; an older broker that ignores ``revoke_token_id`` is asked to revoke."""
     problem = _check_revocable(client, args)
     if problem is not None:
         print(f"error: {problem}", file=sys.stderr)
         return 1
     method, path, body = _request(args)
-    resp = client.request(method, path, json=body)
+    resp = client.request(method, path, json={**(body or {}), "revoke_token_id": args.revoke})
     if not resp.is_success:
         print(f"error: {_error_message(resp)}", file=sys.stderr)
         return 1
-    minted: dict[str, Any] = resp.json()
-    revoked = client.request("DELETE", f"{_tokens_path(args)}/{_q(args.revoke)}")
-    if revoked.is_success:
-        minted["revoked_token_id"] = args.revoke
+    minted = _json(resp)
+    failed: str | None = None
+    if "revoke_error" in minted:
+        error = minted["revoke_error"]
+        failed = terminal_safe(f"{error.get('code')}: {error.get('message')}"
+                               if isinstance(error, dict) else str(error))
+    elif "revoked_token_id" not in minted:
+        revoked = client.request("DELETE", f"{_tokens_path(args)}/{_q(args.revoke)}")
+        if revoked.is_success:
+            minted["revoked_token_id"] = args.revoke
+        else:
+            failed = _error_message(revoked)
     print(json.dumps(minted, indent=2))
-    if not revoked.is_success:
+    if failed is not None:
         print(
             f"error: new token minted (above), but token {args.revoke} was not revoked: "
-            f"{_error_message(revoked)}; revoke it again",
+            f"{failed}; revoke it again",
             file=sys.stderr,
         )
         return 1
@@ -610,6 +670,16 @@ def _create_and_replace(client: Any, args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     args.url = _base_url(args.url)
+    try:
+        return _run(args)
+    except _NotTheBrokerError as exc:
+        print(terminal_safe(
+            f"error: {args.url} did not answer as a broker does (HTTP {exc.status}): "
+            "is SW_URL the broker?"), file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     token, problem = _credential(args)
     if token is None:
         print(f"error: {problem}", file=sys.stderr)
@@ -621,6 +691,8 @@ def main(argv: list[str] | None = None) -> int:
         with _client(args.url, token) as client:
             if replacing:
                 return _create_and_replace(client, args)
+            if args.command == "device-login-approve":
+                return _device_login_approve(client, args)
             if args.command == "composition-update":
                 body, problem = _update_body(client, args)
                 if body is None:
@@ -641,18 +713,76 @@ def main(argv: list[str] | None = None) -> int:
     except httpx.HTTPError as exc:
         print(f"error: cannot reach {args.url}: {exc}", file=sys.stderr)
         return 1
+    if args.command == "device-logins" and resp.is_success:
+        _items(resp, "requests")
+    if args.command in DEVICE_LOGIN_COMMANDS:
+        return _finish_safely(resp)
     if not resp.is_success:
         print(f"error: {_error_message(resp)}", file=sys.stderr)
         return 1
     if args.command == "tokens":
-        print(json.dumps({"tokens": resp.json().get("tokens", [])}, indent=2))
+        print(json.dumps({"tokens": _items(resp, "tokens")}, indent=2))
         return 0
     if args.command == "composition-report":
+        if resp.headers.get("content-type", "").split(";")[0].strip() != "text/markdown":
+            raise _NotTheBrokerError(resp)
         return _write_report(resp, args.out)
     if args.command in APPROVAL_COMMANDS or args.command in REMOTE_COMMANDS:
-        print(terminal_safe(json.dumps(resp.json(), indent=2)))
+        print(terminal_safe(json.dumps(_json(resp), indent=2)))
         return 0
     _print_json(resp)
+    return 0
+
+
+def _device_login_approve(client: Any, args: argparse.Namespace) -> int:
+    """Approve the machine of ``args.code`` for the account given by id or name,
+    showing on stderr what is approved (stdout stays the broker's JSON answer)."""
+    waiting = client.request("GET", "/v1/device-logins")
+    if not waiting.is_success:
+        return _finish_safely(waiting)
+    code = args.code.upper().replace(" ", "").replace("-", "")
+    request = next(
+        (r for r in _items(waiting, "requests")
+         if str(r.get("user_code")).replace("-", "") == code), None)
+    if request is None:
+        print(terminal_safe(
+            f"error: no machine is waiting with the code {args.code}: it is wrong, expired "
+            "or already used (see sessionweave-accounts device-logins)"), file=sys.stderr)
+        return 1
+    account_id: str = args.account
+    if not _ACCOUNT_ID_RE.fullmatch(account_id):
+        listing = client.request("GET", "/v1/accounts")
+        if not listing.is_success:
+            return _finish_safely(listing)
+        # As the broker compares names (unique, ASCII case ignored).
+        wanted = args.account.encode().lower()
+        found = [a.get("account_id") for a in _items(listing, "accounts")
+                 if str(a.get("name")).encode().lower() == wanted]
+        if not found:
+            print(terminal_safe(
+                f"error: no account named {args.account}; create it first: "
+                f"sessionweave-accounts create {shlex.quote(args.account)}"), file=sys.stderr)
+            return 1
+        account_id = str(found[0])
+    # Quoted and escaped: a stranger wrote these, and they must stay on one line.
+    shown = {key: "none" if request.get(key) is None else json.dumps(request[key])
+             for key in ("hostname", "label", "ip", "account_name")}
+    print(terminal_safe(
+        f"approving: hostname {shown['hostname']}, label {shown['label']}, "
+        f"address {shown['ip']}, asked for the account {shown['account_name']}"),
+        file=sys.stderr)
+    body = {"user_code": args.code, "account_id": account_id}
+    if args.label is not None:
+        body["label"] = args.label
+    return _finish_safely(client.request("POST", "/v1/device-logins/approve", json=body))
+
+
+def _finish_safely(resp: httpx.Response) -> int:
+    """As ``_finish``, for answers that carry a stranger's text."""
+    if not resp.is_success:
+        print(terminal_safe(f"error: {_error_message(resp)}"), file=sys.stderr)
+        return 1
+    print(terminal_safe(json.dumps(_json(resp), indent=2)))
     return 0
 
 

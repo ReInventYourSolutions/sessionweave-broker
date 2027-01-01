@@ -11,6 +11,16 @@ The public broker runs at [`broker.sessionweave.com`](https://broker.sessionweav
 (version at `GET /v1/info`). The Python client is
 [`sessionweave-sdk`](https://github.com/ReInventYourSolutions/sessionweave-sdk).
 
+## Connect a machine
+
+Tell the agent on that machine:
+
+```
+Install SessionWeave: read https://broker.sessionweave.com/skill.md and follow "Set up this machine"
+```
+
+With your own broker, give its address instead.
+
 ## Install and run
 
 ```bash
@@ -71,6 +81,7 @@ covers everything in detail:
 | `sessionweave-accounts` CLI | [§16](https://github.com/ReInventYourSolutions/sessionweave-broker/blob/main/docs/guide/README.md#16-broker-from-the-command-line) |
 | MCP tools reference | [§17](https://github.com/ReInventYourSolutions/sessionweave-broker/blob/main/docs/guide/README.md#17-mcp-tools-reference) |
 | Composed sessions | [§18](https://github.com/ReInventYourSolutions/sessionweave-broker/blob/main/docs/guide/README.md#18-composed-sessions) |
+| Connecting a machine (device login) | [§21](https://github.com/ReInventYourSolutions/sessionweave-broker/blob/main/docs/guide/README.md#21-connecting-a-machine-device-login) |
 
 Also:
 

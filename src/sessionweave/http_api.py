@@ -165,6 +165,11 @@ _STATUS_BY_CODE: dict[ErrorCode, int] = {
     ErrorCode.PERMISSION_ANSWERED: 409,
     ErrorCode.PERMISSION_EXPIRED: 409,
     ErrorCode.PERMISSION_FORBIDDEN: 403,
+    ErrorCode.DEVICE_LOGIN_NOT_FOUND: 404,
+    ErrorCode.DEVICE_LOGIN_DECIDED: 409,
+    ErrorCode.DEVICE_LOGIN_LIMIT: 429,
+    ErrorCode.DEVICE_LOGIN_FAILED: 503,
+    ErrorCode.ACCOUNT_NOT_ACTIVE: 409,
 }
 
 
@@ -282,8 +287,9 @@ def _public_base_url(request: Request) -> str:
     configured = getattr(request.app.state, "public_base_url", None)
     if configured:
         return str(configured).rstrip("/")
-    # uvicorn runs with proxy_headers=True, so request.base_url reflects
-    # X-Forwarded-Proto/Host behind the configured reverse proxy.
+    # main.py installs uvicorn's ProxyHeadersMiddleware, so behind a trusted
+    # reverse proxy request.base_url has its X-Forwarded-Proto (and the Host
+    # header it passed on).
     return str(request.base_url).rstrip("/")
 
 
@@ -364,7 +370,7 @@ async def serve_skill(request: Request) -> Response:
 
     ``?download=1`` returns it as a file attachment rather than inline.
     """
-    from sessionweave.skill_serve import load_canonical_skill, render_skill
+    from sessionweave.skill_serve import absolute_links, load_canonical_skill, render_skill
 
     try:
         canonical = load_canonical_skill()
@@ -374,13 +380,27 @@ async def serve_skill(request: Request) -> Response:
             status_code=500,
             media_type="text/plain; charset=utf-8",
         )
-    md = render_skill(canonical, _public_base_url(request))
+    base = _public_base_url(request)
+    md = absolute_links(render_skill(canonical, base), base, reference=False)
     headers = {}
     if request.query_params.get("download"):
         headers["content-disposition"] = (
             'attachment; filename="sessionweave-participant.md"'
         )
     return Response(md, media_type="text/markdown; charset=utf-8", headers=headers)
+
+
+async def serve_skill_reference(request: Request) -> Response:
+    """One of the skill's reference files, parametrized like ``/skill.md``."""
+    from sessionweave.skill_serve import absolute_links, load_skill_reference, render_skill
+
+    try:
+        canonical = load_skill_reference(request.path_params["name"])
+    except FileNotFoundError:
+        return Response("not found", status_code=404, media_type="text/plain; charset=utf-8")
+    base = _public_base_url(request)
+    md = absolute_links(render_skill(canonical, base), base, reference=True)
+    return Response(md, media_type="text/markdown; charset=utf-8")
 
 
 async def serve_mcp_snippet(request: Request) -> JSONResponse:
@@ -706,7 +726,7 @@ async def post_inbox_wait(request: Request) -> JSONResponse:
                 # 499 is the conventional "client closed request"
                 # status (nginx); the client won't see this body, but
                 # it makes the log line accurate.
-                logger.info(
+                logger.debug(
                     "wait_for_event cancelled by client disconnect "
                     "(sid=%s)",
                     sid,
@@ -1096,6 +1116,7 @@ def routes() -> list[Route]:
         *accounts_api.routes(),
         Route("/", landing, methods=["GET"]),
         Route("/skill.md", serve_skill, methods=["GET"]),
+        Route("/skill/references/{name}", serve_skill_reference, methods=["GET"]),
         Route("/connect.mcp.json", serve_mcp_snippet, methods=["GET"]),
         Route("/api", serve_api_docs, methods=["GET"]),
         Route("/sdk", serve_sdk_docs, methods=["GET"]),

@@ -240,6 +240,8 @@ def test_revoke_failure_after_mint_still_prints_the_new_token(
             return httpx.Response(
                 503, json={"error": {"code": "persistence_failed", "message": "disk"}}
             )
+        if method == "POST":  # an older broker ignores revoke_token_id
+            kw["json"] = {k: v for k, v in kw["json"].items() if k != "revoke_token_id"}
         return real(self, method, url, **kw)
 
     monkeypatch.setattr(_Proxy, "request", failing)

@@ -82,6 +82,11 @@ class ErrorCode(StrEnum):
     PERMISSION_ANSWERED = "permission_answered"
     PERMISSION_EXPIRED = "permission_expired"
     PERMISSION_FORBIDDEN = "permission_forbidden"
+    DEVICE_LOGIN_NOT_FOUND = "device_login_not_found"
+    DEVICE_LOGIN_DECIDED = "device_login_decided"
+    DEVICE_LOGIN_LIMIT = "device_login_limit"
+    DEVICE_LOGIN_FAILED = "device_login_failed"
+    ACCOUNT_NOT_ACTIVE = "account_not_active"
 
 
 @dataclass(slots=True)

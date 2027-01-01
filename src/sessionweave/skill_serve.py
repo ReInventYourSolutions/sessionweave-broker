@@ -2,8 +2,10 @@
 own reachability address.
 
 Pure functions only (no I/O) for ``render_skill`` / ``render_mcp_snippet`` so
-they are trivially testable; ``load_canonical_skill`` reads the bundled skill
-shipped as package data.
+they are trivially testable; ``load_canonical_skill`` and
+``load_skill_reference`` read the bundled skill shipped as package data. The
+skill links its references relatively (so an installed folder works offline);
+``absolute_links`` turns those links into broker URLs when served over HTTP.
 
 The canonical skill hardcodes the public broker host ``broker.sessionweave.com``.
 A private broker rewrites every occurrence to its own ``host[:port]``, adjusting
@@ -76,3 +78,45 @@ def load_canonical_skill() -> str:
         .joinpath("_data/skill.md")
         .read_text(encoding="utf-8")
     )
+
+
+def skill_reference_names() -> list[str]:
+    """Sorted file names of the bundled skill references."""
+    folder = resources.files("sessionweave").joinpath("_data/skill_references")
+    if not folder.is_dir():
+        return []
+    return sorted(entry.name for entry in folder.iterdir() if entry.name.endswith(".md"))
+
+
+def load_skill_reference(name: str) -> str:
+    """Read one bundled skill reference.
+
+    ``name`` is user input: it must be one of ``skill_reference_names()``.
+    """
+    if name not in skill_reference_names():
+        raise FileNotFoundError(name)
+    return (
+        resources.files("sessionweave")
+        .joinpath("_data/skill_references", name)
+        .read_text(encoding="utf-8")
+    )
+
+
+def absolute_links(md: str, base_url: str, *, reference: bool) -> str:
+    """Point the skill's relative links at this broker.
+
+    The start page links ``references/X.md``; a reference links its siblings
+    (``X.md``) and the start page (``../SKILL.md``). Anchors are kept, and only
+    bundled reference names are rewritten.
+    """
+    base = base_url.rstrip("/")
+    prefix = "" if reference else "references/"
+    targets = {
+        f"{prefix}{name}": f"{base}/skill/references/{name}" for name in skill_reference_names()
+    }
+    if reference:
+        targets["../SKILL.md"] = f"{base}/skill.md"
+    for old, new in targets.items():
+        for end in (")", "#"):
+            md = md.replace(f"]({old}{end}", f"]({new}{end}")
+    return md

@@ -57,3 +57,19 @@ async def test_info_advertises_agent_definitions(tmp_path) -> None:
     async with seeded_relay(tmp_path, mode="account") as s, httpx.AsyncClient() as c:
         caps = (await c.get(f"{s.base}/v1/info")).json()["capabilities"]
     assert caps["agent_definitions"] is True and caps["open_deploy"] is False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_info_advertises_device_login(tmp_path) -> None:
+    """``device_login`` = a persistence DB and someone who can approve;
+    ``login_url`` and ``broker_id`` let a machine point a user at the Cockpit."""
+    url = "https://cockpit.example.com/connect"
+    async with relay_subprocess(
+        env_overrides={"SW_LOGIN_URL": url, "SW_ADMIN_TOKEN": "adm"},
+        persistence_db_path=str(tmp_path / "dl.db"),
+    ) as base, httpx.AsyncClient() as c:
+        body = (await c.get(f"{base}/v1/info")).json()
+    assert body["capabilities"]["device_login"] is True
+    assert body["login_url"] == url
+    assert body["broker_id"].startswith("brk_")

@@ -569,3 +569,13 @@ def test_hello_without_features_is_empty() -> None:
 def test_hello_features_rejects(bad: dict[str, Any]) -> None:
     with pytest.raises(HelloError):
         parse_hello_v2({"type": "hello", "machine": "m", **V2, **bad}, deploy_allowed=True)
+
+
+def test_key_refusals_are_logged_once_a_minute_and_old_entries_dropped() -> None:
+    reg = LauncherRegistry()
+    assert reg.refusal_due(("o", "lk_a"), 1000.0)
+    assert not reg.refusal_due(("o", "lk_a"), 1059.0)
+    assert reg.refusal_due(("o", "lk_b"), 1030.0)
+    assert reg.refusal_due(("o", "lk_c"), 1061.0)
+    assert set(reg.key_refusals) == {("o", "lk_b"), ("o", "lk_c")}
+    assert reg.refusal_due(("o", "lk_a"), 1061.0)

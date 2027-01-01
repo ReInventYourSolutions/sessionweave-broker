@@ -13,6 +13,7 @@ import json
 import secrets
 import sqlite3
 import time
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -56,7 +57,24 @@ def session_creation_mode(env: Mapping[str, str]) -> Literal["open", "account"]:
 _ACCOUNT_COLS = "account_id, name, status, contact, created_by, created_at"
 _TOKEN_COLS = (
     "token_id, account_id, label, created_at, expires_at, revoked_at,"
-    " network_policy, approved_networks, last_used_at, last_used_ip, remote_owner"
+    " network_policy, approved_networks, last_used_at, last_used_ip, remote_owner,"
+    " minted_by"
+)
+# The token (account, id) when it is usable at a time, and the account's tokens
+# neither revoked nor expired at a time, one id left out.
+_USABLE_TOKEN_SQL = (
+    "SELECT 1 FROM account_tokens t JOIN accounts a USING (account_id)"
+    " WHERE t.account_id = ? AND t.token_id = ? AND t.revoked_at IS NULL"
+    " AND (t.expires_at IS NULL OR t.expires_at > ?) AND a.status = 'active'"
+)
+_ACTIVE_COUNT_SQL = (
+    "SELECT COUNT(*) FROM account_tokens WHERE account_id = ? AND revoked_at IS NULL"
+    " AND (expires_at IS NULL OR expires_at > ?) AND token_id != ?"
+)
+# The ids (token_id, account_id) of a token and of everything made with it.
+_TREE_SQL = (
+    "WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT t.token_id FROM account_tokens t"
+    " JOIN tree ON t.minted_by = tree.id WHERE t.account_id = ?)"
 )
 NETWORK_POLICIES: frozenset[str] = frozenset({"any", "first_use", "approved_only"})
 APPROVAL_TTL_MS = 24 * 3_600_000
@@ -64,6 +82,10 @@ MAX_PENDING_PER_TOKEN = 10
 REJECTED_EVENT_INTERVAL_MS = 10 * 60_000
 LAST_USED_INTERVAL_MS = 60_000
 APPROVALS_PRUNE_INTERVAL_MS = 60_000
+
+
+class ApproverGoneError(Exception):
+    """The token that approved a machine is no longer usable."""
 
 
 @dataclass(frozen=True)
@@ -100,12 +122,14 @@ class AccountToken:
     last_used_ip: str | None = None
     # May answer a remote session's permission prompts (the Cockpit's token).
     remote_owner: bool = False
+    # The ordinary token that made this one: revoking it revokes this one too.
+    minted_by: str | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> AccountToken:
         return cls(
             row[0], row[1], row[2], row[3], row[4], row[5],
-            row[6], tuple(json.loads(row[7])), row[8], row[9], bool(row[10]),
+            row[6], tuple(json.loads(row[7])), row[8], row[9], bool(row[10]), row[11],
         )
 
     def to_public(self) -> dict[str, Any]:
@@ -115,6 +139,7 @@ class AccountToken:
             "last_used_at": self.last_used_at,
             "last_used_ip": self.last_used_ip,
             "remote_owner": self.remote_owner,
+            "minted_by": self.minted_by,
             "token_id": self.token_id,
             "account_id": self.account_id,
             "label": self.label,
@@ -141,7 +166,7 @@ class AuthResult:
     remote_owner: bool = False
 
 
-def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+def parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     ip = ipaddress.ip_address(raw.strip())
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return ip.ipv4_mapped
@@ -160,7 +185,7 @@ def _normalize_cidr(raw: Any) -> str:
         and net.prefixlen >= 96
         and net.network_address.ipv4_mapped is not None
     ):
-        # ::ffff:a.b.c.d/N is the IPv4 network a.b.c.d/(N-96): _parse_ip maps
+        # ::ffff:a.b.c.d/N is the IPv4 network a.b.c.d/(N-96): parse_ip maps
         # client addresses the same way, so store the IPv4 form.
         net = ipaddress.IPv4Network(
             (net.network_address.ipv4_mapped, net.prefixlen - 96), strict=False
@@ -179,8 +204,9 @@ def _normalize_networks(raw: Any) -> list[str]:
     return out
 
 
-def _pending_key(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
-    """Pending approvals are one per address (IPv4) or per /64 (IPv6)."""
+def address_key(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    """What counts as one address (IPv4) or one /64 (IPv6): pending approvals and
+    open device logins are limited per such key."""
     if isinstance(ip, ipaddress.IPv6Address):
         return str(ipaddress.ip_network(f"{ip}/64", strict=False))
     return str(ip)
@@ -206,6 +232,15 @@ def _host_cidr(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
 def _approval_not_found(approval_id: str) -> ToolError:
     # Never echo the submitted id: a secret pasted by mistake would land in logs.
     return ToolError(ErrorCode.APPROVAL_NOT_FOUND, "unknown approval id")
+
+
+def _looks_like(name: str) -> str:
+    """``name`` as a person reads it: two names that are equal here can be taken
+    for one another."""
+    plain = unicodedata.normalize("NFKC", name).casefold()
+    visible = "".join(c for c in plain if unicodedata.category(c) != "Cf")
+    # Again: what an invisible character kept apart now composes.
+    return " ".join(unicodedata.normalize("NFKC", visible).split())
 
 
 def _name_taken(name: str) -> ToolError:
@@ -242,7 +277,10 @@ class AccountStore:
         status: str = "active",
         contact: str | None = None,
         created_by: str = "admin",
+        distinct: bool = False,
     ) -> Account:
+        """A new account. With ``distinct``, its name may not even look like
+        another's (``account_name_taken``)."""
         _check_status(status)
         acc = Account(
             account_id="acc_" + secrets.token_hex(8),
@@ -254,6 +292,13 @@ class AccountStore:
         )
         conn = self._write_conn()
         async with self._store._write_tx_lock:
+            # Under the lock: of two look-alikes created together, one sees the other.
+            # On the write connection: a read connection may still see the past.
+            if distinct:
+                form = _looks_like(name)
+                async with conn.execute("SELECT name FROM accounts") as cur:
+                    if any([_looks_like(other) == form async for (other,) in cur]):
+                        raise _name_taken(name)
             try:
                 await conn.execute(
                     f"INSERT INTO accounts ({_ACCOUNT_COLS}) VALUES (?, ?, ?, ?, ?, ?)",
@@ -272,6 +317,24 @@ class AccountStore:
         if row is None:
             raise _not_found(account_id)
         return Account(*row)
+
+    async def find_by_name(self, name: str) -> Account | None:
+        """The account of ``name``, without regard to case (as the column compares)."""
+        async with self._read().execute(
+            f"SELECT {_ACCOUNT_COLS} FROM accounts WHERE name = ?", (name,)
+        ) as cur:
+            row = await cur.fetchone()
+        return None if row is None else Account(*row)
+
+    async def look_alikes(self, name: str) -> list[Account]:
+        """The accounts whose name reads like ``name``, the equal one included."""
+        form = _looks_like(name)
+        # On the write connection, as in ``create``: nothing committed is missed.
+        async with self._store._write_tx_lock:
+            async with self._write_conn().execute(
+                f"SELECT {_ACCOUNT_COLS} FROM accounts ORDER BY created_at, account_id"
+            ) as cur:
+                return [Account(*row) async for row in cur if _looks_like(row[1]) == form]
 
     async def list_accounts(self) -> list[Account]:
         async with self._read().execute(
@@ -346,6 +409,10 @@ class AccountStore:
         approved_networks: list[str] | None = None,
         replacing: str | None = None,
         remote_owner: bool = False,
+        approved_by: str | None = None,
+        token_id: str | None = None,
+        minted_by: str | None = None,
+        require_active: bool = False,
     ) -> tuple[str, AccountToken]:
         """Mint a token; the plaintext is returned here and never stored.
 
@@ -353,6 +420,14 @@ class AccountStore:
         already has that many tokens that are neither revoked nor expired. The
         token ``replacing`` (revoked by the caller right after) is not counted,
         so an account at its limit can still replace a token.
+
+        ``approved_by`` names a token of the account that must still be usable
+        when the new one is written (else :class:`ApproverGoneError`): a revocation
+        that got there first wins. ``token_id`` lets the caller know the new
+        token's id before it is written. ``minted_by`` is stored: revoking that
+        token revokes this one (give it as ``approved_by`` too, so it cannot be
+        revoked while this one is written). With ``require_active`` the account
+        must be active when the token is written (``account_not_active``).
         """
         if not 1 <= len(label.strip()) <= LABEL_MAX_LEN or len(label) > LABEL_MAX_LEN:
             raise ToolError(
@@ -366,7 +441,7 @@ class AccountStore:
         await self.get(account_id)
         plaintext = TOKEN_PREFIX + secrets.token_urlsafe(32)
         meta = AccountToken(
-            token_id=secrets.token_hex(8),
+            token_id=token_id or secrets.token_hex(8),
             account_id=account_id,
             label=label,
             created_at=int(time.time() * 1000),
@@ -375,35 +450,66 @@ class AccountStore:
             network_policy=network_policy,
             approved_networks=tuple(networks),
             remote_owner=remote_owner,
+            minted_by=minted_by,
         )
         conn = self._write_conn()
+        # One statement, atomic by itself and with no transaction: other writers
+        # use this connection without the lock, and a rollback would undo theirs.
         async with self._store._write_tx_lock:
-            if max_tokens is not None:
-                async with conn.execute(
-                    "SELECT COUNT(*) FROM account_tokens WHERE account_id = ?"
-                    " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
-                    " AND token_id != ?",
-                    (account_id, meta.created_at, replacing or ""),
-                ) as cur:
-                    row = await cur.fetchone()
-                if row is not None and row[0] >= max_tokens:
-                    raise ToolError(
-                        ErrorCode.ACCOUNT_TOKEN_LIMIT,
-                        f"this account already has {row[0]} active tokens (limit "
-                        f"{max_tokens}); revoke one before minting another",
-                    )
             try:
-                await conn.execute(
+                cur = await conn.execute(
                     "INSERT INTO account_tokens (token_id, account_id, token_hash,"
                     " label, created_at, expires_at, revoked_at, network_policy,"
-                    " approved_networks, remote_owner) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                    " approved_networks, remote_owner, minted_by)"
+                    " SELECT ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?"
+                    f" WHERE (? IS NULL OR EXISTS ({_USABLE_TOKEN_SQL}))"
+                    f" AND (? IS NULL OR ({_ACTIVE_COUNT_SQL}) < ?)"
+                    " AND (? = 0 OR EXISTS (SELECT 1 FROM accounts"
+                    " WHERE account_id = ? AND status = 'active'))",
                     (meta.token_id, account_id, hash_token(plaintext), label,
                      meta.created_at, expires_at_ms, network_policy,
-                     json.dumps(networks), int(remote_owner)),
+                     json.dumps(networks), int(remote_owner), minted_by,
+                     approved_by, account_id, approved_by, meta.created_at,
+                     max_tokens, account_id, meta.created_at, replacing or "", max_tokens,
+                     int(require_active), account_id),
                 )
             except sqlite3.IntegrityError as exc:  # account deleted concurrently
                 raise _not_found(account_id) from exc
+            inserted = cur.rowcount
+            await cur.close()
+            if not inserted:
+                raise await self._why_not_created(
+                    account_id, meta.created_at, max_tokens, replacing, approved_by,
+                    require_active)
         return plaintext, meta
+
+    async def _why_not_created(
+        self, account_id: str, now_ms: int, max_tokens: int | None,
+        replacing: str | None, approved_by: str | None, require_active: bool,
+    ) -> Exception:
+        """Why ``create_token`` wrote nothing (the approving token first). Should
+        the reason be gone by now, the limit, else the approver, is still named."""
+        conn = self._write_conn()
+        if approved_by is not None:
+            async with conn.execute(
+                _USABLE_TOKEN_SQL, (account_id, approved_by, now_ms)
+            ) as cur:
+                if await cur.fetchone() is None:
+                    return ApproverGoneError()
+        if require_active and (await self.get(account_id)).status != "active":
+            return ToolError(ErrorCode.ACCOUNT_NOT_ACTIVE, "the account is not active")
+        if max_tokens is None:
+            return ApproverGoneError()
+        async with conn.execute(
+            _ACTIVE_COUNT_SQL, (account_id, now_ms, replacing or "")
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None
+        return ToolError(
+            ErrorCode.ACCOUNT_TOKEN_LIMIT,
+            f"this account already has {row[0]} active tokens (limit "
+            f"{max_tokens}); revoke one before minting another",
+        )
 
     async def list_tokens(self, account_id: str) -> list[AccountToken]:
         async with self._read().execute(
@@ -414,23 +520,37 @@ class AccountStore:
             return [AccountToken.from_row(row) async for row in cur]
 
     async def revoke_token(self, account_id: str, token_id: str) -> AccountToken:
-        """Revoke a token. Idempotent: a revoked token keeps its first revoke time."""
-        return (await self.revoke_token_changed(account_id, token_id))[0]
+        """Revoke a token and what it made. Idempotent: a revoked token keeps its
+        first revoke time."""
+        return (await self.revoke_token_tree(account_id, token_id))[0]
 
-    async def revoke_token_changed(
-        self, account_id: str, token_id: str
-    ) -> tuple[AccountToken, bool]:
-        """Revoke a token; also report whether this call changed the row, so a
-        caller emits ``token.revoked`` exactly once under concurrent revokes."""
+    async def token_tree(self, account_id: str, token_id: str) -> list[str]:
+        """``token_id`` and the ids of every token made with it, revoked or not."""
+        async with self._read().execute(
+            f"{_TREE_SQL} SELECT id FROM tree", (token_id, account_id)
+        ) as cur:
+            return [str(row[0]) async for row in cur]
+
+    async def revoke_token_tree(
+        self, account_id: str, token_id: str, *, keep: str | None = None
+    ) -> tuple[AccountToken, list[tuple[str, str]]]:
+        """Revoke a token and every token made with it, at any depth; also return
+        ``(token_id, label)`` of the rows this call changed, so a caller emits
+        ``token.revoked`` exactly once for each under concurrent revokes. It also
+        ends what still lives under an already revoked token. ``keep`` is left
+        alone: the replacement just made by the token it replaces."""
         conn = self._write_conn()
+        # One statement: a token is written either before it (and found) or after
+        # (and then its parent is no longer usable).
         async with self._store._write_tx_lock:
-            cur = await conn.execute(
+            rows = await conn.execute_fetchall(
                 "UPDATE account_tokens SET revoked_at = ?"
-                " WHERE account_id = ? AND token_id = ? AND revoked_at IS NULL",
-                (int(time.time() * 1000), account_id, token_id),
+                " WHERE account_id = ? AND revoked_at IS NULL AND token_id IS NOT ?"
+                f" AND token_id IN ({_TREE_SQL} SELECT id FROM tree)"
+                " RETURNING token_id, label",
+                (int(time.time() * 1000), account_id, keep, token_id, account_id),
             )
-            changed = cur.rowcount > 0
-            await cur.close()
+        changed = [(str(row[0]), str(row[1])) for row in rows]
         return await self._get_token(account_id, token_id), changed
 
     async def _get_token(self, account_id: str, token_id: str) -> AccountToken:
@@ -477,7 +597,7 @@ class AccountStore:
         if token.network_policy == "any":
             return True
         try:
-            return _ip_in(_parse_ip(ip), list(token.approved_networks))
+            return _ip_in(parse_ip(ip), list(token.approved_networks))
         except ValueError:
             return False
 
@@ -626,7 +746,7 @@ class AccountStore:
         without ``refusal`` but with ``first_use_bound`` when this call allowed
         it by binding a fresh first_use token to the origin's network."""
         try:
-            ip = _parse_ip(origin.ip)
+            ip = parse_ip(origin.ip)
         except ValueError:
             ip = None
         if ip is not None:
@@ -705,7 +825,7 @@ class AccountStore:
         ) as cur:
             for approval_id, ip_text in await cur.fetchall():
                 try:
-                    if _pending_key(_parse_ip(ip_text)) == key:
+                    if address_key(parse_ip(ip_text)) == key:
                         return str(approval_id)
                 except ValueError:
                     continue
@@ -719,7 +839,7 @@ class AccountStore:
         client: str | None,
         now_ms: int,
     ) -> tuple[str, bool]:
-        key = _pending_key(ip)
+        key = address_key(ip)
         # Repeats (the common case under attack) are answered from a read
         # connection: no write transaction per refused request.
         found = await self._find_pending(self._read(), token_id, key, now_ms)
@@ -822,7 +942,7 @@ class AccountStore:
                 account_id, approval_id, int(time.time() * 1000)
             )
             try:
-                ip = _parse_ip(ip_text)
+                ip = parse_ip(ip_text)
             except ValueError as exc:
                 raise ToolError(
                     ErrorCode.INVALID_REQUEST, "approval has an invalid address"

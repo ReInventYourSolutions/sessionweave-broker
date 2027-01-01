@@ -518,8 +518,19 @@ class LauncherRegistry:
         # request_id -> (reply frame type, future).
         self._pending: dict[str, dict[str, tuple[str, asyncio.Future[dict[str, Any]]]]] = {}
         self.relay_timeout = relay_timeout_from_env()
+        # When a connection was last logged as refused, per (owner, launcher key).
+        self.key_refusals: dict[tuple[str, str], float] = {}
         # Set by ToolDeps: told when a launcher goes away.
         self.launches: LaunchManager | None = None
+
+    def refusal_due(self, key: tuple[str, str], now: float) -> bool:
+        """Whether to log a connection refused for this (owner, launcher key):
+        once a minute each. Older entries are dropped as one is added."""
+        if now - self.key_refusals.get(key, -60.0) < 60:
+            return False
+        self.key_refusals = {k: t for k, t in self.key_refusals.items() if now - t < 60}
+        self.key_refusals[key] = now
+        return True
 
     def register(
         self,
@@ -1137,10 +1148,12 @@ async def launcher_ws(websocket: WebSocket) -> None:
             else:
                 issued_secret = registry.claim_key(lnc, presented_secret)
         except LauncherKeyInUseError:
-            log.info(
-                "launcher key in use: refused a connection without its secret"
-                " (if its secret was lost, forget the machine in the Cockpit)"
-            )
+            # Once a minute per machine key (the launcher id is new at every try).
+            if registry.refusal_due((owner, v2.launcher_key), time.monotonic()):
+                log.info(
+                    "launcher key in use: refused a connection without its secret"
+                    " (if its secret was lost, forget the machine in the Cockpit)"
+                )
             await websocket.close(code=_CLOSE_REPLACED, reason=KEY_IN_USE_REASON)
             return
         except MachineLimitError:
@@ -1281,7 +1294,7 @@ async def _receive(websocket: WebSocket, launcher_id: str, deps: Any) -> None:
             if kind == "profiles":
                 rejected = registry.replace_profiles(launcher_id, body.get("profiles"))
                 if rejected:
-                    log.info("launcher %s: profiles rejected: %s", launcher_id, rejected)
+                    log.debug("launcher %s: profiles rejected: %s", launcher_id, rejected)
             elif kind == "prereqs":
                 await _on_prereqs(registry, deps.machines, launcher_id, body.get("prereqs"))
             elif kind == "definition_status":
@@ -1307,7 +1320,7 @@ async def _on_prereqs(
     try:
         prereqs = parse_prereqs(raw)
     except ValueError as exc:
-        log.info("launcher %s: prereqs ignored: %s", launcher_id, exc)
+        log.debug("launcher %s: prereqs ignored: %s", launcher_id, exc)
         return
     registry.set_prereqs(launcher_id, prereqs)
     lnc = registry.get(launcher_id)

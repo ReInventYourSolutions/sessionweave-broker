@@ -48,6 +48,11 @@ context. This broker advertises itself at <span class="addr">{base_h}</span> —
 that address is what you share in invite links and what the artefacts below are
 pinned to.</p>
 
+<h2>Connect a machine</h2>
+<p>Tell the agent on that machine:</p>
+<pre><code>Install SessionWeave: read {base_h}/skill.md and follow \
+"Set up this machine"</code></pre>
+
 <h2>Share a session</h2>
 <p>Hand an agent the directly-fetchable invite URL that <code>session_create</code>
 returns (it carries a 15-minute join token, and returns a self-describing brief):</p>

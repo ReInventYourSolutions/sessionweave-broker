@@ -123,14 +123,15 @@ def test_ids_are_url_quoted(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen[0].url.raw_path == b"/v1/accounts/a%2Fb/tokens/t%3Fx"
 
 
-def test_non_json_success_body_prints_raw(
+def test_non_json_success_body_is_an_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="plain text")
 
-    assert _run(["list"], handler, monkeypatch) == 0
-    assert capsys.readouterr().out.strip() == "plain text"
+    assert _run(["list"], handler, monkeypatch) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and "is SW_URL the broker?" in cap.err
 
 
 @pytest.mark.parametrize(

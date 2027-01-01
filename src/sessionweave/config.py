@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
-from typing import Any
+from ipaddress import IPv4Network, IPv6Network, ip_network
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from sessionweave.errors import ErrorCode, ToolError
 
@@ -429,3 +432,152 @@ def remote_session_settings(env: Mapping[str, str]) -> RemoteSessionSettings:
         offline_grace_s=read("SW_REMOTE_OFFLINE_GRACE_S", 120, 5, 3600),
         permission_ttl_s=read("SW_REMOTE_PERMISSION_TTL_S", 600, 30, 86400),
     )
+
+
+@dataclass(frozen=True)
+class DeviceLoginSettings:
+    """The browser login of a machine and the automatic activation."""
+
+    login_url: str | None = None
+    auto_networks: tuple[IPv4Network | IPv6Network, ...] = ()
+    auto_names: Literal["new-names", "any-name"] = "new-names"
+
+
+def device_login_settings(env: Mapping[str, str]) -> DeviceLoginSettings:
+    """``SW_LOGIN_URL`` (the Cockpit page where a user approves a machine),
+    ``SW_AUTO_ACTIVATE_NETWORKS`` (comma-separated CIDRs whose machines need no
+    administrator; empty = off) and ``SW_AUTO_ACTIVATE_NAMES`` (``new-names``,
+    the default, or ``any-name``). Unlike the other settings, an invalid value
+    raises: a mistyped network must not turn into a silent default. With
+    automatic activation on, ``SW_FORWARDED_ALLOW_IPS`` may hold neither
+    everyone nor a wide network: whoever is trusted writes any client address."""
+    raw_names = env.get("SW_AUTO_ACTIVATE_NAMES", "").strip() or "new-names"
+    names: Literal["new-names", "any-name"] = "new-names"
+    if raw_names == "any-name":
+        names = "any-name"
+    elif raw_names != "new-names":
+        raise ToolError(
+            ErrorCode.INVALID_CONFIG, "SW_AUTO_ACTIVATE_NAMES must be new-names or any-name"
+        )
+    networks = _auto_networks(env.get("SW_AUTO_ACTIVATE_NETWORKS", ""))
+    if networks and not env.get("SW_PERSISTENCE_DB_PATH", ""):
+        raise ToolError(
+            ErrorCode.INVALID_CONFIG,
+            "SW_AUTO_ACTIVATE_NETWORKS needs SW_PERSISTENCE_DB_PATH",
+        )
+    if networks and _trusts_everyone(env.get("SW_FORWARDED_ALLOW_IPS", "")):
+        raise ToolError(
+            ErrorCode.INVALID_CONFIG,
+            "SW_AUTO_ACTIVATE_NETWORKS cannot be used while SW_FORWARDED_ALLOW_IPS holds "
+            "'*' or a /0 network: any client could then write its own address. List every "
+            "proxy by its address",
+        )
+    if networks:
+        _check_trusted_proxies(env.get("SW_FORWARDED_ALLOW_IPS", ""))
+    return DeviceLoginSettings(_login_url(env.get("SW_LOGIN_URL", "").strip()), networks, names)
+
+
+def _trusts_everyone(forwarded_allow_ips: str) -> bool:
+    for entry in (e.strip() for e in forwarded_allow_ips.split(",")):
+        if entry == "*":
+            return True
+        if "/" in entry:
+            try:
+                if ip_network(entry, strict=False).prefixlen == 0:
+                    return True
+            except ValueError:
+                pass  # uvicorn matches it as a name, not as a network
+    return False
+
+
+# Where a whole range may be one's own; anywhere else only a small one may be.
+_PRIVATE_NETWORKS = tuple(ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
+    "::1/128", "fc00::/7", "fe80::/10",
+))
+
+
+_MAPPED = IPv6Network("::ffff:0:0/96")
+
+
+def _check_trusted_proxies(forwarded_allow_ips: str) -> None:
+    """Each trusted proxy may name any client, so no entry may be wider than the
+    widest network one can list (public ranges: /24 and /48), and none may be of
+    a form that would never match the connection's address."""
+
+    def refuse(entry: str, why: str) -> ToolError:
+        return ToolError(
+            ErrorCode.INVALID_CONFIG,
+            f"SW_FORWARDED_ALLOW_IPS: {entry!r} {why} (with SW_AUTO_ACTIVATE_NETWORKS set)",
+        )
+
+    for entry in (e.strip() for e in forwarded_allow_ips.split(",")):
+        if "%" in entry:
+            raise refuse(entry, "has a zone id: write the address without it")
+        try:
+            net = ip_network(entry, strict=False)
+        except ValueError:
+            continue  # empty, or a name: uvicorn never matches an address with it
+        private = any(
+            net.version == p.version and net.subnet_of(p)  # type: ignore[arg-type]
+            for p in _PRIVATE_NETWORKS
+        )
+        v4 = net.version == 4
+        floor = (8 if v4 else 7) if private else (24 if v4 else 48)
+        if net.prefixlen < floor:
+            raise refuse(entry, "is too wide: list every proxy by its address")
+        if isinstance(net, IPv6Network) and net.overlaps(_MAPPED):
+            raise refuse(entry, "is or covers IPv4-mapped addresses: write it as IPv4")
+
+
+def _auto_networks(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:
+    networks: list[IPv4Network | IPv6Network] = []
+    for entry in (e.strip() for e in raw.split(",")):
+        if not entry:
+            continue
+        try:
+            net = ip_network(entry)
+        except ValueError as e:
+            raise ToolError(
+                ErrorCode.INVALID_CONFIG,
+                f"SW_AUTO_ACTIVATE_NETWORKS: {entry!r} is not a network: {e}",
+            ) from e
+        # Clients are compared as IPv4: a mapped network would never match.
+        if isinstance(net, IPv6Network) and net.network_address.ipv4_mapped is not None:
+            raise ToolError(
+                ErrorCode.INVALID_CONFIG,
+                f"SW_AUTO_ACTIVATE_NETWORKS: {entry!r} is IPv4-mapped: write it as IPv4",
+            )
+        # Wider than any private range: a mistake, not a choice.
+        if net.prefixlen < (8 if net.version == 4 else 7):
+            raise ToolError(
+                ErrorCode.INVALID_CONFIG, f"SW_AUTO_ACTIVATE_NETWORKS: {entry!r} is too wide"
+            )
+        networks.append(net)
+    return tuple(networks)
+
+
+# The login link the setup command accepts is ``<login_url>#code=XXXX-XXXX&broker=<id>`` in
+# this shape and at most 1000 characters (43 of them follow the address). Both sides test the
+# same list of cases.
+_LOGIN_URL_RE = re.compile(r"https?://[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._~:/%+,=@-]*)?")
+_LOGIN_URL_MAX = 1000 - 43
+
+
+def _login_url(url: str) -> str | None:
+    if not url:
+        return None
+    # The value is never echoed: it may carry a password.
+    invalid = ToolError(
+        ErrorCode.INVALID_CONFIG,
+        "SW_LOGIN_URL must be an http(s) URL with a host name and no user, query or fragment, "
+        "made of letters, digits and . _ ~ : / % + , = @ - (no IPv6 address), at most "
+        f"{_LOGIN_URL_MAX} characters: the setup command refuses any other link",
+    )
+    if len(url) > _LOGIN_URL_MAX or not _LOGIN_URL_RE.fullmatch(url):
+        raise invalid
+    try:
+        _ = urlsplit(url).port  # raises on a port that is not one
+    except ValueError:
+        raise invalid from None
+    return url

@@ -294,15 +294,20 @@ class SessionAuth:
 class AuthFailureLimiter:
     """Sliding-window counter of invalid-token attempts per (sid, source IP)."""
 
-    __slots__ = ("_buckets", "_clock", "_max", "_since_sweep", "_window")
+    __slots__ = (
+        "_buckets", "_clock", "_max", "_max_keys", "_room_sweep_at", "_since_sweep", "_window")
 
     def __init__(
         self,
         max_failures: int = 5,
         window_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
+        max_keys: int | None = None,
     ) -> None:
         self._max = max_failures
+        # With ``max_keys`` the table is bounded: aged buckets go, else the oldest.
+        self._max_keys = max_keys
+        self._room_sweep_at = float("-inf")
         self._window = window_seconds
         self._clock = clock
         self._buckets: dict[tuple[str, str], deque[float]] = {}
@@ -311,12 +316,22 @@ class AuthFailureLimiter:
     def record_failure(self, sid: str, ip: str) -> None:
         bucket = self._buckets.get((sid, ip))
         if bucket is None:
+            if self._max_keys is not None and len(self._buckets) >= self._max_keys:
+                self._make_room(self._max_keys)
             bucket = self._buckets[(sid, ip)] = deque(maxlen=self._max)
         bucket.append(self._clock())
         self._gc(bucket)
         self._since_sweep += 1
         if self._since_sweep >= _SWEEP_EVERY:
             self._sweep()
+
+    def _make_room(self, max_keys: int) -> None:
+        now = self._clock()
+        if now - self._room_sweep_at >= 1.0:  # a flood must not sweep every time
+            self._room_sweep_at = now
+            self._sweep()
+        if len(self._buckets) >= max_keys:
+            del self._buckets[next(iter(self._buckets))]
 
     def _sweep(self) -> None:
         """Drop buckets whose failures have all aged out."""
